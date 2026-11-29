@@ -829,6 +829,28 @@ fn skipped(argv: &[String]) -> HashSet<String> {
     HashSet::new()
 }
 
+// ---------- cache ----------
+
+/// The cached numbers from the last good run; an unreadable or non-object file is just an empty cache.
+fn cache_read(path: &str) -> Map<String, Value> {
+    fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// Write then rename: a second widget reading mid-write would see half a file and drop the whole cache.
+/// Best effort (the Python crashed here when the cache dir couldn't be made).
+fn cache_write(path: &str, cache: &Map<String, Value>) -> io::Result<()> {
+    if let Some(dir) = Path::new(path).parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = format!("{path}.{}", std::process::id());
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    // 0600: it holds account emails.
+    fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?
+        .write_all(serde_json::to_string(cache)?.as_bytes())?;
+    fs::rename(tmp, path)
+}
+
 fn main() {
     type Provider = (&'static str, fn(&str) -> Fetch, fn() -> Vec<String>);
     let providers: [Provider; 5] = [
@@ -839,8 +861,7 @@ fn main() {
         ("OpenRouter", openrouter, openrouter_dirs),
     ];
     let cache_path = format!("{}/.cache/leftovers.json", home());
-    let mut cache: Map<String, Value> =
-        fs::read_to_string(&cache_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let mut cache = cache_read(&cache_path);
     let skip = skipped(&env::args().collect::<Vec<_>>());
     let mut result = vec![];
     for (name, fetch, dirs) in providers {
@@ -887,20 +908,7 @@ fn main() {
             result.push(Value::Object(provider));
         }
     }
-    // Write then rename: a second widget reading mid-write would see half a file and drop the whole cache.
-    // Best effort (the Python crashed here when the cache dir couldn't be made).
-    let _ = (|| -> io::Result<()> {
-        if let Some(dir) = Path::new(&cache_path).parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let tmp = format!("{cache_path}.{}", std::process::id());
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        // 0600: it holds account emails.
-        fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?
-            .write_all(serde_json::to_string(&cache)?.as_bytes())?;
-        fs::rename(tmp, &cache_path)
-    })();
+    let _ = cache_write(&cache_path, &cache);
     println!("{}", json!({"providers": result}));
 }
 
@@ -1411,6 +1419,150 @@ mod tests {
         assert_eq!(dirs_with_prefix(p, ".nonexistent"), Vec::<String>::new());
         assert_eq!(star_sub(p, "shadow"), vec![d.join("a/shadow").to_string_lossy().into_owned()]);
         assert_eq!(star_sub(p, "nothing"), Vec::<String>::new());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    // ---- the cache never breaks the run: empty, half-written, not JSON, older shape, future times ----
+
+    #[test]
+    fn cache_read_shapes() {
+        let d = tmp("cache");
+        let p = d.join("leftovers.json");
+        let path = p.to_str().unwrap();
+        // missing file, empty file, half-written JSON, not JSON, and a non-object (older shape):
+        // all just an empty cache
+        assert_eq!(Value::Object(cache_read(path)), json!({}));
+        fs::write(&p, "").unwrap();
+        assert_eq!(Value::Object(cache_read(path)), json!({}));
+        fs::write(&p, r#"{"Claude:/h/.claude": {"account": "a@e", "limits""#).unwrap();
+        assert_eq!(Value::Object(cache_read(path)), json!({}));
+        fs::write(&p, "hello, not json").unwrap();
+        assert_eq!(Value::Object(cache_read(path)), json!({}));
+        fs::write(&p, "[]").unwrap();
+        assert_eq!(Value::Object(cache_read(path)), json!({}));
+        fs::write(&p, "null").unwrap();
+        assert_eq!(Value::Object(cache_read(path)), json!({}));
+        // odd entries and a reset time in the far future are kept as-is: main() only reads them with .get()
+        let future = json!({"Codex:/h/.codex": {"account": "", "limits": [{"name": "Monthly", "used": 1, "resets": 253402300799i64}]}});
+        fs::write(&p, future.to_string()).unwrap();
+        assert_eq!(Value::Object(cache_read(path)), future);
+        let junk = json!({"Claude:/h/.claude": "garbage", "Grok:/h/.grok": 5});
+        fs::write(&p, junk.to_string()).unwrap();
+        assert_eq!(Value::Object(cache_read(path)), junk);
+        // the way main() consumes a junk entry: no object -> the default, no tickets -> 0
+        let cache = cache_read(path);
+        assert!(cache.get("Claude:/h/.claude").and_then(Value::as_object).is_none());
+        assert_eq!(
+            cache.get("Claude:/h/.claude").and_then(|c| c.get("tickets")).cloned().unwrap_or(json!(0)),
+            json!(0)
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cache_write_roundtrip() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("cachewrite");
+        let path = d.join("sub/dir/leftovers.json");
+        let path = path.to_str().unwrap();
+        let mut cache = Map::new();
+        cache.insert("Claude:/h/.claude".into(), json!({"account": "a@e", "limits": [], "tickets": 0}));
+        cache_write(path, &cache).unwrap(); // makes the missing parents too
+        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600); // holds account emails
+        assert_eq!(Value::Object(cache_read(path)), Value::Object(cache));
+        // the pid-suffixed temp file is gone after the rename, so two runs can't collide
+        let names: Vec<String> = fs::read_dir(d.join("sub/dir"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["leftovers.json"]);
+        // a second run replaces the file atomically (truncate + rename)
+        let mut next = Map::new();
+        next.insert("Grok:/h/.grok".into(), json!({"account": "", "limits": []}));
+        cache_write(path, &next).unwrap();
+        assert_eq!(Value::Object(cache_read(path)), Value::Object(next));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    // ---- absurd numbers still print valid JSON ----
+
+    #[test]
+    fn absurd_numbers_stay_valid_json() {
+        // serde_json refuses to PARSE 1e999 ("number out of range"), so num() never sees an infinite
+        // value; but finite extremes can still overflow the maths below. json!() maps non-finite
+        // floats to null: no panic, and the printed JSON stays valid.
+        assert_eq!(antigravity_used(Some(&json!(1e308))).unwrap().1, json!(null)); // 100*(1-1e308) -> -inf
+        assert_eq!(antigravity_used(Some(&json!(-1e308))).unwrap().1, json!(null)); // 100*(1+1e308) -> inf
+        assert!(round1(f64::NAN).is_nan()); // round1 passes NaN through; json!() turns it into null
+        // openrouter: 100*spent/total overflows to inf -> null used, and "left" clamps to $0.00
+        let limits = openrouter_limits(
+            &json!({"total_credits": 1e-300, "total_usage": 1e300}),
+            &json!({"limit": null}),
+            now(),
+        )
+        .unwrap();
+        assert_eq!(limits, vec![json!({"name": "Credits", "used": null, "resets": null, "value": "$0.00 left"})]);
+        assert!(serde_json::to_string(&limits).is_ok());
+    }
+
+    #[test]
+    fn reset_times_far_past_and_future() {
+        // past and far-future reset times pass through unchanged; the widget owns the countdown
+        let now = utc(2026, 11, 29, 12, 0);
+        let data = json!({
+            "five_hour": {"utilization": 1, "resets_at": "9999-12-31T23:59:59Z"},
+            "seven_day": {"utilization": 2, "resets_at": "2000-01-01T00:00:00+00:00"}
+        });
+        let (limits, _) = claude_parse(&data, now).unwrap();
+        assert_eq!(limits[0]["resets"], t("9999-12-31T23:59:59Z"));
+        assert_eq!(limits[1]["resets"], t("2000-01-01T00:00:00+00:00"));
+    }
+
+    // ---- one provider failing must not take the rest down: every fetch returns Err, never panics ----
+
+    #[test]
+    fn fetch_errors_before_network() {
+        // every branch here fails on the login file, before any request is made
+        let d = tmp("fetch-err");
+        let p = d.to_str().unwrap();
+        // missing login files
+        assert_eq!(super::claude(p), Err(Err::NotFound));
+        assert_eq!(super::codex(p), Err(Err::NotFound));
+        assert_eq!(super::grok(p), Err(Err::NotFound)); // super::: the test fn grok() above shadows it
+        assert_eq!(super::antigravity(p), Err(Err::NotFound)); // same, for the test fn antigravity()
+        // empty / wrong-shaped login files: typed errors, no panic
+        fs::write(d.join(".credentials.json"), "{}").unwrap();
+        assert_eq!(super::claude(p), Err(Err::Missing("claudeAiOauth".into())));
+        fs::write(d.join("auth.json"), "{}").unwrap();
+        assert_eq!(super::grok(p), Err(Err::Other("max() arg is an empty sequence".into())));
+        fs::write(d.join("auth.json"), r#"{"tokens": {}}"#).unwrap();
+        assert_eq!(super::grok(p), Err(Err::Missing("expires_at".into())));
+        fs::write(d.join("acp_token.json"), "{}").unwrap();
+        assert_eq!(super::antigravity(p), Err(Err::Missing("client_id".into())));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn codex_live_failure_falls_back_to_logs() {
+        let d = tmp("codex-fallback");
+        let p = d.to_str().unwrap();
+        // tokens without an access token: codex_live fails before any request, and the newest session
+        // log still has the numbers from the last real run
+        fs::write(d.join("auth.json"), r#"{"tokens": {"id_token": "x.eyJlbWFpbCI6InVzZXJAZXhhbXBsZS5jb20ifQ.y"}}"#)
+            .unwrap();
+        fs::create_dir_all(d.join("sessions/2026/11/08")).unwrap();
+        fs::write(
+            d.join("sessions/2026/11/08/rollout-a.jsonl"),
+            r#"{"payload":{"rate_limits":{"primary":{"window_minutes":43200,"used_percent":20,"resets_at":1794000000}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            super::codex(p).unwrap(),
+            ("user@example.com".to_string(), vec![json!({"name": "Monthly", "used": 20, "resets": 1794000000})], None)
+        );
+        // without any log the original error comes back instead of a panic
+        fs::remove_dir_all(d.join("sessions")).unwrap();
+        assert_eq!(super::codex(p), Err(Err::Missing("access_token".into())));
         let _ = fs::remove_dir_all(&d);
     }
 }
