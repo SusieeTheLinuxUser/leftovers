@@ -686,16 +686,19 @@ fn antigravity_summary(summary: &Value) -> Result<Vec<Value>, Err> {
 
 // ---------- OpenRouter ----------
 
-/// One text column of the first row of a read-only db; None when there is no row (bytes read as lossy UTF-8).
-fn sqlite_text(db: &str, sql: &str) -> Result<Option<String>, Err> {
-    use rusqlite::OptionalExtension;
+/// One text column of every row of a read-only db (bytes read as lossy UTF-8).
+fn sqlite_texts(db: &str, sql: &str) -> Result<Vec<String>, Err> {
     let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let row: Option<String> = conn
-        .query_row(sql, [], |r| {
-            r.get::<_, String>(0).or_else(|_| r.get::<_, Vec<u8>>(0).map(|b| String::from_utf8_lossy(&b).into_owned()))
-        })
-        .optional()?;
-    Ok(row)
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], |r| {
+        r.get::<_, String>(0).or_else(|_| r.get::<_, Vec<u8>>(0).map(|b| String::from_utf8_lossy(&b).into_owned()))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The first row of `sqlite_texts`; None when there is no row.
+fn sqlite_text(db: &str, sql: &str) -> Result<Option<String>, Err> {
+    Ok(sqlite_texts(db, sql)?.into_iter().next())
 }
 
 /// opencode keeps the key it uses in its database (its auth.json copy can be an old dead one).
@@ -805,26 +808,30 @@ fn opencode(_: &str) -> Fetch {
     if !Path::new(&db).exists() {
         return Err(Err::NotFound);
     }
-    let Some(row) = sqlite_text(
+    // A Console login without a Go plan and a separate Go key can both be active: try every one, newest first.
+    let rows = sqlite_texts(
         &db,
         "SELECT value FROM credential WHERE integration_id IN ('opencode','opencode-go') AND active ORDER BY time_updated DESC",
-    )?
-    else {
-        return Err(Err::NotFound);
-    };
-    let (token, org) = opencode_login(&serde_json::from_str::<Value>(&row)?)?;
-    let bearer = format!("Bearer {token}");
-    let mut headers: Vec<(&str, &str)> = vec![("Authorization", bearer.as_str())];
-    if let Some(org) = &org {
-        headers.push(("x-opencode-org-id", org.as_str()));
+    )?;
+    let mut expired = false;
+    for row in rows {
+        let Ok((token, org)) = serde_json::from_str::<Value>(&row).map_err(Err::from).and_then(|v| opencode_login(&v)) else {
+            continue; // an odd row must not hide a good one
+        };
+        let bearer = format!("Bearer {token}");
+        let mut headers: Vec<(&str, &str)> = vec![("Authorization", bearer.as_str())];
+        if let Some(org) = &org {
+            headers.push(("x-opencode-org-id", org.as_str()));
+        }
+        match request("https://opencode.ai/zen/go/v1/usage", &headers, None) {
+            Err(ureq::Error::StatusCode(403)) => {} // this login has no Go plan: try the next
+            Err(ureq::Error::StatusCode(401)) => expired = true,
+            Err(e) => return Err(http_err(e)),
+            Ok(body) => return Ok((String::new(), opencode_limits(&serde_json::from_str::<Value>(&body)?)?, None)),
+        }
     }
-    let body = match request("https://opencode.ai/zen/go/v1/usage", &headers, None) {
-        Err(ureq::Error::StatusCode(403)) => return Err(Err::NotFound), // no Go plan: hide
-        Err(ureq::Error::StatusCode(401)) => return other("updates after next opencode use"),
-        Err(e) => return Err(http_err(e)),
-        Ok(body) => body,
-    };
-    Ok((String::new(), opencode_limits(&serde_json::from_str::<Value>(&body)?)?, None))
+    // nobody has a Go plan: hide, unless a login that might have one has expired
+    if expired { other("updates after next opencode use") } else { Err(Err::NotFound) }
 }
 
 fn opencode_dirs() -> Vec<String> {
@@ -929,7 +936,7 @@ fn kiro_limits(data: &Value) -> Result<Vec<Value>, Err> {
             let t_used = ft.get("currentUsageWithPrecision").and_then(Value::as_f64).or_else(|| ft.get("currentUsage").and_then(Value::as_f64));
             let t_limit = ft.get("usageLimitWithPrecision").and_then(Value::as_f64).or_else(|| ft.get("usageLimit").and_then(Value::as_f64));
             if let (Some(tu), Some(tl)) = (t_used, t_limit) {
-                limits.push(money_bar("Trial credits", tl, tu, format!("{}/{}", fmt_g(tu), fmt_g(tl)), reset_secs(ft.get("freeTrialExpiry"))));
+                limits.push(money_bar("Trial credits", tl, tu, format!("{}/{}", fmt_g(tu), fmt_g(tl)), None)); // expiry isn't a reset: Bar would show an expired trial as refilled
             }
         }
     }
@@ -960,7 +967,11 @@ fn nous_limits(data: &Value) -> Result<Vec<Value>, Err> {
         for g in gauges {
             let Some(used_bp) = g.get("used_bp").and_then(Value::as_f64) else { continue };
             let name = g.get("label").and_then(Value::as_str).or_else(|| g.get("id").and_then(Value::as_str)).unwrap_or("Usage");
-            limits.push(json!({"name": name, "used": json!(round1(used_bp / 100.0)), "resets": reset_secs(g.get("resets_at_ms"))}));
+            let mut bar = json!({"name": name, "used": json!(round1(used_bp / 100.0)), "resets": reset_secs(g.get("resets_at_ms"))});
+            if g.get("scope").and_then(Value::as_str) == Some("top_tier") {
+                bar["extra"] = json!(true); // only top-tier models stop at this one: others stay usable
+            }
+            limits.push(bar);
         }
         return Ok(limits);
     }
@@ -1856,7 +1867,7 @@ mod tests {
             kiro_limits(&trial).unwrap(),
             vec![
                 json!({"name": "Credits", "used": 25.0, "resets": 1798761600.0, "value": "12.5/50"}),
-                json!({"name": "Trial credits", "used": 0.2, "resets": 1799000000.0, "value": "1/500"}),
+                json!({"name": "Trial credits", "used": 0.2, "resets": null, "value": "1/500"}),
             ]
         );
         trial["usageBreakdownList"][0]["freeTrialInfo"]["freeTrialStatus"] = json!("EXPIRED");
@@ -1905,17 +1916,32 @@ mod tests {
         );
         let gauges = json!({"usage_window": {"gauges": [
             {"id": "day", "scope": "all", "label": "Daily", "used_bp": 2500, "resets_at_ms": 1798761600000i64},
-            {"id": "week", "label": "Weekly", "used_bp": 10000},
+            {"id": "week", "scope": "top_tier", "label": "Weekly top tier", "used_bp": 10000},
             {"id": "bad", "label": "Bad"}
         ]}, "subscription": {}});
         assert_eq!(
             nous_limits(&gauges).unwrap(),
             vec![
                 json!({"name": "Daily", "used": 25.0, "resets": 1798761600.0}),
-                json!({"name": "Weekly", "used": 100.0, "resets": null}),
+                json!({"name": "Weekly top tier", "used": 100.0, "resets": null, "extra": true}),
             ]
         );
         assert_eq!(nous_limits(&json!({})), Err(Err::Missing("subscription".into())));
+    }
+
+    #[test]
+    fn sqlite_rows_in_order() {
+        let d = tmp("sqlite");
+        let db = d.join("t.db");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch("CREATE TABLE c (v TEXT, t INTEGER); INSERT INTO c VALUES ('old', 1), ('new', 2);").unwrap();
+        drop(c);
+        let sql = "SELECT v FROM c ORDER BY t DESC";
+        let p = db.to_str().unwrap();
+        assert_eq!(sqlite_texts(p, sql).unwrap(), vec!["new", "old"]);
+        assert_eq!(sqlite_text(p, sql).unwrap().as_deref(), Some("new"));
+        assert_eq!(sqlite_text(p, "SELECT v FROM c WHERE t > 9").unwrap(), None);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

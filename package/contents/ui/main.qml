@@ -287,7 +287,7 @@ PlasmoidItem {
                 visible: root.providers.length === 0
                 text: root.failure ? root.failure
                      : root.hidden.length >= 10 ? "All providers are hidden. Right-click → Configure Leftovers… to show some."
-                     : "Log in to claude, codex, grok, T3 Code's Antigravity, opencode, Mistral Vibe, fx, Kiro or Hermes (Nous) and they'll show up here."
+                     : "Log in to claude, codex, grok, T3 Code's Antigravity, opencode, Mistral Vibe, fx, Kiro or Hermes (Nous), or set OPENROUTER_API_KEY, and they'll show up here."
                 color: "#a3a3a3"
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
