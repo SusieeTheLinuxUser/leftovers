@@ -14,8 +14,8 @@ Handoff notes for coding agents. User-facing docs are in README.md.
   saved login, calls the usage APIs, prints JSON
   (`{"providers": [{name, account, limits: [{name, used, resets, value?, extra?}], tickets?, error?}]}`).
   Never rotates saved logins (Antigravity only mints a short-lived Google access token). `fx` is the one provider that runs its CLI (`fx credits`) instead of calling an API.
-  Providers (since 2026-12-02): Claude, Codex, Grok, Antigravity, OpenRouter, Mistral, OpenCode, fx, Kiro, Nous. A new one needs: fetch + parser fn, entry in `main()`, a name in `configGeneral.qml`, a tint in `main.qml`, a README row.
-  `--skip Name,Name` skips providers entirely (main.qml passes the ones hidden in Configure…). Expired logins stay read-only; the widget shows cached numbers and says they update after the next CLI use.
+  Providers (since 2026-12-02): Claude, Codex, Grok Build, Antigravity, OpenRouter, Mistral, OpenCode, fx, Kiro, Nous. A new one needs: fetch + parser fn, entry in `main()`, a name in `configGeneral.qml`, a tint in `main.qml`, a README row.
+  `--skip Name,Name` skips providers entirely (main.qml passes the ones hidden in Configure…; `"Grok"` is aliased to `"Grok Build"` in `skipped()` and migrated in `main.qml` / `configGeneral.qml` for pre-rename configs). Expired logins stay read-only; the widget shows cached numbers and says they update after the next CLI use.
   Ported from `limits.py` on 2026-11-08 (same JSON, same cache; compared provider by provider on real accounts).
 - `package/contents/bin/leftovers`: where main.qml runs the helper from. Not in git: CI or the `install` step in README puts it there.
 - `.github/workflows/build.yml`: clippy, tests, static musl build, then `leftovers-<version>.plasmoid` as the
@@ -60,6 +60,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 ## Cache
 - `~/.cache/leftovers.json` (0600, written via temp file + rename) keeps the last good numbers per `Provider:dir`. When a fetch fails, the
   widget shows those with `error` set ("last known numbers · …"). Codex keeps the last ticket count.
+- `migrate_cache()` moves legacy `"Grok:<dir>"` entries to `"Grok Build:<dir>"` on startup (without overwriting a newer `"Grok Build:<dir>"` entry).
 
 ## Data shapes (checked 2026-11-07)
 - Antigravity (checked 2026-11-26): use `daily-cloudcode-pa.googleapis.com` for `v1internal:` calls. `retrieveUserQuotaSummary` returns groups of buckets with `window`, `resetTime`, `remainingFraction`, and optional `disabled`; the main `cloudcode-pa.googleapis.com` host's Claude/GPT numbers can be fake (`remainingFraction: 1` with a rolling now+7d reset).
@@ -81,7 +82,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
   on some lines, so the fallback keeps scanning back.
 - T3 `~/.t3/userdata/settings.json`: `providerInstances` is a dict, and some instances have no
   `config` key at all.
-- Grok `cli-chat-proxy.grok.com/v1/billing?format=credits` (checked 2026-11-08): `config.creditUsagePercent`
+- Grok Build `cli-chat-proxy.grok.com/v1/billing?format=credits` (checked 2026-11-08, re-verified 2026-12-02 on `grok` 1.0.97 "Grok Build TUI" + `~/.grok/auth.json`): `config.creditUsagePercent`
   plus `currentPeriod` {type, end}. After the plan lapsed, `creditUsagePercent` is gone (only
   `currentPeriod`, `prepaidBalance`, billing dates): `grok_limits()` returns [] and the widget says "no active plan".
 - Mistral (checked 2026-12-02): no usage API a subscriber's key can call (Vibe's code only has `/api/vibe/whoami`; the account page's "Included API/Vibe & Studio usage" € meters come from the console behind a browser session; the Admin API is Enterprise-only). `~/.vibe/whoami_cache.json` is `{<hash of key>: {stored_at_timestamp, payload: {plan_type: "chat", plan_name: "INDIVIDUAL" (= Pro; FREE/EDU/TEAM), ...}}}`; the newest `chat` entry gives the plan label. The free-offer end date isn't in any API: `~/.config/leftovers/mistral_free_until` (`YYYY-MM-DD`, user-made) turns the row's text into "free until Dec 23". The row is `extra` with `used: 0`.

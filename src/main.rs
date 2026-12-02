@@ -1077,11 +1077,26 @@ fn why(name: &str, e: &Err) -> String {
     }
 }
 
+/// Migrate pre-rename cache keys ("Grok:<dir>" -> "Grok Build:<dir>").
+fn migrate_cache(cache: &mut Map<String, Value>) {
+    let old_keys: Vec<String> = cache.keys().filter(|k| k.starts_with("Grok:")).cloned().collect();
+    for old in old_keys {
+        if let Some(val) = cache.remove(&old) {
+            let new = format!("Grok Build:{}", &old["Grok:".len()..]);
+            cache.entry(new).or_insert(val);
+        }
+    }
+}
+
 /// Provider names after a --skip arg (comma separated); their logins and APIs are never touched.
 fn skipped(argv: &[String]) -> HashSet<String> {
     for (i, a) in argv.iter().enumerate() {
         if a == "--skip" && i + 1 < argv.len() {
-            return argv[i + 1].split(',').filter(|s| !s.is_empty()).map(String::from).collect();
+            return argv[i + 1]
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(|s| if s == "Grok" { "Grok Build".into() } else { s.into() })
+                .collect();
         }
     }
     HashSet::new()
@@ -1114,7 +1129,7 @@ fn main() {
     let providers: [Provider; 10] = [
         ("Claude", claude, claude_dirs),
         ("Codex", codex, codex_dirs),
-        ("Grok", grok, grok_dirs),
+        ("Grok Build", grok, grok_dirs),
         ("Antigravity", antigravity, antigravity_dirs),
         ("OpenRouter", openrouter, openrouter_dirs),
         ("Mistral", mistral, mistral_dirs),
@@ -1125,6 +1140,7 @@ fn main() {
     ];
     let cache_path = format!("{}/.cache/leftovers.json", home());
     let mut cache = cache_read(&cache_path);
+    migrate_cache(&mut cache);
     let skip = skipped(&env::args().collect::<Vec<_>>());
     let mut result = vec![];
     for (name, fetch, dirs) in providers {
@@ -1319,12 +1335,16 @@ mod tests {
 
     #[test]
     fn errors_and_args() {
-        assert_eq!(why("Grok", &Err::Missing("creditUsagePercent".into())), "Grok changed its usage page (no creditUsagePercent)");
-        assert_eq!(why("Grok", &Err::Missing(String::new())), "Grok changed its usage page (no )");
+        assert_eq!(
+            why("Grok Build", &Err::Missing("creditUsagePercent".into())),
+            "Grok Build changed its usage page (no creditUsagePercent)"
+        );
+        assert_eq!(why("Grok Build", &Err::Missing(String::new())), "Grok Build changed its usage page (no )");
         assert_eq!(why("Codex", &Err::Other("login expired".into())), "login expired");
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
-        assert_eq!(skipped(&a(&["limits.py", "--skip", "Grok,Codex"])), set(&["Grok", "Codex"]));
+        assert_eq!(skipped(&a(&["limits.py", "--skip", "Grok,Codex"])), set(&["Grok Build", "Codex"]));
+        assert_eq!(skipped(&a(&["limits.py", "--skip", "Grok Build,Codex"])), set(&["Grok Build", "Codex"]));
         assert_eq!(skipped(&a(&["limits.py"])), set(&[]));
         assert_eq!(skipped(&a(&["limits.py", "--skip", ""])), set(&[]));
         assert_eq!(skipped(&a(&["limits.py", "--skip"])), set(&[]));
@@ -1745,6 +1765,37 @@ mod tests {
         cache_write(path, &next).unwrap();
         assert_eq!(Value::Object(cache_read(path)), Value::Object(next));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cache_migrates_grok_to_grok_build() {
+        let mut cache = serde_json::from_value::<Map<String, Value>>(json!({
+            "Claude:/h/.claude": {"account": "a@e", "limits": []},
+            "Grok:/h/.grok": {"account": "g@e", "limits": [{"name": "Weekly", "used": 25.0, "resets": null}], "tickets": 0},
+        }))
+        .unwrap();
+        migrate_cache(&mut cache);
+        assert_eq!(
+            Value::Object(cache),
+            json!({
+                "Claude:/h/.claude": {"account": "a@e", "limits": []},
+                "Grok Build:/h/.grok": {"account": "g@e", "limits": [{"name": "Weekly", "used": 25.0, "resets": null}], "tickets": 0},
+            })
+        );
+
+        // When a newer "Grok Build:" entry already exists, drop the old "Grok:" one without overwriting.
+        let mut both = serde_json::from_value::<Map<String, Value>>(json!({
+            "Grok:/h/.grok": {"account": "old@e", "limits": []},
+            "Grok Build:/h/.grok": {"account": "new@e", "limits": [{"name": "Weekly", "used": 10.0, "resets": null}]},
+        }))
+        .unwrap();
+        migrate_cache(&mut both);
+        assert_eq!(
+            Value::Object(both),
+            json!({
+                "Grok Build:/h/.grok": {"account": "new@e", "limits": [{"name": "Weekly", "used": 10.0, "resets": null}]},
+            })
+        );
     }
 
     // ---- absurd numbers still print valid JSON ----
