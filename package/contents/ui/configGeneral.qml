@@ -11,7 +11,7 @@ KCM.SimpleKCM {
 
     Kirigami.FormLayout {
         Repeater {
-            model: ["Claude", "Codex", "Grok", "Antigravity", "OpenRouter"]
+            model: ["Claude", "Codex", "Grok", "Antigravity", "OpenRouter", "Mistral", "OpenCode", "fx", "Kiro", "Nous"]
             delegate: QQC2.CheckBox {
                 required property string modelData
                 required property int index
