@@ -13,7 +13,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 - `src/main.rs` (Rust, one file; `Cargo.toml` at the root): the helper binary `leftovers`. Reads each CLI's
   saved login, calls the usage APIs, prints JSON
   (`{"providers": [{name, account, limits: [{name, used, resets, value?, extra?}], tickets?, error?}]}`).
-  Never rotates saved logins (Antigravity only mints a short-lived Google access token). `fx` is the one provider that runs its CLI (`fx credits`) instead of calling an API.
+  Never rotates saved logins (Antigravity only mints a short-lived Google access token). `fx` runs its CLI (`fx credits`) instead of calling an API, and Antigravity prefers its own CLI (`antigravity usage --json`) with the API as a fallback.
   Providers (since 2026-12-02): Claude, Codex, Grok Build, Antigravity, OpenRouter, Mistral, OpenCode, fx, Kiro, Nous. A new one needs: fetch + parser fn, entry in `main()`, a name in `configGeneral.qml`, a tint in `main.qml`, a README row.
   `--skip Name,Name` skips providers entirely (main.qml passes the ones hidden in Configure…; `"Grok"` is aliased to `"Grok Build"` in `skipped()` and migrated in `main.qml` / `configGeneral.qml` for pre-rename configs). Expired logins stay read-only; the widget shows cached numbers and says they update after the next CLI use.
   Ported from `limits.py` on 2026-11-08 (same JSON, same cache; compared provider by provider on real accounts).
@@ -63,7 +63,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 - `migrate_cache()` moves legacy `"Grok:<dir>"` entries to `"Grok Build:<dir>"` on startup (without overwriting a newer `"Grok Build:<dir>"` entry).
 
 ## Data shapes (checked 2026-11-07)
-- Antigravity (checked 2026-11-26): use `daily-cloudcode-pa.googleapis.com` for `v1internal:` calls. `retrieveUserQuotaSummary` returns groups of buckets with `window`, `resetTime`, `remainingFraction`, and optional `disabled`; the main `cloudcode-pa.googleapis.com` host's Claude/GPT numbers can be fake (`remainingFraction: 1` with a rolling now+7d reset).
+- Antigravity (checked 2026-12-02): the helper first runs Antigravity's own CLI — `antigravity usage --json` (a standalone `agy` on PATH, else the newest `~/.t3/tools/antigravity-acp/<arch>/versions/<hash>/antigravity` by mtime; no env needed, ~1 s). It prints `command.data.groups[].buckets[]` with snake_case `remaining_fraction`/`reset_time`; `disabled` buckets are skipped and group names lose a trailing " Models" ("Gemini Models" → "Gemini", "Claude & GPT Models" → "Claude & GPT"). The account label is `id_token_email` in the account dir's `antigravity-oauth-token`. The API below stays as the fallback when no binary is found, it times out, exits non-zero, or `status != "SUCCESS"`. (API details checked 2026-11-26): use `daily-cloudcode-pa.googleapis.com` for `v1internal:` calls. `retrieveUserQuotaSummary` returns groups of buckets with `window`, `resetTime`, `remainingFraction`, and optional `disabled`; the main `cloudcode-pa.googleapis.com` host's Claude/GPT numbers can be fake (`remainingFraction: 1` with a rolling now+7d reset).
 - Claude `api/oauth/usage` (checked 2026-11-10): the fixed keys `five_hour`, `seven_day`, `seven_day_opus`,
   `seven_day_sonnet` hold `utilization` + `resets_at`; ~20 more codenamed keys (`omelette_promotional`,
   `promo_credits`, …) were all null. A `limits` list carries every window with a display name:

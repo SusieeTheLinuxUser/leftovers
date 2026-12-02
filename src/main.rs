@@ -305,8 +305,9 @@ fn claude_version() -> &'static str {
     })
 }
 
-/// Run `prog args…` and return its stdout; a missing program is Err::NotFound, 10 s at most.
-fn cmd_stdout(prog: &str, args: &[&str]) -> Result<String, Err> {
+/// Run `prog args…` and return its stdout and whether it exited zero; a missing program is
+/// Err::NotFound, 10 s at most.
+fn cmd_stdout_status(prog: &str, args: &[&str]) -> Result<(String, bool), Err> {
     let mut child = Command::new(prog)
         .args(args)
         .stdin(Stdio::null())
@@ -314,7 +315,14 @@ fn cmd_stdout(prog: &str, args: &[&str]) -> Result<String, Err> {
         .stderr(Stdio::null())
         .spawn()?;
     let start = Instant::now();
-    while child.try_wait()?.is_none() {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let mut out = String::new();
+            if let Some(mut pipe) = child.stdout.take() {
+                pipe.read_to_string(&mut out)?;
+            }
+            return Ok((out, status.success()));
+        }
         if start.elapsed() > Duration::from_secs(10) {
             let _ = child.kill();
             let _ = child.wait();
@@ -322,11 +330,11 @@ fn cmd_stdout(prog: &str, args: &[&str]) -> Result<String, Err> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let mut out = String::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        pipe.read_to_string(&mut out)?;
-    }
-    Ok(out)
+}
+
+/// Run `prog args…` and return its stdout; a missing program is Err::NotFound, 10 s at most.
+fn cmd_stdout(prog: &str, args: &[&str]) -> Result<String, Err> {
+    Ok(cmd_stdout_status(prog, args)?.0)
 }
 
 /// `claude --version`, first word.
@@ -577,6 +585,88 @@ fn grok_limits(data: &Value) -> Result<Vec<Value>, Err> {
 // ---------- Antigravity ----------
 
 fn antigravity(d: &str) -> Fetch {
+    // Antigravity's own CLI prints the same quota and needs no fresh token. The saved login is still
+    // required (it hides accounts that never logged in), and its email stays the account label.
+    let oauth = read_json(&format!("{d}/antigravity-oauth-token"))?;
+    if let Some(limits) = antigravity_cli_usage() {
+        return Ok((str_of(oauth.get("id_token_email")), limits, None));
+    }
+    antigravity_api(d)
+}
+
+/// Antigravity's CLI: a standalone `agy` on PATH, else the newest one T3 Code ships under
+/// ~/.t3/tools/antigravity-acp/<arch>/versions/<hash>/.
+fn antigravity_cli() -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let on_path = env::var_os("PATH").and_then(|paths| {
+        env::split_paths(&paths)
+            .map(|d| d.join("agy"))
+            .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+    });
+    if let Some(p) = on_path {
+        return Some(p);
+    }
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for hash in subdirs(Path::new(&format!("{}/.t3/tools/antigravity-acp", home())))
+        .iter()
+        .flat_map(|arch| subdirs(&arch.join("versions")))
+    {
+        let p = hash.join("antigravity");
+        if let Ok(m) = fs::metadata(&p) {
+            if m.is_file() {
+                let modified = m.modified().unwrap_or(UNIX_EPOCH);
+                if best.as_ref().is_none_or(|(b, _)| modified > *b) {
+                    best = Some((modified, p));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// `antigravity usage --json`; None when there is no binary, it times out, exits non-zero, or
+/// reports a status other than SUCCESS — the caller then falls back to the API.
+fn antigravity_cli_usage() -> Option<Vec<Value>> {
+    let cli = antigravity_cli()?;
+    let (out, ok) = cmd_stdout_status(&cli.to_string_lossy(), &["usage", "--json"]).ok()?;
+    if !ok {
+        return None;
+    }
+    antigravity_cli_limits(&out).ok()
+}
+
+/// "Gemini Models" -> "Gemini", "Claude & GPT Models" -> "Claude & GPT".
+fn antigravity_group_name(group: &str) -> String {
+    group.strip_suffix(" Models").unwrap_or(group).to_string()
+}
+
+/// `antigravity usage --json`: one bar per enabled bucket, named after its group like the API path.
+fn antigravity_cli_limits(out: &str) -> Result<Vec<Value>, Err> {
+    let v: Value = serde_json::from_str(out)?;
+    if key(&v, "status")?.as_str() != Some("SUCCESS") {
+        return other("antigravity usage status is not SUCCESS");
+    }
+    let data = key(key(&v, "command")?, "data")?;
+    let mut limits = vec![];
+    for group in data.get("groups").and_then(Value::as_array).into_iter().flatten() {
+        let base = antigravity_group_name(&str_of(group.get("name")));
+        for b in group.get("buckets").and_then(Value::as_array).into_iter().flatten() {
+            if b.get("disabled").is_some_and(truthy) {
+                continue;
+            }
+            let name = match b.get("window").and_then(Value::as_str).unwrap_or("weekly") {
+                "weekly" => base.clone(),
+                w => format!("{base} {w}"),
+            };
+            let (_, shown) = antigravity_used(b.get("remaining_fraction"))?;
+            limits.push(json!({"name": name, "used": shown, "resets": ts(b.get("reset_time"))?}));
+        }
+    }
+    Ok(limits)
+}
+
+/// The unofficial Google API path, kept as a fallback when the CLI can't be used.
+fn antigravity_api(d: &str) -> Fetch {
     // Google never rotates refresh tokens, so minting an access token here can't log Antigravity out.
     let creds = read_json(&format!("{d}/acp_token.json"))?;
     let field = |k: &str| -> Result<String, Err> { Ok(quote_plus(text(key(&creds, k)?)?)) };
@@ -1625,6 +1715,48 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_cli_usage() {
+        // the real `antigravity usage --json` output, 2026-12-02
+        let out = r#"{"conversation_id":"","status":"SUCCESS","response":"...","command":{"name":"usage","data":{"description":"...","groups":[{"name":"Gemini Models","description":"...","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"...","window":"weekly","remaining_fraction":0.5758439898490906,"reset_time":"2026-12-09T19:57:51Z"}]}]}}}"#;
+        assert_eq!(
+            antigravity_cli_limits(out).unwrap(),
+            vec![json!({"name": "Gemini", "used": 42.4, "resets": t("2026-12-09T19:57:51Z")})]
+        );
+        // two groups, a non-weekly window, and a disabled bucket that is skipped
+        let two = json!({
+            "status": "SUCCESS",
+            "command": {"name": "usage", "data": {"groups": [
+                {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.5, "reset_time": "2026-12-09T19:57:51Z"}]},
+                {"name": "Claude & GPT Models", "buckets": [
+                    {"window": "weekly", "remaining_fraction": 0, "reset_time": "2026-12-03T12:48:24Z"},
+                    {"window": "5h", "remaining_fraction": 0.25, "reset_time": "2026-12-02T17:48:24Z"},
+                    {"window": "daily", "disabled": true, "remaining_fraction": 0.9}
+                ]}
+            ]}}
+        });
+        assert_eq!(
+            antigravity_cli_limits(&two.to_string()).unwrap(),
+            vec![
+                json!({"name": "Gemini", "used": 50.0, "resets": t("2026-12-09T19:57:51Z")}),
+                json!({"name": "Claude & GPT", "used": 100, "resets": t("2026-12-03T12:48:24Z")}),
+                json!({"name": "Claude & GPT 5h", "used": 75.0, "resets": t("2026-12-02T17:48:24Z")}),
+            ]
+        );
+        // anything but SUCCESS (or unparseable / missing data) is an error: antigravity() falls back to the API
+        assert!(antigravity_cli_limits(r#"{"status":"ERROR","command":{"data":{"groups":[]}}}"#).is_err());
+        assert!(antigravity_cli_limits("not json").is_err());
+        assert!(antigravity_cli_limits(r#"{"status":"SUCCESS"}"#).is_err());
+    }
+
+    #[test]
+    fn antigravity_group_names() {
+        assert_eq!(antigravity_group_name("Gemini Models"), "Gemini");
+        assert_eq!(antigravity_group_name("Claude & GPT Models"), "Claude & GPT");
+        assert_eq!(antigravity_group_name("Gemini"), "Gemini");
+        assert_eq!(antigravity_group_name(""), "");
+    }
+
+    #[test]
     fn openrouter_key_limit_without_reset() {
         // a limit with no (or an unknown) limit_reset has no next reset and keeps the plain name
         let credits = json!({"total_credits": 20, "total_usage": 4.9});
@@ -1851,8 +1983,9 @@ mod tests {
         assert_eq!(super::grok(p), Err(Err::Other("max() arg is an empty sequence".into())));
         fs::write(d.join("auth.json"), r#"{"tokens": {}}"#).unwrap();
         assert_eq!(super::grok(p), Err(Err::Missing("expires_at".into())));
+        // the API fallback path, directly (antigravity() would try the real CLI first on a dev machine)
         fs::write(d.join("acp_token.json"), "{}").unwrap();
-        assert_eq!(super::antigravity(p), Err(Err::Missing("client_id".into())));
+        assert_eq!(super::antigravity_api(p), Err(Err::Missing("client_id".into())));
         let _ = fs::remove_dir_all(&d);
     }
 
