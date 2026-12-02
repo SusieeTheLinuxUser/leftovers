@@ -15,7 +15,7 @@ PlasmoidItem {
     readonly property var hidden: Plasmoid.configuration.hiddenProviders || []  // unticked in Configure…
     // "|| exit" forces a shell: run directly, a binary for another CPU fails silently and never reports back.
     readonly property string command: `'${helper}'` + (hidden.length > 0 ? ` --skip '${hidden.join(",")}'` : "") + " || exit"
-    readonly property var tints: ({ Claude: "#d97757", Codex: "#ffffff", Grok: "#a1a1aa", Antigravity: "#4c8bf5", OpenRouter: "#8b8ff8" })
+    readonly property var tints: ({ Claude: "#d97757", Codex: "#ffffff", Grok: "#a1a1aa", Antigravity: "#4c8bf5", OpenRouter: "#8b8ff8", Mistral: "#ff7000", OpenCode: "#34d399", fx: "#f472b6", Kiro: "#a855f7", Nous: "#facc15" })
     // QML hands JSON arrays back as list types without flatMap, hence the plain loop.
     // A reset that already passed means the numbers are stale until the next fetch: count it as unused, like Bar.
     readonly property var all: {
@@ -286,8 +286,8 @@ PlasmoidItem {
             Text {
                 visible: root.providers.length === 0
                 text: root.failure ? root.failure
-                     : root.hidden.length >= 5 ? "All providers are hidden. Right-click → Configure Leftovers… to show some."
-                     : "Log in to claude, codex, grok, T3 Code's Antigravity or opencode's OpenRouter and they'll show up here."
+                     : root.hidden.length >= 10 ? "All providers are hidden. Right-click → Configure Leftovers… to show some."
+                     : "Log in to claude, codex, grok, T3 Code's Antigravity, opencode, Mistral Vibe, fx, Kiro or Hermes (Nous), or set OPENROUTER_API_KEY, and they'll show up here."
                 color: "#a3a3a3"
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true

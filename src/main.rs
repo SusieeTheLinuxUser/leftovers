@@ -182,6 +182,15 @@ fn ts_str(s: &str) -> Result<f64, Err> {
     Ok(micros as f64 / 1e6)
 }
 
+/// A reset time in any shape: epoch seconds, epoch milliseconds (> 1e11), or an ISO string.
+fn reset_secs(v: Option<&Value>) -> Option<f64> {
+    match v {
+        Some(Value::Number(n)) => n.as_f64().map(|f| if f > 1e11 { f / 1000.0 } else { f }),
+        Some(Value::String(s)) => ts_str(s).ok(),
+        _ => None,
+    }
+}
+
 /// OpenRouter resets key limits at midnight UTC (Mondays for weekly, the 1st for monthly).
 fn next_reset(period: Option<&str>, now: f64) -> Option<f64> {
     let period = period?;
@@ -296,27 +305,33 @@ fn claude_version() -> &'static str {
     })
 }
 
-/// `claude --version`, first word, 10 s at most.
-fn claude_version_cmd() -> Option<String> {
-    let mut child = Command::new("claude")
-        .arg("--version")
+/// Run `prog args…` and return its stdout; a missing program is Err::NotFound, 10 s at most.
+fn cmd_stdout(prog: &str, args: &[&str]) -> Result<String, Err> {
+    let mut child = Command::new(prog)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .spawn()?;
     let start = Instant::now();
-    while child.try_wait().ok()?.is_none() {
+    while child.try_wait()?.is_none() {
         if start.elapsed() > Duration::from_secs(10) {
             let _ = child.kill();
             let _ = child.wait();
-            return None;
+            return other(format!("{prog} timed out"));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
-    out.split_whitespace().next().map(String::from)
+    if let Some(mut pipe) = child.stdout.take() {
+        pipe.read_to_string(&mut out)?;
+    }
+    Ok(out)
+}
+
+/// `claude --version`, first word.
+fn claude_version_cmd() -> Option<String> {
+    cmd_stdout("claude", &["--version"]).ok()?.split_whitespace().next().map(String::from)
 }
 
 fn claude(d: &str) -> Fetch {
@@ -671,6 +686,21 @@ fn antigravity_summary(summary: &Value) -> Result<Vec<Value>, Err> {
 
 // ---------- OpenRouter ----------
 
+/// One text column of every row of a read-only db (bytes read as lossy UTF-8).
+fn sqlite_texts(db: &str, sql: &str) -> Result<Vec<String>, Err> {
+    let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], |r| {
+        r.get::<_, String>(0).or_else(|_| r.get::<_, Vec<u8>>(0).map(|b| String::from_utf8_lossy(&b).into_owned()))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The first row of `sqlite_texts`; None when there is no row.
+fn sqlite_text(db: &str, sql: &str) -> Result<Option<String>, Err> {
+    Ok(sqlite_texts(db, sql)?.into_iter().next())
+}
+
 /// opencode keeps the key it uses in its database (its auth.json copy can be an old dead one).
 fn openrouter_key() -> Result<String, Err> {
     if let Some(k) = env::var("OPENROUTER_API_KEY").ok().filter(|k| !k.is_empty()) {
@@ -680,19 +710,13 @@ fn openrouter_key() -> Result<String, Err> {
     if !Path::new(&db).exists() {
         return Err(Err::NotFound);
     }
-    use rusqlite::OptionalExtension;
-    let conn = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let row: Option<String> = conn
-        .query_row(
-            "SELECT value FROM credential WHERE integration_id = 'openrouter' AND active ORDER BY time_updated DESC",
-            [],
-            |r| {
-                r.get::<_, String>(0)
-                    .or_else(|_| r.get::<_, Vec<u8>>(0).map(|b| String::from_utf8_lossy(&b).into_owned()))
-            },
-        )
-        .optional()?;
-    let Some(row) = row else { return Err(Err::NotFound) }; // no OpenRouter key in opencode
+    let Some(row) = sqlite_text(
+        &db,
+        "SELECT value FROM credential WHERE integration_id = 'openrouter' AND active ORDER BY time_updated DESC",
+    )?
+    else {
+        return Err(Err::NotFound); // no OpenRouter key in opencode
+    };
     Ok(text(key(&serde_json::from_str(&row)?, "key")?)?.to_string())
 }
 
@@ -705,15 +729,16 @@ fn openrouter(_: &str) -> Fetch {
 }
 
 /// Money, not a plan: "used" still drives the bar, "value" is what the label shows instead of a percent.
+fn money_bar(name: &str, total: f64, spent: f64, value: String, resets: Option<f64>) -> Value {
+    let used = if total != 0.0 { json!(round1(100.0 * spent / total)) } else { json!(100) };
+    json!({"name": name, "used": used, "resets": resets, "value": value})
+}
+
 fn openrouter_limits(credits: &Value, info: &Value, now: f64) -> Result<Vec<Value>, Err> {
-    let bar = |name: &str, total: f64, spent: f64, value: String, resets: Option<f64>| {
-        let used = if total != 0.0 { json!(round1(100.0 * spent / total)) } else { json!(100) };
-        json!({"name": name, "used": used, "resets": resets, "value": value})
-    };
     let total = num(key(credits, "total_credits")?)?;
     let spent = num(key(credits, "total_usage")?)?;
     let left = if total - spent > 0.0 { total - spent } else { 0.0 };
-    let mut out = vec![bar("Credits", total, spent, format!("${left:.2} left"), None)];
+    let mut out = vec![money_bar("Credits", total, spent, format!("${left:.2} left"), None)];
     // daily / weekly / monthly / None
     let period = match info.get("limit_reset").and_then(Value::as_str) {
         Some("daily") => Some("day"),
@@ -725,9 +750,242 @@ fn openrouter_limits(credits: &Value, info: &Value, now: f64) -> Result<Vec<Valu
         let limit = num(&info["limit"])?;
         let used = limit - num(key(info, "limit_remaining")?)?; // what OpenRouter enforces, BYOK included when it counts
         let name = period.map_or("Key limit".to_string(), |p| format!("Key this {p}"));
-        out.push(bar(&name, limit, used, format!("${used:.2}/${}", fmt_g(limit)), next_reset(period, now)));
+        out.push(money_bar(&name, limit, used, format!("${used:.2}/${}", fmt_g(limit)), next_reset(period, now)));
     }
     Ok(out)
+}
+
+// ---------- Mistral ----------
+
+fn mistral(_: &str) -> Fetch {
+    let cache = read_json(&format!("{}/.vibe/whoami_cache.json", home()))?;
+    let free_until = fs::read_to_string(format!("{}/.config/leftovers/mistral_free_until", home())).ok();
+    Ok((String::new(), mistral_limits(&cache, free_until.as_deref(), now())?, None))
+}
+
+fn mistral_dirs() -> Vec<String> {
+    vec!["mistral".into()]
+}
+
+/// No usage API exists: the newest cached "chat" plan entry gives the plan name, nothing more.
+fn mistral_limits(cache: &Value, free_until: Option<&str>, now: f64) -> Result<Vec<Value>, Err> {
+    let mut best: Option<(&Value, f64)> = None;
+    for entry in cache.as_object().into_iter().flat_map(Map::values) {
+        let Some(payload) = entry.get("payload") else { continue };
+        if payload.get("plan_type").and_then(Value::as_str) != Some("chat") {
+            continue;
+        }
+        let stored = entry.get("stored_at_timestamp").and_then(Value::as_f64).unwrap_or(0.0);
+        if best.is_none_or(|(_, s)| stored > s) {
+            best = Some((payload, stored));
+        }
+    }
+    let Some((payload, _)) = best else { return Err(Err::NotFound) };
+    let raw = str_of(payload.get("plan_name"));
+    let upper = raw.to_uppercase();
+    let label = match upper.as_str() {
+        "FREE" => "Free",
+        "INDIVIDUAL" => "Pro",
+        "EDU" => "Student",
+        "TEAM" => "Team",
+        _ => raw.as_str(),
+    };
+    let value = match free_until.map(str::trim).and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()) {
+        Some(date) => {
+            // the free period ends at the END of that date (next day 00:00 UTC)
+            let end = date.succ_opt().and_then(|d| d.and_hms_opt(0, 0, 0)).map(|t| t.and_utc().timestamp() as f64);
+            if end.is_some_and(|e| e > now) { format!("free until {}", date.format("%b %-d")) } else { "free period over".to_string() }
+        }
+        None => "active".to_string(),
+    };
+    Ok(vec![json!({"name": format!("{label} plan"), "used": 0, "resets": null, "value": value, "extra": true})])
+}
+
+// ---------- OpenCode ----------
+
+fn opencode(_: &str) -> Fetch {
+    let db = format!("{}/.local/share/opencode/opencode.db", home());
+    if !Path::new(&db).exists() {
+        return Err(Err::NotFound);
+    }
+    // A Console login without a Go plan and a separate Go key can both be active: try every one, newest first.
+    let rows = sqlite_texts(
+        &db,
+        "SELECT value FROM credential WHERE integration_id IN ('opencode','opencode-go') AND active ORDER BY time_updated DESC",
+    )?;
+    let mut expired = false;
+    for row in rows {
+        let Ok((token, org)) = serde_json::from_str::<Value>(&row).map_err(Err::from).and_then(|v| opencode_login(&v)) else {
+            continue; // an odd row must not hide a good one
+        };
+        let bearer = format!("Bearer {token}");
+        let mut headers: Vec<(&str, &str)> = vec![("Authorization", bearer.as_str())];
+        if let Some(org) = &org {
+            headers.push(("x-opencode-org-id", org.as_str()));
+        }
+        match request("https://opencode.ai/zen/go/v1/usage", &headers, None) {
+            Err(ureq::Error::StatusCode(403)) => {} // this login has no Go plan: try the next
+            Err(ureq::Error::StatusCode(401)) => expired = true,
+            Err(e) => return Err(http_err(e)),
+            Ok(body) => return Ok((String::new(), opencode_limits(&serde_json::from_str::<Value>(&body)?)?, None)),
+        }
+    }
+    // nobody has a Go plan: hide, unless a login that might have one has expired
+    if expired { other("updates after next opencode use") } else { Err(Err::NotFound) }
+}
+
+fn opencode_dirs() -> Vec<String> {
+    vec!["opencode".into()]
+}
+
+/// The saved credential row: an OAuth login has `access`, an API key has `key`; the org id is optional.
+fn opencode_login(v: &Value) -> Result<(String, Option<String>), Err> {
+    let token = v
+        .get("access")
+        .and_then(Value::as_str)
+        .or_else(|| v.get("key").and_then(Value::as_str))
+        .ok_or_else(|| Err::Missing("key".into()))?
+        .to_string();
+    let org = v.get("metadata").and_then(|m| m.get("orgID")).and_then(Value::as_str).map(String::from);
+    Ok((token, org))
+}
+
+fn opencode_limits(data: &Value) -> Result<Vec<Value>, Err> {
+    let usage = key(data, "usage")?;
+    let mut limits = vec![];
+    for (k, name) in [("rolling", "5h"), ("weekly", "Weekly"), ("monthly", "Monthly")] {
+        if let Some(w) = usage.get(k).filter(|w| truthy(w)) {
+            let used = if w.get("status").and_then(Value::as_str) == Some("rate-limited") {
+                json!(100)
+            } else {
+                key(w, "percent")?.clone()
+            };
+            limits.push(json!({"name": name, "used": used, "resets": reset_secs(w.get("resetsAt"))}));
+        }
+    }
+    Ok(limits)
+}
+
+// ---------- fx ----------
+
+fn fx(_: &str) -> Fetch {
+    if !Path::new(&format!("{}/.fx/auth.json", home())).exists() {
+        return Err(Err::NotFound);
+    }
+    Ok((String::new(), fx_limits(&cmd_stdout("fx", &["credits"])?)?, None))
+}
+
+fn fx_dirs() -> Vec<String> {
+    vec!["fx".into()]
+}
+
+/// `fx credits` prints `[credits] balance=4.717307997` / `[credits] used=0.282692003` lines.
+fn fx_limits(out: &str) -> Result<Vec<Value>, Err> {
+    let mut balance = None;
+    let mut used = None;
+    for line in out.lines() {
+        let Some(rest) = line.strip_prefix("[credits] ") else { continue };
+        let Some((k, v)) = rest.split_once('=') else { continue };
+        match k {
+            "balance" => balance = v.parse::<f64>().ok(),
+            "used" => used = v.parse::<f64>().ok(),
+            _ => {}
+        }
+    }
+    let balance = balance.ok_or_else(|| Err::Missing("balance".into()))?;
+    let used = used.ok_or_else(|| Err::Missing("used".into()))?;
+    Ok(vec![money_bar("Credits", balance + used, used, format!("${balance:.2} left"), None)])
+}
+
+// ---------- Kiro ----------
+
+fn kiro(_: &str) -> Fetch {
+    let db = format!("{}/.local/share/kiro-cli/data.sqlite3", home());
+    if !Path::new(&db).exists() {
+        return Err(Err::NotFound);
+    }
+    let Some(row) = sqlite_text(&db, "SELECT value FROM auth_kv WHERE key = 'kirocli:social:token'")? else {
+        return Err(Err::NotFound);
+    };
+    let v: Value = serde_json::from_str(&row)?;
+    fresh(ts_str(text(key(&v, "expires_at")?)?)?, "kiro-cli")?;
+    let bearer = format!("Bearer {}", text(key(&v, "access_token")?)?);
+    let data = get(
+        &format!(
+            "https://q.us-east-1.amazonaws.com/getUsageLimits?origin=KIRO_CLI&profileArn={}&resourceType=AGENTIC_REQUEST",
+            quote_plus(text(key(&v, "profile_arn")?)?)
+        ),
+        &[("Authorization", bearer.as_str())],
+    )?;
+    Ok((String::new(), kiro_limits(&data)?, None))
+}
+
+fn kiro_dirs() -> Vec<String> {
+    vec!["kiro".into()]
+}
+
+fn kiro_limits(data: &Value) -> Result<Vec<Value>, Err> {
+    let mut limits = vec![];
+    for item in key(data, "usageBreakdownList")?.as_array().into_iter().flatten() {
+        let used = item.get("currentUsageWithPrecision").and_then(Value::as_f64).or_else(|| item.get("currentUsage").and_then(Value::as_f64));
+        let limit = item.get("usageLimitWithPrecision").and_then(Value::as_f64).or_else(|| item.get("usageLimit").and_then(Value::as_f64));
+        let (Some(used), Some(limit)) = (used, limit) else { continue };
+        let name = item.get("displayNamePlural").and_then(Value::as_str).unwrap_or("Credits");
+        limits.push(money_bar(name, limit, used, format!("{}/{}", fmt_g(used), fmt_g(limit)), reset_secs(item.get("nextDateReset"))));
+        if let Some(ft) = item.get("freeTrialInfo").filter(|f| f.is_object() && f.get("freeTrialStatus").and_then(Value::as_str) == Some("ACTIVE")) {
+            let t_used = ft.get("currentUsageWithPrecision").and_then(Value::as_f64).or_else(|| ft.get("currentUsage").and_then(Value::as_f64));
+            let t_limit = ft.get("usageLimitWithPrecision").and_then(Value::as_f64).or_else(|| ft.get("usageLimit").and_then(Value::as_f64));
+            if let (Some(tu), Some(tl)) = (t_used, t_limit) {
+                limits.push(money_bar("Trial credits", tl, tu, format!("{}/{}", fmt_g(tu), fmt_g(tl)), None)); // expiry isn't a reset: Bar would show an expired trial as refilled
+            }
+        }
+    }
+    Ok(limits)
+}
+
+// ---------- Nous ----------
+
+fn nous(_: &str) -> Fetch {
+    let auth = read_json(&format!("{}/.hermes/auth.json", home()))?;
+    let Some(n) = auth.get("providers").and_then(|p| p.get("nous")).filter(|n| n.is_object()) else {
+        return Err(Err::NotFound);
+    };
+    fresh(ts_str(text(key(n, "expires_at")?)?)?, "hermes")?;
+    let base = n.get("portal_base_url").and_then(Value::as_str).unwrap_or("https://portal.nousresearch.com").trim_end_matches('/');
+    let bearer = format!("Bearer {}", text(key(n, "access_token")?)?);
+    let data = get(&format!("{base}/api/oauth/account"), &[("Authorization", bearer.as_str()), ("Accept", "application/json")])?;
+    Ok((String::new(), nous_limits(&data)?, None))
+}
+
+fn nous_dirs() -> Vec<String> {
+    vec!["nous".into()]
+}
+
+fn nous_limits(data: &Value) -> Result<Vec<Value>, Err> {
+    if let Some(gauges) = data.get("usage_window").and_then(|u| u.get("gauges")).and_then(Value::as_array).filter(|g| !g.is_empty()) {
+        let mut limits = vec![];
+        for g in gauges {
+            let Some(used_bp) = g.get("used_bp").and_then(Value::as_f64) else { continue };
+            let name = g.get("label").and_then(Value::as_str).or_else(|| g.get("id").and_then(Value::as_str)).unwrap_or("Usage");
+            let mut bar = json!({"name": name, "used": json!(round1(used_bp / 100.0)), "resets": reset_secs(g.get("resets_at_ms"))});
+            if g.get("scope").and_then(Value::as_str) == Some("top_tier") {
+                bar["extra"] = json!(true); // only top-tier models stop at this one: others stay usable
+            }
+            limits.push(bar);
+        }
+        return Ok(limits);
+    }
+    // credits fallback: a free-model account with $0 must not drag the panel to 0%, hence extra
+    let sub = key(data, "subscription")?;
+    let purchased = data.get("purchased_credits_remaining").and_then(Value::as_f64).unwrap_or(0.0);
+    let left = sub.get("credits_remaining").and_then(Value::as_f64).unwrap_or(0.0) + purchased;
+    let monthly = sub.get("monthly_credits").and_then(Value::as_f64).unwrap_or(0.0);
+    let total = monthly + purchased;
+    let spent = (total - left).max(0.0);
+    let resets = if monthly > 0.0 { ts(sub.get("current_period_end"))? } else { None };
+    let mut bar = money_bar("Credits", total, spent, format!("${left:.2} left"), resets);
+    bar["extra"] = json!(true);
+    Ok(vec![bar])
 }
 
 // ---------- accounts ----------
@@ -853,12 +1111,17 @@ fn cache_write(path: &str, cache: &Map<String, Value>) -> io::Result<()> {
 
 fn main() {
     type Provider = (&'static str, fn(&str) -> Fetch, fn() -> Vec<String>);
-    let providers: [Provider; 5] = [
+    let providers: [Provider; 10] = [
         ("Claude", claude, claude_dirs),
         ("Codex", codex, codex_dirs),
         ("Grok", grok, grok_dirs),
         ("Antigravity", antigravity, antigravity_dirs),
         ("OpenRouter", openrouter, openrouter_dirs),
+        ("Mistral", mistral, mistral_dirs),
+        ("OpenCode", opencode, opencode_dirs),
+        ("fx", fx, fx_dirs),
+        ("Kiro", kiro, kiro_dirs),
+        ("Nous", nous, nous_dirs),
     ];
     let cache_path = format!("{}/.cache/leftovers.json", home());
     let mut cache = cache_read(&cache_path);
@@ -1564,5 +1827,138 @@ mod tests {
         fs::remove_dir_all(d.join("sessions")).unwrap();
         assert_eq!(super::codex(p), Err(Err::Missing("access_token".into())));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    // ---- the new providers' parsers ----
+
+    #[test]
+    fn reset_secs_variants() {
+        assert_eq!(reset_secs(Some(&json!(1798761600.0))), Some(1798761600.0));
+        assert_eq!(reset_secs(Some(&json!(1798761600000i64))), Some(1798761600.0)); // milliseconds
+        assert_eq!(reset_secs(Some(&json!("2026-12-23T00:00:00Z"))), Some(t("2026-12-23T00:00:00Z")));
+        assert_eq!(reset_secs(Some(&json!(null))), None);
+        assert_eq!(reset_secs(None), None);
+        assert_eq!(reset_secs(Some(&json!(true))), None);
+        assert_eq!(reset_secs(Some(&json!({}))), None);
+    }
+
+    #[test]
+    fn fx_credits() {
+        assert_eq!(
+            fx_limits("[credits] balance=4.717307997\n[credits] used=0.282692003\n").unwrap(),
+            vec![json!({"name": "Credits", "used": 5.7, "resets": null, "value": "$4.72 left"})]
+        );
+        assert_eq!(fx_limits("[credits] balance=1.0\n"), Err(Err::Missing("used".into())));
+        assert_eq!(fx_limits(""), Err(Err::Missing("balance".into())));
+    }
+
+    #[test]
+    fn kiro_usage_limits() {
+        let base = json!({"usageBreakdownList": [{"displayNamePlural": "Credits", "currentUsage": 0, "currentUsageWithPrecision": 12.5,
+            "usageLimit": 50, "usageLimitWithPrecision": 50.0, "nextDateReset": 1.7987616E+9, "freeTrialInfo": null}]});
+        assert_eq!(
+            kiro_limits(&base).unwrap(),
+            vec![json!({"name": "Credits", "used": 25.0, "resets": 1798761600.0, "value": "12.5/50"})]
+        );
+        let mut trial = base.clone();
+        trial["usageBreakdownList"][0]["freeTrialInfo"] =
+            json!({"freeTrialStatus": "ACTIVE", "currentUsageWithPrecision": 1.0, "usageLimitWithPrecision": 500.0, "freeTrialExpiry": 1.7990000E+9});
+        assert_eq!(
+            kiro_limits(&trial).unwrap(),
+            vec![
+                json!({"name": "Credits", "used": 25.0, "resets": 1798761600.0, "value": "12.5/50"}),
+                json!({"name": "Trial credits", "used": 0.2, "resets": null, "value": "1/500"}),
+            ]
+        );
+        trial["usageBreakdownList"][0]["freeTrialInfo"]["freeTrialStatus"] = json!("EXPIRED");
+        assert_eq!(kiro_limits(&trial).unwrap().len(), 1);
+        assert_eq!(kiro_limits(&json!({})), Err(Err::Missing("usageBreakdownList".into())));
+        assert_eq!(kiro_limits(&json!({"usageBreakdownList": []})).unwrap(), Vec::<Value>::new());
+    }
+
+    #[test]
+    fn opencode_usage() {
+        let data = json!({"usage": {
+            "rolling": {"status": "ok", "percent": 12, "resetsAt": "2026-12-02T05:00:00Z"},
+            "weekly": {"status": "rate-limited", "percent": 97, "resetsAt": 1798000000000i64},
+            "monthly": {"status": "ok", "percent": 3.5, "resetsAt": 1798761600}
+        }});
+        assert_eq!(
+            opencode_limits(&data).unwrap(),
+            vec![
+                json!({"name": "5h", "used": 12, "resets": t("2026-12-02T05:00:00Z")}),
+                json!({"name": "Weekly", "used": 100, "resets": 1798000000.0}),
+                json!({"name": "Monthly", "used": 3.5, "resets": 1798761600.0}),
+            ]
+        );
+        assert_eq!(opencode_limits(&json!({})), Err(Err::Missing("usage".into())));
+        assert_eq!(
+            opencode_login(&json!({"type": "oauth", "access": "tok-a", "metadata": {"orgID": "org-1"}})).unwrap(),
+            ("tok-a".to_string(), Some("org-1".to_string()))
+        );
+        assert_eq!(opencode_login(&json!({"key": "tok-k"})).unwrap(), ("tok-k".to_string(), None));
+        assert_eq!(opencode_login(&json!({})), Err(Err::Missing("key".into())));
+    }
+
+    #[test]
+    fn nous_portal() {
+        let free = json!({"subscription": {"plan": "Free", "monthly_credits": 0, "current_period_end": "2026-12-20T08:29:41.000Z", "credits_remaining": 0},
+            "purchased_credits_remaining": 0});
+        assert_eq!(
+            nous_limits(&free).unwrap(),
+            vec![json!({"name": "Credits", "used": 100, "resets": null, "value": "$0.00 left", "extra": true})]
+        );
+        let paid = json!({"subscription": {"monthly_credits": 20, "credits_remaining": 5, "current_period_end": "2026-12-20T08:29:41Z"},
+            "purchased_credits_remaining": 0});
+        assert_eq!(
+            nous_limits(&paid).unwrap(),
+            vec![json!({"name": "Credits", "used": 75.0, "resets": t("2026-12-20T08:29:41Z"), "value": "$5.00 left", "extra": true})]
+        );
+        let gauges = json!({"usage_window": {"gauges": [
+            {"id": "day", "scope": "all", "label": "Daily", "used_bp": 2500, "resets_at_ms": 1798761600000i64},
+            {"id": "week", "scope": "top_tier", "label": "Weekly top tier", "used_bp": 10000},
+            {"id": "bad", "label": "Bad"}
+        ]}, "subscription": {}});
+        assert_eq!(
+            nous_limits(&gauges).unwrap(),
+            vec![
+                json!({"name": "Daily", "used": 25.0, "resets": 1798761600.0}),
+                json!({"name": "Weekly top tier", "used": 100.0, "resets": null, "extra": true}),
+            ]
+        );
+        assert_eq!(nous_limits(&json!({})), Err(Err::Missing("subscription".into())));
+    }
+
+    #[test]
+    fn sqlite_rows_in_order() {
+        let d = tmp("sqlite");
+        let db = d.join("t.db");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch("CREATE TABLE c (v TEXT, t INTEGER); INSERT INTO c VALUES ('old', 1), ('new', 2);").unwrap();
+        drop(c);
+        let sql = "SELECT v FROM c ORDER BY t DESC";
+        let p = db.to_str().unwrap();
+        assert_eq!(sqlite_texts(p, sql).unwrap(), vec!["new", "old"]);
+        assert_eq!(sqlite_text(p, sql).unwrap().as_deref(), Some("new"));
+        assert_eq!(sqlite_text(p, "SELECT v FROM c WHERE t > 9").unwrap(), None);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mistral_plan() {
+        let now = utc(2026, 12, 2, 12, 0);
+        let cache = json!({
+            "h1": {"stored_at_timestamp": 100, "payload": {"plan_type": "chat", "plan_name": "FREE"}},
+            "h2": {"stored_at_timestamp": 200, "payload": {"plan_type": "chat", "plan_name": "INDIVIDUAL"}},
+            "h3": {"stored_at_timestamp": 999, "payload": {"plan_type": "api", "plan_name": "TEAM"}}
+        });
+        let expect = |value: &str| vec![json!({"name": "Pro plan", "used": 0, "resets": null, "value": value, "extra": true})];
+        assert_eq!(mistral_limits(&cache, Some("2026-12-23"), now).unwrap(), expect("free until Dec 23"));
+        assert_eq!(mistral_limits(&cache, Some("2026-12-01"), now).unwrap(), expect("free period over"));
+        assert_eq!(mistral_limits(&cache, None, now).unwrap(), expect("active"));
+        assert_eq!(mistral_limits(&cache, Some("garbage"), now).unwrap(), expect("active"));
+        let api_only = json!({"h3": {"stored_at_timestamp": 999, "payload": {"plan_type": "api", "plan_name": "TEAM"}}});
+        assert_eq!(mistral_limits(&api_only, None, now), Err(Err::NotFound));
+        assert_eq!(mistral_limits(&json!({}), None, now), Err(Err::NotFound));
     }
 }

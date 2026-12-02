@@ -11,6 +11,11 @@ A KDE Plasma 6 widget that shows how much of your AI coding plans you have left,
 | Grok Build | `~/.grok/auth.json` | Weekly credits |
 | Antigravity | T3 Code's Antigravity login (`~/.t3/userdata/providers/antigravity/`) | Gemini, Claude & GPT |
 | OpenRouter | opencode's saved key, or `OPENROUTER_API_KEY` | Credits left, key budget (in $) |
+| Mistral | Vibe's plan cache (`~/.vibe/whoami_cache.json`) | Plan name only: Mistral has no usage API for subscribers. Put a date like `2026-12-23` in `~/.config/leftovers/mistral_free_until` to show "free until Dec 23" |
+| OpenCode | opencode's saved login in its database (Go subscription; hidden if there isn't one) | 5h, Weekly, Monthly |
+| fx | `fx credits` (Vercel AI Gateway, needs `fx login`) | Credits left (in $) |
+| Kiro | kiro-cli's GitHub login (`~/.local/share/kiro-cli/`) | Credits, plus trial credits if any |
+| Nous | Hermes Agent's login (`~/.hermes/auth.json`) | Usage windows, or credits left (in $) |
 
 **Multiple accounts:** every config dir is an account. Anything matching `~/.claude*/` or `~/.codex*/`
 is picked up automatically, so `CLAUDE_CONFIG_DIR=~/.claude_work claude` or `CODEX_HOME=~/.codex-work codex`
