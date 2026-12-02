@@ -12,10 +12,17 @@ PlasmoidItem {
     property var providers: []
     property real now: Date.now()
     readonly property string helper: Qt.resolvedUrl("../bin/leftovers").toString().replace("file://", "")
-    readonly property var hidden: Plasmoid.configuration.hiddenProviders || []  // unticked in Configure…
+    readonly property var hidden: {
+        const out = []
+        for (const p of (Plasmoid.configuration.hiddenProviders || [])) {
+            const name = p === "Grok" ? "Grok Build" : p
+            if (!out.includes(name)) out.push(name)
+        }
+        return out
+    }
     // "|| exit" forces a shell: run directly, a binary for another CPU fails silently and never reports back.
     readonly property string command: `'${helper}'` + (hidden.length > 0 ? ` --skip '${hidden.join(",")}'` : "") + " || exit"
-    readonly property var tints: ({ Claude: "#d97757", Codex: "#ffffff", Grok: "#a1a1aa", Antigravity: "#4c8bf5", OpenRouter: "#8b8ff8", Mistral: "#ff7000", OpenCode: "#34d399", fx: "#f472b6", Kiro: "#a855f7", Nous: "#facc15" })
+    readonly property var tints: ({ Claude: "#d97757", Codex: "#ffffff", "Grok Build": "#a1a1aa", Antigravity: "#4c8bf5", OpenRouter: "#8b8ff8", Mistral: "#ff7000", OpenCode: "#34d399", fx: "#f472b6", Kiro: "#a855f7", Nous: "#facc15" })
     // QML hands JSON arrays back as list types without flatMap, hence the plain loop.
     // A reset that already passed means the numbers are stale until the next fetch: count it as unused, like Bar.
     readonly property var all: {
@@ -47,6 +54,12 @@ PlasmoidItem {
 
     function tint(name) { return tints[name] || "#a3a3a3" }
     function fetch() { exec.connectSource(command) }
+
+    Component.onCompleted: {
+        const raw = Plasmoid.configuration.hiddenProviders || []
+        if (raw.includes("Grok"))
+            Plasmoid.configuration.hiddenProviders = hidden
+    }
 
     onCommandChanged: {
         // Configure… changed the hidden list: drop those providers right away and re-fetch.
@@ -287,7 +300,7 @@ PlasmoidItem {
                 visible: root.providers.length === 0
                 text: root.failure ? root.failure
                      : root.hidden.length >= 10 ? "All providers are hidden. Right-click → Configure Leftovers… to show some."
-                     : "Log in to claude, codex, grok, T3 Code's Antigravity, opencode, Mistral Vibe, fx, Kiro or Hermes (Nous), or set OPENROUTER_API_KEY, and they'll show up here."
+                     : "Log in to claude, codex, Grok Build, T3 Code's Antigravity, opencode, Mistral Vibe, fx, Kiro or Hermes (Nous), or set OPENROUTER_API_KEY, and they'll show up here."
                 color: "#a3a3a3"
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true

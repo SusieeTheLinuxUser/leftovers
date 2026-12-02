@@ -9,20 +9,28 @@ KCM.SimpleKCM {
     property var cfg_hiddenProviders: []
     property var cfg_hiddenProvidersDefault: []
 
+    function isHidden(name) {
+        return root.cfg_hiddenProviders.includes(name)
+            || (name === "Grok Build" && root.cfg_hiddenProviders.includes("Grok"))
+    }
+
     Kirigami.FormLayout {
         Repeater {
-            model: ["Claude", "Codex", "Grok", "Antigravity", "OpenRouter", "Mistral", "OpenCode", "fx", "Kiro", "Nous"]
+            model: ["Claude", "Codex", "Grok Build", "Antigravity", "OpenRouter", "Mistral", "OpenCode", "fx", "Kiro", "Nous"]
             delegate: QQC2.CheckBox {
                 required property string modelData
                 required property int index
 
                 text: modelData
                 Kirigami.FormData.label: index === 0 ? "Show:" : ""
-                checked: !root.cfg_hiddenProviders.includes(modelData)
+                checked: !root.isHidden(modelData)
                 // New array, never an in-place change: the dialog's Apply button watches for it.
-                onToggled: root.cfg_hiddenProviders = checked
-                    ? root.cfg_hiddenProviders.filter(p => p !== modelData)
-                    : root.cfg_hiddenProviders.concat(modelData)
+                onToggled: {
+                    const drop = p => p !== modelData && !(modelData === "Grok Build" && p === "Grok")
+                    root.cfg_hiddenProviders = checked
+                        ? root.cfg_hiddenProviders.filter(drop)
+                        : root.cfg_hiddenProviders.filter(drop).concat(modelData)
+                }
             }
         }
     }
