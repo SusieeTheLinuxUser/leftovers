@@ -588,12 +588,17 @@ fn antigravity(d: &str) -> Fetch {
     // Antigravity's own CLI prints the same quota and needs no fresh token. It reports only the
     // account it is signed in to, so it is used only when there is a single account; its email
     // label comes from the saved login. Anything else goes through the API.
-    if let (Ok(oauth), [_]) = (read_json(&format!("{d}/antigravity-oauth-token")), &antigravity_dirs()[..]) {
+    let oauth = read_json(&format!("{d}/antigravity-oauth-token"));
+    if let (Ok(oauth), [_]) = (&oauth, &antigravity_dirs()[..]) {
         if let Some(limits) = antigravity_cli_usage() {
             return Ok((str_of(oauth.get("id_token_email")), limits, None));
         }
     }
-    antigravity_api(d)
+    match antigravity_api(d) {
+        // Logged in but no API credentials: a plain error keeps the cached bars instead of hiding them.
+        Err(Err::NotFound) if oauth.is_ok() => other("Antigravity CLI didn't answer"),
+        r => r,
+    }
 }
 
 /// Antigravity's CLI: a standalone `agy` on PATH, else the newest one T3 Code ships under
