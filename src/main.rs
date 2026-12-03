@@ -585,11 +585,13 @@ fn grok_limits(data: &Value) -> Result<Vec<Value>, Err> {
 // ---------- Antigravity ----------
 
 fn antigravity(d: &str) -> Fetch {
-    // Antigravity's own CLI prints the same quota and needs no fresh token. The saved login is still
-    // required (it hides accounts that never logged in), and its email stays the account label.
-    let oauth = read_json(&format!("{d}/antigravity-oauth-token"))?;
-    if let Some(limits) = antigravity_cli_usage() {
-        return Ok((str_of(oauth.get("id_token_email")), limits, None));
+    // Antigravity's own CLI prints the same quota and needs no fresh token. It reports only the
+    // account it is signed in to, so it is used only when there is a single account; its email
+    // label comes from the saved login. Anything else goes through the API.
+    if let (Ok(oauth), [_]) = (read_json(&format!("{d}/antigravity-oauth-token")), &antigravity_dirs()[..]) {
+        if let Some(limits) = antigravity_cli_usage() {
+            return Ok((str_of(oauth.get("id_token_email")), limits, None));
+        }
     }
     antigravity_api(d)
 }
@@ -648,7 +650,9 @@ fn antigravity_cli_limits(out: &str) -> Result<Vec<Value>, Err> {
     }
     let data = key(key(&v, "command")?, "data")?;
     let mut limits = vec![];
-    for group in data.get("groups").and_then(Value::as_array).into_iter().flatten() {
+    // A SUCCESS without groups is a changed format, not "no plan": error so the API is tried.
+    let groups = key(data, "groups")?.as_array().ok_or_else(|| Err::Missing("groups".into()))?;
+    for group in groups {
         let base = antigravity_group_name(&str_of(group.get("name")));
         for b in group.get("buckets").and_then(Value::as_array).into_iter().flatten() {
             if b.get("disabled").is_some_and(truthy) {
@@ -1746,6 +1750,7 @@ mod tests {
         assert!(antigravity_cli_limits(r#"{"status":"ERROR","command":{"data":{"groups":[]}}}"#).is_err());
         assert!(antigravity_cli_limits("not json").is_err());
         assert!(antigravity_cli_limits(r#"{"status":"SUCCESS"}"#).is_err());
+        assert!(antigravity_cli_limits(r#"{"status":"SUCCESS","command":{"data":{}}}"#).is_err());
     }
 
     #[test]
