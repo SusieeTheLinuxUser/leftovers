@@ -6,6 +6,7 @@ import org.kde.plasma.core as PlasmaCore
 import org.kde.plasma.components as PlasmaComponents
 import org.kde.plasma.plasma5support as P5Support
 import org.kde.kirigami as Kirigami
+import org.kde.notification
 
 PlasmoidItem {
     id: root
@@ -63,6 +64,31 @@ PlasmoidItem {
     }
     function fetch() { exec.connectSource(command) }
 
+    // "provider|account|limit" -> % used at the last fetch. Starts empty, so the first load never notifies;
+    // keys are kept when a provider drops out for a fetch, so its refill still counts when it comes back.
+    property var lastUsed: ({})
+    // A limit that was (nearly) used up and is now at most half used refilled: say so once.
+    function notifyRefills() {
+        const out = Object.assign({}, lastUsed), nowSecs = Date.now() / 1000
+        for (const p of providers)
+            for (const l of p.limits) {
+                const key = `${p.name}|${p.account}|${l.name}`
+                const used = l.resets && l.resets <= nowSecs ? 0 : l.used
+                if (Plasmoid.configuration.notifyRefills && lastUsed[key] >= 95 && used <= 50)
+                    refill.createObject(root, { title: `${p.name} is back!`, text: `${l.name} refilled` }).sendEvent()
+                out[key] = used
+            }
+        lastUsed = out
+    }
+    Component {
+        id: refill
+        Notification {
+            componentName: "plasma_workspace"  // Plasma's own generic event: no notifyrc to ship
+            eventId: "notification"
+            iconName: "office-chart-bar"
+        }
+    }
+
     Component.onCompleted: {
         const raw = Plasmoid.configuration.hiddenProviders || []
         if (raw.includes("Grok"))
@@ -93,6 +119,7 @@ PlasmoidItem {
                 root.providers = JSON.parse(data.stdout).providers
                 root.failure = ""
                 root.lastGood = Date.now()
+                root.notifyRefills()
             } catch (e) {
                 // 126/127: the shell couldn't run the binary (missing, or built for another CPU).
                 root.failure = [126, 127].includes(data["exit code"])
@@ -300,6 +327,8 @@ PlasmoidItem {
                             tint: provider.tint
                             tickets: index === 0 ? provider.account.tickets || 0 : 0  // once per account
                             value: modelData.value || ""
+                            ends: modelData.ends || null
+                            warnLeft: Plasmoid.configuration.warnLeft
                             now: root.now
                         }
                     }

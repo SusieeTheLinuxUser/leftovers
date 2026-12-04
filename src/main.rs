@@ -909,15 +909,16 @@ fn mistral_limits(cache: &Value, free_until: Option<&str>, now: f64) -> Result<V
         "TEAM" => "Team",
         _ => raw.as_str(),
     };
-    let value = match free_until.map(str::trim).and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()) {
+    // `ends` (epoch secs, only while the offer still runs) lets the widget count the days down.
+    let (value, ends) = match free_until.map(str::trim).and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()) {
         Some(date) => {
             // the free period ends at the END of that date (next day 00:00 UTC)
-            let end = date.succ_opt().and_then(|d| d.and_hms_opt(0, 0, 0)).map(|t| t.and_utc().timestamp() as f64);
-            if end.is_some_and(|e| e > now) { format!("free until {}", date.format("%b %-d")) } else { "free period over".to_string() }
+            let end = date.succ_opt().and_then(|d| d.and_hms_opt(0, 0, 0)).map(|t| t.and_utc().timestamp() as f64).filter(|&e| e > now);
+            (if end.is_some() { format!("free until {}", date.format("%b %-d")) } else { "free period over".to_string() }, end)
         }
-        None => "active".to_string(),
+        None => ("active".to_string(), None),
     };
-    Ok(vec![json!({"name": format!("{label} plan"), "used": 0, "resets": null, "value": value, "extra": true})])
+    Ok(vec![json!({"name": format!("{label} plan"), "used": 0, "resets": null, "value": value, "ends": ends, "extra": true})])
 }
 
 // ---------- OpenCode ----------
@@ -2212,11 +2213,15 @@ mod tests {
             "h2": {"stored_at_timestamp": 200, "payload": {"plan_type": "chat", "plan_name": "INDIVIDUAL"}},
             "h3": {"stored_at_timestamp": 999, "payload": {"plan_type": "api", "plan_name": "TEAM"}}
         });
-        let expect = |value: &str| vec![json!({"name": "Pro plan", "used": 0, "resets": null, "value": value, "extra": true})];
-        assert_eq!(mistral_limits(&cache, Some("2026-12-23"), now).unwrap(), expect("free until Dec 23"));
-        assert_eq!(mistral_limits(&cache, Some("2026-12-01"), now).unwrap(), expect("free period over"));
-        assert_eq!(mistral_limits(&cache, None, now).unwrap(), expect("active"));
-        assert_eq!(mistral_limits(&cache, Some("garbage"), now).unwrap(), expect("active"));
+        let expect = |value: &str, ends: Option<f64>| vec![json!({"name": "Pro plan", "used": 0, "resets": null, "value": value, "ends": ends, "extra": true})];
+        // ends at the start of the next day: Dec 24 00:00 UTC
+        let dec24 = utc(2026, 12, 24, 0, 0);
+        assert_eq!(mistral_limits(&cache, Some("2026-12-23"), now).unwrap(), expect("free until Dec 23", Some(dec24)));
+        assert_eq!(mistral_limits(&cache, Some("2026-12-23\n"), utc(2026, 12, 23, 23, 59)).unwrap(), expect("free until Dec 23", Some(dec24)));
+        assert_eq!(mistral_limits(&cache, Some("2026-12-23"), dec24).unwrap(), expect("free period over", None));
+        assert_eq!(mistral_limits(&cache, Some("2026-12-01"), now).unwrap(), expect("free period over", None));
+        assert_eq!(mistral_limits(&cache, None, now).unwrap(), expect("active", None));
+        assert_eq!(mistral_limits(&cache, Some("garbage"), now).unwrap(), expect("active", None));
         let api_only = json!({"h3": {"stored_at_timestamp": 999, "payload": {"plan_type": "api", "plan_name": "TEAM"}}});
         assert_eq!(mistral_limits(&api_only, None, now), Err(Err::NotFound));
         assert_eq!(mistral_limits(&json!({}), None, now), Err(Err::NotFound));
