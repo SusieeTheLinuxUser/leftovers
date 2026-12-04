@@ -1264,8 +1264,12 @@ fn main() {
     // Fetches only read their own login files and hit the network/run a CLI; nothing mutable is
     // shared (the statics are OnceLocks of Sync values), so they can all run at once.
     let fetched: Vec<Row> = std::thread::scope(|s| {
-        let handles: Vec<_> = tasks.iter().map(|(name, d, fetch)| s.spawn(|| (*name, d.clone(), fetch(d)))).collect();
-        handles.into_iter().map(|h| h.join().expect("fetch thread panicked")).collect()
+        // If the OS refuses a thread, run that fetch here instead of dropping its row.
+        let handles: Vec<_> = tasks.iter().map(|(name, d, fetch)| {
+            let job = || (*name, d.clone(), fetch(d));
+            std::thread::Builder::new().spawn_scoped(s, job).map_err(|_| job())
+        }).collect();
+        handles.into_iter().map(|h| h.map_or_else(|row| row, |h| h.join().expect("fetch thread panicked"))).collect()
     });
     for (name, d, fetched) in fetched {
         {
