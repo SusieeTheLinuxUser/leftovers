@@ -640,7 +640,10 @@ fn antigravity_cli() -> Option<PathBuf> {
 fn antigravity_cli_usage(email: &str) -> Option<Vec<Value>> {
     let cli = antigravity_cli()?;
     let dir = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(env::temp_dir);
-    let log = dir.join(format!("leftovers-antigravity-{}.log", std::process::id()));
+    // Accounts are fetched in parallel threads: one log per call, not just per process.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let log = dir.join(format!("leftovers-antigravity-{}-{n}.log", std::process::id()));
     let log_arg = log.to_string_lossy().into_owned();
     let run = cmd_stdout_status(&cli.to_string_lossy(), &["--log-file", &log_arg, "usage", "--json"]);
     let signed_in = fs::read_to_string(&log).ok().and_then(|l| antigravity_cli_email(&l).map(str::to_owned));
