@@ -991,7 +991,12 @@ fn fx(_: &str) -> Fetch {
     if !Path::new(&format!("{}/.fx/auth.json", home())).exists() {
         return Err(Err::NotFound);
     }
-    Ok((String::new(), fx_limits(&cmd_stdout("fx", &["credits"])?)?, None))
+    // Logged in but `fx` not on the widget's PATH: an ordinary error, so the cached bars stay visible.
+    let out = match cmd_stdout("fx", &["credits"]) {
+        Err(Err::NotFound) => other("fx CLI not found"),
+        r => r,
+    }?;
+    Ok((String::new(), fx_limits(&out)?, None))
 }
 
 fn fx_dirs() -> Vec<String> {
