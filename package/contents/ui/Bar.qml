@@ -7,7 +7,6 @@ ColumnLayout {
     property string label
     property real used
     property var resets  // epoch seconds, null while the window hasn't started
-    property color tint
     property int tickets  // free resets the provider gave you
     property string value  // shown instead of the percentage, e.g. "$15.10" for money
     property real now: Date.now()
@@ -32,7 +31,7 @@ ColumnLayout {
         Text {
             visible: bar.tickets > 0
             text: `🎟 ${bar.tickets}`
-            color: bar.tint
+            color: Kirigami.Theme.textColor
             font: Kirigami.Theme.smallFont
         }
         Text {
@@ -61,7 +60,7 @@ ColumnLayout {
             width: parent.width * bar.remaining / 100
             height: parent.height
             radius: parent.radius
-            color: bar.tint
+            color: Kirigami.Theme.textColor
             Behavior on width { NumberAnimation { duration: 400; easing.type: Easing.OutCubic } }
         }
     }

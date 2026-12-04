@@ -22,7 +22,7 @@ PlasmoidItem {
     }
     // "|| exit" forces a shell: run directly, a binary for another CPU fails silently and never reports back.
     readonly property string command: `'${helper}'` + (hidden.length > 0 ? ` --skip '${hidden.join(",")}'` : "") + " || exit"
-    // These are provider identity accents for the dots and bars, never text.
+    // Provider identity accents are only used for the dots; bars use theme text colors for contrast.
     readonly property var tints: ({ Claude: "#d97757", "Grok Build": "#a1a1aa", Antigravity: "#4c8bf5", OpenRouter: "#8b8ff8", Mistral: "#ff7000", OpenCode: "#34d399", fx: "#f472b6", Kiro: "#a855f7", Nous: "#facc15" })
     // QML hands JSON arrays back as list types without flatMap, hence the plain loop.
     // A reset that already passed means the numbers are stale until the next fetch: count it as unused, like Bar.
@@ -131,7 +131,7 @@ PlasmoidItem {
                 width: parent.width * root.lowestLeft / 100
                 height: parent.height
                 radius: parent.radius
-                color: root.lowest ? root.tint(root.lowest.provider) : Kirigami.Theme.highlightColor
+                color: Kirigami.Theme.textColor
             }
         }
     }
@@ -290,7 +290,6 @@ PlasmoidItem {
                             label: modelData.name
                             used: modelData.used
                             resets: modelData.resets
-                            tint: provider.tint
                             tickets: index === 0 ? provider.account.tickets || 0 : 0  // once per account
                             value: modelData.value || ""
                             now: root.now
