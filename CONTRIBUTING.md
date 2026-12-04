@@ -25,7 +25,7 @@ CI (`.github/workflows/build.yml`) checks every PR and push to `main`: it runs c
 ## Branches
 
 - `dev` is the default branch. Branch from `dev` and open PRs into `dev`.
-- `main` is prod. Releases are a PR from `dev` into `main`. Don't open PRs into `main`.
+- `main` is prod. Releases are a PR from `dev` into `main`. Don't open other PRs into `main`.
 
 ## Commits
 
