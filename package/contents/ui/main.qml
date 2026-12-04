@@ -23,6 +23,8 @@ PlasmoidItem {
     // "|| exit" forces a shell: run directly, a binary for another CPU fails silently and never reports back.
     readonly property string command: `'${helper}'` + (hidden.length > 0 ? ` --skip '${hidden.join(",")}'` : "") + " || exit"
     readonly property var tints: ({ Claude: "#d97757", Antigravity: "#4c8bf5", OpenRouter: "#8b8ff8", Mistral: "#ff7000", OpenCode: "#34d399", fx: "#f472b6", Kiro: "#a855f7", Nous: "#facc15" })
+    // Light themes: the pale tints, darkened by hand so a part-filled bar stands out from its grey track.
+    readonly property var lightTints: ({ Nous: "#a16207", OpenCode: "#047857" })
     // QML hands JSON arrays back as list types without flatMap, hence the plain loop.
     // A reset that already passed means the numbers are stale until the next fetch: count it as unused, like Bar.
     readonly property var all: {
@@ -57,7 +59,7 @@ PlasmoidItem {
             : name === "Grok Build" ? Kirigami.Theme.disabledTextColor
             : tints[name] || Kirigami.Theme.highlightColor
         return tints[name] && Kirigami.ColorUtils.brightnessForColor(Kirigami.Theme.backgroundColor) === Kirigami.ColorUtils.Light
-            ? Qt.darker(color, 1.35) : color
+            ? lightTints[name] || Qt.darker(color, 1.35) : color
     }
     function fetch() { exec.connectSource(command) }
 
