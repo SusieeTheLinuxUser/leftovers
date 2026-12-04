@@ -10,11 +10,16 @@ ColumnLayout {
     property color tint
     property int tickets  // free resets the provider gave you
     property string value  // shown instead of the percentage, e.g. "$15.10" for money
+    property var ends  // epoch seconds an offer runs out (Mistral's free period), null for none
+    property real warnLeft: 30  // % left below which the row turns red; 0 = never
     property real now: Date.now()
 
     readonly property real secs: resets ? resets - now / 1000 : 0
     // A reset that already passed means the numbers are stale until the next fetch: treat as full.
     readonly property real remaining: resets && secs <= 0 ? 100 : Math.max(0, Math.min(100, 100 - used))
+    readonly property bool low: remaining < warnLeft
+    // Counts the end day itself: an offer that ends at midnight tonight has "1 day left".
+    readonly property int daysLeft: ends ? Math.ceil((ends - now / 1000) / 86400) : 0
 
     spacing: 2
 
@@ -42,8 +47,15 @@ ColumnLayout {
             font: Kirigami.Theme.smallFont
         }
         Text {
-            text: bar.value || (bar.remaining <= 0 ? "empty" : `${Math.round(bar.remaining)}%`)
-            color: bar.remaining <= 10 ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
+            visible: bar.daysLeft > 0
+            text: bar.daysLeft === 1 ? "1 day left" : `${bar.daysLeft} days left`
+            // neutral = the theme's orange: the last week of an offer
+            color: bar.daysLeft <= 7 ? Kirigami.Theme.neutralTextColor : Kirigami.Theme.disabledTextColor
+            font: Kirigami.Theme.smallFont
+        }
+        Text {
+            text: (bar.value || (bar.remaining <= 0 ? "empty" : `${Math.round(bar.remaining)}%`)) + (bar.low ? " !" : "")
+            color: bar.low ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
             font.weight: Font.DemiBold
             font.features: { "tnum": 1 }
             horizontalAlignment: Text.AlignRight
@@ -61,7 +73,7 @@ ColumnLayout {
             width: parent.width * bar.remaining / 100
             height: parent.height
             radius: parent.radius
-            color: bar.tint
+            color: bar.low ? Kirigami.Theme.negativeTextColor : bar.tint
             Behavior on width { NumberAnimation { duration: 400; easing.type: Easing.OutCubic } }
         }
     }

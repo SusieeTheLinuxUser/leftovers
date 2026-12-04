@@ -8,6 +8,10 @@ KCM.SimpleKCM {
 
     property var cfg_hiddenProviders: []
     property var cfg_hiddenProvidersDefault: []
+    property alias cfg_warnLeft: warnLeft.value
+    property int cfg_warnLeftDefault: 30
+    property alias cfg_notifyRefills: notifyRefills.checked
+    property bool cfg_notifyRefillsDefault: true
 
     function isHidden(name) {
         return root.cfg_hiddenProviders.includes(name)
@@ -32,6 +36,22 @@ KCM.SimpleKCM {
                         : root.cfg_hiddenProviders.filter(drop).concat(modelData)
                 }
             }
+        }
+
+        Item { Kirigami.FormData.isSection: true }
+        QQC2.SpinBox {
+            id: warnLeft
+            Kirigami.FormData.label: "Warn below:"
+            from: 0
+            to: 100
+            stepSize: 5
+            textFromValue: v => v === 0 ? "never" : `${v}% left`
+            valueFromText: t => parseInt(t) || 0
+        }
+        QQC2.CheckBox {
+            id: notifyRefills
+            Kirigami.FormData.label: "Notifications:"
+            text: "When a used-up limit refills"
         }
     }
 }

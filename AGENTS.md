@@ -12,7 +12,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 ## Files
 - `src/main.rs` (Rust, one file; `Cargo.toml` at the root): the helper binary `leftovers`. Reads each CLI's
   saved login, calls the usage APIs, prints JSON
-  (`{"providers": [{name, account, limits: [{name, used, resets, value?, extra?}], tickets?, error?}]}`).
+  (`{"providers": [{name, account, limits: [{name, used, resets, value?, ends?, extra?}], tickets?, error?}]}`).
   Never rotates saved logins (Antigravity only mints a short-lived Google access token). `fx` runs its CLI (`fx credits`) instead of calling an API, and Antigravity prefers its own CLI (`antigravity usage --json`) with the API as a fallback.
   Providers (since 2026-12-02): Claude, Codex, Grok Build, Antigravity, OpenRouter, Mistral, OpenCode, fx, Kiro, Nous. A new one needs: fetch + parser fn, entry in `main()`, a name in `configGeneral.qml`, a tint in `main.qml`, a README row.
   `--skip Name,Name` skips providers entirely (main.qml passes the ones hidden in Configure…; `"Grok"` is aliased to `"Grok Build"` in `skipped()` and migrated in `main.qml` / `configGeneral.qml` for pre-rename configs). Expired logins stay read-only; the widget shows cached numbers and says they update after the next CLI use.
@@ -20,12 +20,22 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 - `package/contents/bin/leftovers`: where main.qml runs the helper from. Not in git: CI or the `install` step in README puts it there.
 - `.github/workflows/build.yml`: clippy, tests, static musl build, then `leftovers-<version>.plasmoid` as the
   `plasmoid` artifact of every run (and a GitHub release asset on `v*` tags). That file is what goes to the KDE Store.
-- `package/contents/config/main.xml` + `package/contents/config/config.qml`: the `hiddenProviders`
-  setting (KConfigXT) and the Configure… page list.
-- `package/contents/ui/configGeneral.qml`: one checkbox per provider; unticked ones are not fetched or shown.
+- `package/contents/config/main.xml` + `package/contents/config/config.qml`: the settings (KConfigXT:
+  `hiddenProviders`, `warnLeft` Int default 30, `notifyRefills` Bool default true) and the Configure… page list.
+- `package/contents/ui/configGeneral.qml`: one checkbox per provider (unticked ones are not fetched or shown),
+  the "Warn below" spin box (0 = "never") and the refill-notification checkbox.
 - `package/contents/ui/main.qml`: runs `bin/leftovers` every 5 min (shows a clear message if it can't run, or a "⚠ last refresh failed · last good one at HH:MM" line above the old bars), picks the lowest limit for the panel,
   draws the card with one section per provider and ‹ › to flip accounts.
-- `package/contents/ui/Bar.qml`: one limit row (label, reset countdown, % or `value`, bar).
+  `notifyRefills()` runs after each good parse: a limit key `provider|account|name` that was ≥95% used and is now
+  ≤50% (or its `resets` passed) sends one KNotification (`org.kde.notification`, Plasma's generic
+  `plasma_workspace`/`notification` event, so no notifyrc ships). `lastUsed` lives in memory and starts empty,
+  so the first load (and a plasmashell restart) never notifies; keys survive a fetch where the provider is missing.
+- `package/contents/ui/Bar.qml`: one limit row (label, reset countdown, "N days left" for `ends`, % or `value`, bar).
+  `low` (remaining < `warnLeft`) turns the bar and number `negativeTextColor` and adds " !".
+  `daysLeft` = ceil((ends − now) / 1 day), shown in `neutralTextColor` (orange) when ≤ 7.
+- Optional limit field `ends` (epoch secs): when an offer runs out. Only Mistral sets it (from
+  `mistral_free_until`, null once past). Grok has no renewal date in its billing reply while subscribed
+  (`currentPeriod.end` is the credit window, already shown as `resets`), so it has none.
 
 ## Test
 - `CARGO_BUILD_JOBS=2 nice -n 19 cargo clippy --all-targets -- -D warnings && cargo test`: the parsers on
