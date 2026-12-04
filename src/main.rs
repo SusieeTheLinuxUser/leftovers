@@ -512,7 +512,9 @@ fn codex_logs(d: &str) -> Result<Option<Vec<Value>>, Err> {
     for (_, path) in files {
         let Ok(bytes) = fs::read(&path) else { continue };
         for line in String::from_utf8_lossy(&bytes).lines().rev() {
-            if let Some(out) = codex_log_line(line)? {
+            // A malformed line (e.g. missing used_percent) must not abort the
+            // scan; skip it and keep looking at older lines/files.
+            if let Ok(Some(out)) = codex_log_line(line) {
                 return Ok(Some(out));
             }
         }
@@ -1588,9 +1590,9 @@ mod tests {
         let line = |used: f64| {
             format!(r#"{{"payload":{{"rate_limits":{{"primary":{{"window_minutes":43200,"used_percent":{used},"resets_at":1794000000}},"secondary":null}}}}}}"#)
         };
-        // oldest line first; a line without limits, one with only null windows, and a half-written last line
+        // Oldest first: unrelated data, null windows, then a malformed usage line and a half-written last line.
         let content = format!(
-            "{}\n{{\"payload\":{{\"type\":\"other\"}}}}\n{}\n{}\n{{\"payload\":{{\"rate_limits\":{{\"prim",
+            "{}\n{{\"payload\":{{\"type\":\"other\"}}}}\n{}\n{}\n{{\"payload\":{{\"rate_limits\":{{\"primary\":{{\"window_minutes\":300}}}}}}}}\n{{\"payload\":{{\"rate_limits\":{{\"prim",
             line(10.0),
             line(20.0),
             r#"{"payload":{"rate_limits":{"primary":null,"secondary":null}}}"#
