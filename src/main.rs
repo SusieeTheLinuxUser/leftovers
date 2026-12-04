@@ -988,11 +988,15 @@ fn opencode_limits(data: &Value) -> Result<Vec<Value>, Err> {
 // ---------- fx ----------
 
 fn fx(_: &str) -> Fetch {
-    if !Path::new(&format!("{}/.fx/auth.json", home())).exists() {
+    fx_with(&format!("{}/.fx/auth.json", home()), "fx")
+}
+
+fn fx_with(auth: &str, prog: &str) -> Fetch {
+    if !Path::new(auth).exists() {
         return Err(Err::NotFound);
     }
     // Logged in but `fx` not on the widget's PATH: an ordinary error, so the cached bars stay visible.
-    let out = match cmd_stdout("fx", &["credits"]) {
+    let out = match cmd_stdout(prog, &["credits"]) {
         Err(Err::NotFound) => other("fx CLI not found"),
         r => r,
     }?;
@@ -2052,6 +2056,12 @@ mod tests {
         // the API fallback path, directly (antigravity() would try the real CLI first on a dev machine)
         fs::write(d.join("acp_token.json"), "{}").unwrap();
         assert_eq!(super::antigravity_api(p), Err(Err::Missing("client_id".into())));
+        // fx: no login file hides the card; logged in but no CLI is an ordinary error (cached bars stay)
+        let (auth, cli) = (d.join("fx-auth.json"), d.join("no-such-fx"));
+        let (auth, cli) = (auth.to_str().unwrap(), cli.to_str().unwrap());
+        assert_eq!(super::fx_with(auth, cli), Err(Err::NotFound));
+        fs::write(auth, "{}").unwrap();
+        assert_eq!(super::fx_with(auth, cli), Err(Err::Other("fx CLI not found".into())));
         let _ = fs::remove_dir_all(&d);
     }
 
