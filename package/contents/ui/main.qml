@@ -22,8 +22,7 @@ PlasmoidItem {
     }
     // "|| exit" forces a shell: run directly, a binary for another CPU fails silently and never reports back.
     readonly property string command: `'${helper}'` + (hidden.length > 0 ? ` --skip '${hidden.join(",")}'` : "") + " || exit"
-    // Provider identity accents are only used for the dots; bars use theme text colors for contrast.
-    readonly property var tints: ({ Claude: "#d97757", "Grok Build": "#a1a1aa", Antigravity: "#4c8bf5", OpenRouter: "#8b8ff8", Mistral: "#ff7000", OpenCode: "#34d399", fx: "#f472b6", Kiro: "#a855f7", Nous: "#facc15" })
+    readonly property var tints: ({ Claude: "#d97757", Antigravity: "#4c8bf5", OpenRouter: "#8b8ff8", Mistral: "#ff7000", OpenCode: "#34d399", fx: "#f472b6", Kiro: "#a855f7", Nous: "#facc15" })
     // QML hands JSON arrays back as list types without flatMap, hence the plain loop.
     // A reset that already passed means the numbers are stale until the next fetch: count it as unused, like Bar.
     readonly property var all: {
@@ -53,7 +52,13 @@ PlasmoidItem {
     property bool reveal: false  // emails stay blurred until clicked
     property var picks: ({})  // provider name -> account index, kept on root so refreshes don't reset it
 
-    function tint(name) { return tints[name] || Kirigami.Theme.highlightColor }
+    function tint(name) {
+        const color = name === "Codex" ? Kirigami.Theme.textColor
+            : name === "Grok Build" ? Kirigami.Theme.disabledTextColor
+            : tints[name] || Kirigami.Theme.highlightColor
+        return tints[name] && Kirigami.ColorUtils.brightnessForColor(Kirigami.Theme.backgroundColor) === Kirigami.ColorUtils.Light
+            ? Qt.darker(color, 1.35) : color
+    }
     function fetch() { exec.connectSource(command) }
 
     Component.onCompleted: {
@@ -118,7 +123,7 @@ PlasmoidItem {
             id: compactLabel
             anchors.centerIn: parent
             text: root.lowest ? `${Math.round(root.lowestLeft)}%` : "…"
-            color: Kirigami.Theme.textColor
+            color: root.lowest ? root.tint(root.lowest.provider) : Kirigami.Theme.textColor
             font.weight: Font.DemiBold
         }
         Rectangle {
@@ -131,7 +136,7 @@ PlasmoidItem {
                 width: parent.width * root.lowestLeft / 100
                 height: parent.height
                 radius: parent.radius
-                color: Kirigami.Theme.textColor
+                color: root.lowest ? root.tint(root.lowest.provider) : Kirigami.Theme.highlightColor
             }
         }
     }
@@ -228,7 +233,7 @@ PlasmoidItem {
                         }
                         Text {
                             text: provider.group.name
-                            color: Kirigami.Theme.textColor
+                            color: provider.tint
                             font.weight: Font.DemiBold
                         }
                         Repeater {
@@ -290,6 +295,7 @@ PlasmoidItem {
                             label: modelData.name
                             used: modelData.used
                             resets: modelData.resets
+                            tint: provider.tint
                             tickets: index === 0 ? provider.account.tickets || 0 : 0  // once per account
                             value: modelData.value || ""
                             now: root.now
