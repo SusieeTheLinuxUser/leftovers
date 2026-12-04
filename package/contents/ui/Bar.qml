@@ -26,7 +26,7 @@ ColumnLayout {
     RowLayout {
         Text {
             text: bar.label
-            color: "#a3a3a3"
+            color: Kirigami.Theme.disabledTextColor
             Layout.fillWidth: true
         }
         Text {
@@ -38,12 +38,12 @@ ColumnLayout {
         Text {
             visible: bar.secs > 0
             text: `↻ ${bar.fmt(bar.secs)}`
-            color: "#5c5c5c"
+            color: Kirigami.Theme.disabledTextColor
             font: Kirigami.Theme.smallFont
         }
         Text {
             text: bar.value || (bar.remaining <= 0 ? "empty" : `${Math.round(bar.remaining)}%`)
-            color: bar.remaining <= 10 ? "#ff5c5c" : "#f5f5f5"
+            color: bar.remaining <= 10 ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
             font.weight: Font.DemiBold
             font.features: { "tnum": 1 }
             horizontalAlignment: Text.AlignRight
@@ -55,7 +55,7 @@ ColumnLayout {
         Layout.fillWidth: true
         implicitHeight: 3
         radius: height / 2
-        color: "#1c1c1c"
+        color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.15)
 
         Rectangle {
             width: parent.width * bar.remaining / 100
