@@ -587,13 +587,14 @@ fn grok_limits(data: &Value) -> Result<Vec<Value>, Err> {
 // ---------- Antigravity ----------
 
 fn antigravity(d: &str) -> Fetch {
-    // Antigravity's own CLI prints the same quota and needs no fresh token. It reports only the
-    // account it is signed in to, so it is used only when there is a single account; its email
-    // label comes from the saved login. Anything else goes through the API.
+    // Antigravity's own CLI prints the same quota and needs no fresh token, but it has its own
+    // login (the system keyring), so its numbers are used only when it says it is signed in to
+    // this account. Anything else goes through the API.
     let oauth = read_json(&format!("{d}/antigravity-oauth-token"));
-    if let (Ok(oauth), [_]) = (&oauth, &antigravity_dirs()[..]) {
-        if let Some(limits) = antigravity_cli_usage() {
-            return Ok((str_of(oauth.get("id_token_email")), limits, None));
+    if let Ok(oauth) = &oauth {
+        let email = str_of(oauth.get("id_token_email"));
+        if let Some(limits) = antigravity_cli_usage(&email) {
+            return Ok((email, limits, None));
         }
     }
     match antigravity_api(d) {
@@ -633,15 +634,31 @@ fn antigravity_cli() -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-/// `antigravity usage --json`; None when there is no binary, it times out, exits non-zero, or
-/// reports a status other than SUCCESS — the caller then falls back to the API.
-fn antigravity_cli_usage() -> Option<Vec<Value>> {
+/// `antigravity usage --json`; None when there is no binary, it times out, exits non-zero, reports
+/// a status other than SUCCESS, or isn't signed in to `email` — the caller then falls back to the
+/// API. The usage JSON names no account, so the signed-in one is read from the CLI's own log.
+fn antigravity_cli_usage(email: &str) -> Option<Vec<Value>> {
     let cli = antigravity_cli()?;
-    let (out, ok) = cmd_stdout_status(&cli.to_string_lossy(), &["usage", "--json"]).ok()?;
-    if !ok {
+    let dir = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(env::temp_dir);
+    // Accounts are fetched in parallel threads: one log per call, not just per process.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let log = dir.join(format!("leftovers-antigravity-{}-{n}.log", std::process::id()));
+    let log_arg = log.to_string_lossy().into_owned();
+    let run = cmd_stdout_status(&cli.to_string_lossy(), &["--log-file", &log_arg, "usage", "--json"]);
+    let signed_in = fs::read_to_string(&log).ok().and_then(|l| antigravity_cli_email(&l).map(str::to_owned));
+    let _ = fs::remove_file(&log);
+    let (out, ok) = run.ok()?;
+    if !ok || email.is_empty() || !signed_in?.eq_ignore_ascii_case(email) {
         return None;
     }
     antigravity_cli_limits(&out).ok()
+}
+
+/// The account in the CLI log's last "OAuth: authenticated successfully as <email>" line.
+fn antigravity_cli_email(log: &str) -> Option<&str> {
+    const MARK: &str = "authenticated successfully as ";
+    log.rfind(MARK).and_then(|i| log[i + MARK.len()..].split_whitespace().next())
 }
 
 /// "Gemini Models" -> "Gemini", "Claude & GPT Models" -> "Claude & GPT".
@@ -661,7 +678,8 @@ fn antigravity_cli_limits(out: &str) -> Result<Vec<Value>, Err> {
     let groups = key(data, "groups")?.as_array().ok_or_else(|| Err::Missing("groups".into()))?;
     for group in groups {
         let base = antigravity_group_name(&str_of(group.get("name")));
-        for b in group.get("buckets").and_then(Value::as_array).into_iter().flatten() {
+        // Missing or non-array buckets is a changed format: error so the API is tried, cache kept.
+        for b in key(group, "buckets")?.as_array().ok_or_else(|| Err::Missing("buckets".into()))? {
             if b.get("disabled").is_some_and(truthy) {
                 continue;
             }
@@ -1776,6 +1794,19 @@ mod tests {
         assert!(antigravity_cli_limits("not json").is_err());
         assert!(antigravity_cli_limits(r#"{"status":"SUCCESS"}"#).is_err());
         assert!(antigravity_cli_limits(r#"{"status":"SUCCESS","command":{"data":{}}}"#).is_err());
+        // malformed buckets is an error too (not "no plan"); an empty list is fine
+        let groups = |b: &str| format!(r#"{{"status":"SUCCESS","command":{{"data":{{"groups":[{{"name":"Gemini Models"{b}}}]}}}}}}"#);
+        assert!(antigravity_cli_limits(&groups(r#","buckets":{}"#)).is_err());
+        assert!(antigravity_cli_limits(&groups("")).is_err());
+        assert_eq!(antigravity_cli_limits(&groups(r#","buckets":[]"#)).unwrap(), Vec::<Value>::new());
+    }
+
+    #[test]
+    fn antigravity_cli_signed_in() {
+        let log = "I1204 server_oauth.go:226] OAuth: authenticated successfully as a@x.io\n\
+                   I1204 server_oauth.go:226] OAuth: authenticated successfully as b@y.io\nI1204 done";
+        assert_eq!(antigravity_cli_email(log), Some("b@y.io"));
+        assert_eq!(antigravity_cli_email("You are not logged into Antigravity."), None);
     }
 
     #[test]
