@@ -1227,6 +1227,8 @@ fn cache_write(path: &str, cache: &Map<String, Value>) -> io::Result<()> {
 
 fn main() {
     type Provider = (&'static str, fn(&str) -> Fetch, fn() -> Vec<String>);
+    type Task = (&'static str, String, fn(&str) -> Fetch);
+    type Row = (&'static str, String, Fetch);
     let providers: [Provider; 10] = [
         ("Claude", claude, claude_dirs),
         ("Codex", codex, codex_dirs),
@@ -1244,6 +1246,7 @@ fn main() {
     migrate_cache(&mut cache);
     let skip = skipped(&env::args().collect::<Vec<_>>());
     let mut result = vec![];
+    let mut tasks: Vec<Task> = vec![];
     for (name, fetch, dirs) in providers {
         if skip.contains(name) {
             continue; // unticked in the widget's Configure…: not even its login gets read
@@ -1255,10 +1258,21 @@ fn main() {
             }
         }
         for d in accounts {
+            tasks.push((name, d, fetch));
+        }
+    }
+    // Fetches only read their own login files and hit the network/run a CLI; nothing mutable is
+    // shared (the statics are OnceLocks of Sync values), so they can all run at once.
+    let fetched: Vec<Row> = std::thread::scope(|s| {
+        let handles: Vec<_> = tasks.iter().map(|(name, d, fetch)| s.spawn(|| (*name, d.clone(), fetch(d)))).collect();
+        handles.into_iter().map(|h| h.join().expect("fetch thread panicked")).collect()
+    });
+    for (name, d, fetched) in fetched {
+        {
             let cache_key = format!("{name}:{d}");
             let mut provider = Map::new();
             provider.insert("name".into(), name.into());
-            match fetch(&d) {
+            match fetched {
                 Ok((account, limits, tickets)) => {
                     // The Codex session-log fallback has no count: keep the last one rather than hide it.
                     let tickets = tickets.map_or_else(
