@@ -12,10 +12,19 @@ PlasmoidItem {
     property var providers: []
     property real now: Date.now()
     readonly property string helper: Qt.resolvedUrl("../bin/leftovers").toString().replace("file://", "")
-    readonly property var hidden: Plasmoid.configuration.hiddenProviders || []  // unticked in Configure…
+    readonly property var hidden: {
+        const out = []
+        for (const p of (Plasmoid.configuration.hiddenProviders || [])) {
+            const name = p === "Grok" ? "Grok Build" : p
+            if (!out.includes(name)) out.push(name)
+        }
+        return out
+    }
     // "|| exit" forces a shell: run directly, a binary for another CPU fails silently and never reports back.
     readonly property string command: `'${helper}'` + (hidden.length > 0 ? ` --skip '${hidden.join(",")}'` : "") + " || exit"
-    readonly property var tints: ({ Claude: "#d97757", Codex: "#ffffff", Grok: "#a1a1aa", Antigravity: "#4c8bf5", OpenRouter: "#8b8ff8" })
+    readonly property var tints: ({ Claude: "#d97757", Antigravity: "#4c8bf5", OpenRouter: "#8b8ff8", Mistral: "#ff7000", OpenCode: "#34d399", fx: "#f472b6", Kiro: "#a855f7", Nous: "#facc15" })
+    // Light themes: the pale tints, darkened by hand so a part-filled bar stands out from its grey track.
+    readonly property var lightTints: ({ Nous: "#a16207", OpenCode: "#047857" })
     // QML hands JSON arrays back as list types without flatMap, hence the plain loop.
     // A reset that already passed means the numbers are stale until the next fetch: count it as unused, like Bar.
     readonly property var all: {
@@ -45,8 +54,20 @@ PlasmoidItem {
     property bool reveal: false  // emails stay blurred until clicked
     property var picks: ({})  // provider name -> account index, kept on root so refreshes don't reset it
 
-    function tint(name) { return tints[name] || "#a3a3a3" }
+    function tint(name) {
+        const color = name === "Codex" ? Kirigami.Theme.textColor
+            : name === "Grok Build" ? Kirigami.Theme.disabledTextColor
+            : tints[name] || Kirigami.Theme.highlightColor
+        return tints[name] && Kirigami.ColorUtils.brightnessForColor(Kirigami.Theme.backgroundColor) === Kirigami.ColorUtils.Light
+            ? lightTints[name] || Qt.darker(color, 1.35) : color
+    }
     function fetch() { exec.connectSource(command) }
+
+    Component.onCompleted: {
+        const raw = Plasmoid.configuration.hiddenProviders || []
+        if (raw.includes("Grok"))
+            Plasmoid.configuration.hiddenProviders = hidden
+    }
 
     onCommandChanged: {
         // Configure… changed the hidden list: drop those providers right away and re-fetch.
@@ -58,7 +79,7 @@ PlasmoidItem {
         fetch()
     }
 
-    Plasmoid.backgroundHints: PlasmaCore.Types.NoBackground  // on the desktop the black card is the background
+    Plasmoid.backgroundHints: PlasmaCore.Types.NoBackground  // on the desktop the card itself is the background
     toolTipMainText: "Leftovers"
     toolTipSubText: failure || all.map(l => `${l.provider}${root.reveal && l.account ? ` (${l.account})` : ""} ${l.name}: ${l.value || `${Math.round(Math.max(0, 100 - l.used))}% left`}`).join("\n")
 
@@ -112,19 +133,19 @@ PlasmoidItem {
             anchors { top: compactLabel.bottom; left: compactLabel.left; right: compactLabel.right }
             height: 2
             radius: 1
-            color: Qt.rgba(1, 1, 1, 0.12)
+            color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.12)
             Rectangle {
                 width: parent.width * root.lowestLeft / 100
                 height: parent.height
                 radius: parent.radius
-                color: compactLabel.color
+                color: root.lowest ? root.tint(root.lowest.provider) : Kirigami.Theme.highlightColor
             }
         }
     }
 
     fullRepresentation: Item {
         id: card
-        // Hug the content: a bigger desktop box would otherwise just be empty black.
+        // Hug the content: a bigger desktop box would otherwise just be empty background.
         readonly property real pad: Kirigami.Units.largeSpacing * 1.5
         readonly property real fitHeight: content.implicitHeight + pad * 2
         Layout.preferredWidth: Kirigami.Units.gridUnit * 17
@@ -156,7 +177,7 @@ PlasmoidItem {
             y: -card.gap(1)
             width: card.width + card.gap(0) + card.gap(2)
             height: card.fitHeight + card.gap(1) + card.gap(3)
-            color: "#000000"
+            color: Kirigami.Theme.backgroundColor
             topLeftRadius: card.square(0, 1)
             topRightRadius: card.square(2, 1)
             bottomLeftRadius: card.square(0, 3)
@@ -171,7 +192,7 @@ PlasmoidItem {
             Text {
                 visible: root.failure !== "" && root.providers.length > 0
                 text: `⚠ last refresh failed · last good one at ${new Date(root.lastGood).toLocaleTimeString(Qt.locale(), Locale.ShortFormat)}`
-                color: "#e0a040"
+                color: Kirigami.Theme.neutralTextColor
                 font: Kirigami.Theme.smallFont
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
@@ -201,7 +222,8 @@ PlasmoidItem {
                         Layout.fillWidth: true
                         Layout.bottomMargin: Kirigami.Units.smallSpacing
                         implicitHeight: 1
-                        color: "#141414"
+                        color: Kirigami.Theme.textColor
+                        opacity: 0.15
                     }
                     RowLayout {
                         spacing: Kirigami.Units.smallSpacing * 1.5
@@ -221,7 +243,7 @@ PlasmoidItem {
                             delegate: Text {
                                 required property int modelData
                                 text: modelData < 0 ? "‹" : "›"
-                                color: arrow.containsMouse ? provider.tint : "#5c5c5c"
+                                color: arrow.containsMouse ? Kirigami.Theme.textColor : Kirigami.Theme.disabledTextColor
                                 font.weight: Font.DemiBold
                                 font.pointSize: Kirigami.Theme.defaultFont.pointSize * 1.3
                                 leftPadding: Kirigami.Units.smallSpacing
@@ -239,12 +261,12 @@ PlasmoidItem {
                         Text {
                             visible: provider.count > 1
                             text: `${provider.pick + 1}/${provider.count} ·`
-                            color: "#5c5c5c"
+                            color: Kirigami.Theme.disabledTextColor
                             font: Kirigami.Theme.smallFont
                         }
                         Text {
                             text: provider.account.account
-                            color: "#5c5c5c"
+                            color: Kirigami.Theme.disabledTextColor
                             font: Kirigami.Theme.smallFont
                             elide: Text.ElideMiddle
                             horizontalAlignment: Text.AlignRight
@@ -261,7 +283,7 @@ PlasmoidItem {
                     Text {
                         visible: !!provider.account.error
                         text: (provider.account.limits.length ? "last known numbers · " : "") + provider.account.error
-                        color: "#5c5c5c"
+                        color: Kirigami.Theme.disabledTextColor
                         font: Kirigami.Theme.smallFont
                         wrapMode: Text.Wrap
                         Layout.fillWidth: true
@@ -286,9 +308,9 @@ PlasmoidItem {
             Text {
                 visible: root.providers.length === 0
                 text: root.failure ? root.failure
-                     : root.hidden.length >= 5 ? "All providers are hidden. Right-click → Configure Leftovers… to show some."
-                     : "Log in to claude, codex, grok, T3 Code's Antigravity or opencode's OpenRouter and they'll show up here."
-                color: "#a3a3a3"
+                     : root.hidden.length >= 10 ? "All providers are hidden. Right-click → Configure Leftovers… to show some."
+                     : "Log in to claude, codex, Grok Build, T3 Code's Antigravity, opencode, Mistral Vibe, fx, Kiro or Hermes (Nous), or set OPENROUTER_API_KEY, and they'll show up here."
+                color: Kirigami.Theme.disabledTextColor
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
             }

@@ -182,13 +182,23 @@ fn ts_str(s: &str) -> Result<f64, Err> {
     Ok(micros as f64 / 1e6)
 }
 
+/// A reset time in any shape: epoch seconds, epoch milliseconds (> 1e11), or an ISO string.
+fn reset_secs(v: Option<&Value>) -> Option<f64> {
+    match v {
+        Some(Value::Number(n)) => n.as_f64().map(|f| if f > 1e11 { f / 1000.0 } else { f }),
+        Some(Value::String(s)) => ts_str(s).ok(),
+        _ => None,
+    }
+}
+
 /// OpenRouter resets key limits at midnight UTC (Mondays for weekly, the 1st for monthly).
 fn next_reset(period: Option<&str>, now: f64) -> Option<f64> {
     let period = period?;
     let today = DateTime::from_timestamp(now.floor() as i64, 0)?.date_naive();
     let date = match period {
         "day" => today.succ_opt()?,
-        "week" => today + chrono::Days::new(u64::from(7 - today.weekday().num_days_from_monday())),
+        // checked like the day and month branches: at NaiveDate::MAX the next Monday doesn't exist
+        "week" => today.checked_add_days(chrono::Days::new(u64::from(7 - today.weekday().num_days_from_monday())))?,
         _ => {
             let (y, m) = if today.month() == 12 { (today.year() + 1, 1) } else { (today.year(), today.month() + 1) };
             NaiveDate::from_ymd_opt(y, m, 1)?
@@ -295,27 +305,41 @@ fn claude_version() -> &'static str {
     })
 }
 
-/// `claude --version`, first word, 10 s at most.
-fn claude_version_cmd() -> Option<String> {
-    let mut child = Command::new("claude")
-        .arg("--version")
+/// Run `prog args…` and return its stdout and whether it exited zero; a missing program is
+/// Err::NotFound, 10 s at most.
+fn cmd_stdout_status(prog: &str, args: &[&str]) -> Result<(String, bool), Err> {
+    let mut child = Command::new(prog)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .spawn()?;
     let start = Instant::now();
-    while child.try_wait().ok()?.is_none() {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let mut out = String::new();
+            if let Some(mut pipe) = child.stdout.take() {
+                pipe.read_to_string(&mut out)?;
+            }
+            return Ok((out, status.success()));
+        }
         if start.elapsed() > Duration::from_secs(10) {
             let _ = child.kill();
             let _ = child.wait();
-            return None;
+            return other(format!("{prog} timed out"));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
-    out.split_whitespace().next().map(String::from)
+}
+
+/// Run `prog args…` and return its stdout; a missing program is Err::NotFound, 10 s at most.
+fn cmd_stdout(prog: &str, args: &[&str]) -> Result<String, Err> {
+    Ok(cmd_stdout_status(prog, args)?.0)
+}
+
+/// `claude --version`, first word.
+fn claude_version_cmd() -> Option<String> {
+    cmd_stdout("claude", &["--version"]).ok()?.split_whitespace().next().map(String::from)
 }
 
 fn claude(d: &str) -> Fetch {
@@ -346,14 +370,15 @@ fn claude(d: &str) -> Fetch {
 fn claude_parse(data: &Value, now: f64) -> Result<(Vec<Value>, i64), Err> {
     let grants = data.get("cedar_ember").filter(|v| truthy(v));
     let eligible = grants.and_then(|g| g.get("eligible")).is_some_and(truthy);
-    let mut tickets = 0;
+    let mut tickets = 0i64;
     for g in grants.and_then(|g| g.get("grants")).and_then(Value::as_array).into_iter().flatten() {
         if eligible
             && g.get("usable_now").is_some_and(truthy)
             && !g.get("paused").is_some_and(truthy)
             && ts(g.get("ends_at"))?.filter(|t| *t != 0.0).unwrap_or(1e12) > now
         {
-            tickets += g.get("resets_left").map_or(0, to_i64);
+            // saturate: a resets_left at the i64 bounds must not overflow the count
+            tickets = tickets.saturating_add(g.get("resets_left").map_or(0, to_i64));
         }
     }
     let mut limits = vec![];
@@ -487,7 +512,9 @@ fn codex_logs(d: &str) -> Result<Option<Vec<Value>>, Err> {
     for (_, path) in files {
         let Ok(bytes) = fs::read(&path) else { continue };
         for line in String::from_utf8_lossy(&bytes).lines().rev() {
-            if let Some(out) = codex_log_line(line)? {
+            // A malformed line (e.g. missing used_percent) must not abort the
+            // scan; skip it and keep looking at older lines/files.
+            if let Ok(Some(out)) = codex_log_line(line) {
                 return Ok(Some(out));
             }
         }
@@ -560,6 +587,115 @@ fn grok_limits(data: &Value) -> Result<Vec<Value>, Err> {
 // ---------- Antigravity ----------
 
 fn antigravity(d: &str) -> Fetch {
+    // Antigravity's own CLI prints the same quota and needs no fresh token, but it has its own
+    // login (the system keyring), so its numbers are used only when it says it is signed in to
+    // this account. Anything else goes through the API.
+    let oauth = read_json(&format!("{d}/antigravity-oauth-token"));
+    if let Ok(oauth) = &oauth {
+        let email = str_of(oauth.get("id_token_email"));
+        if let Some(limits) = antigravity_cli_usage(&email) {
+            return Ok((email, limits, None));
+        }
+    }
+    match antigravity_api(d) {
+        // Logged in but no API credentials: a plain error keeps the cached bars instead of hiding them.
+        Err(Err::NotFound) if oauth.is_ok() => other("Antigravity CLI didn't answer"),
+        r => r,
+    }
+}
+
+/// Antigravity's CLI: a standalone `agy` on PATH, else the newest one T3 Code ships under
+/// ~/.t3/tools/antigravity-acp/<arch>/versions/<hash>/.
+fn antigravity_cli() -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let on_path = env::var_os("PATH").and_then(|paths| {
+        env::split_paths(&paths)
+            .map(|d| d.join("agy"))
+            .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+    });
+    if let Some(p) = on_path {
+        return Some(p);
+    }
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for hash in subdirs(Path::new(&format!("{}/.t3/tools/antigravity-acp", home())))
+        .iter()
+        .flat_map(|arch| subdirs(&arch.join("versions")))
+    {
+        let p = hash.join("antigravity");
+        if let Ok(m) = fs::metadata(&p) {
+            if m.is_file() {
+                let modified = m.modified().unwrap_or(UNIX_EPOCH);
+                if best.as_ref().is_none_or(|(b, _)| modified > *b) {
+                    best = Some((modified, p));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// `antigravity usage --json`; None when there is no binary, it times out, exits non-zero, reports
+/// a status other than SUCCESS, or isn't signed in to `email` — the caller then falls back to the
+/// API. The usage JSON names no account, so the signed-in one is read from the CLI's own log.
+fn antigravity_cli_usage(email: &str) -> Option<Vec<Value>> {
+    let cli = antigravity_cli()?;
+    let dir = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(env::temp_dir);
+    // Accounts are fetched in parallel threads: one log per call, not just per process.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let log = dir.join(format!("leftovers-antigravity-{}-{n}.log", std::process::id()));
+    let log_arg = log.to_string_lossy().into_owned();
+    let run = cmd_stdout_status(&cli.to_string_lossy(), &["--log-file", &log_arg, "usage", "--json"]);
+    let signed_in = fs::read_to_string(&log).ok().and_then(|l| antigravity_cli_email(&l).map(str::to_owned));
+    let _ = fs::remove_file(&log);
+    let (out, ok) = run.ok()?;
+    if !ok || email.is_empty() || !signed_in?.eq_ignore_ascii_case(email) {
+        return None;
+    }
+    antigravity_cli_limits(&out).ok()
+}
+
+/// The account in the CLI log's last "OAuth: authenticated successfully as <email>" line.
+fn antigravity_cli_email(log: &str) -> Option<&str> {
+    const MARK: &str = "authenticated successfully as ";
+    log.rfind(MARK).and_then(|i| log[i + MARK.len()..].split_whitespace().next())
+}
+
+/// "Gemini Models" -> "Gemini", "Claude & GPT Models" -> "Claude & GPT".
+fn antigravity_group_name(group: &str) -> String {
+    group.strip_suffix(" Models").unwrap_or(group).to_string()
+}
+
+/// `antigravity usage --json`: one bar per enabled bucket, named after its group like the API path.
+fn antigravity_cli_limits(out: &str) -> Result<Vec<Value>, Err> {
+    let v: Value = serde_json::from_str(out)?;
+    if key(&v, "status")?.as_str() != Some("SUCCESS") {
+        return other("antigravity usage status is not SUCCESS");
+    }
+    let data = key(key(&v, "command")?, "data")?;
+    let mut limits = vec![];
+    // A SUCCESS without groups is a changed format, not "no plan": error so the API is tried.
+    let groups = key(data, "groups")?.as_array().ok_or_else(|| Err::Missing("groups".into()))?;
+    for group in groups {
+        let base = antigravity_group_name(&str_of(group.get("name")));
+        // Missing or non-array buckets is a changed format: error so the API is tried, cache kept.
+        for b in key(group, "buckets")?.as_array().ok_or_else(|| Err::Missing("buckets".into()))? {
+            if b.get("disabled").is_some_and(truthy) {
+                continue;
+            }
+            let name = match b.get("window").and_then(Value::as_str).unwrap_or("weekly") {
+                "weekly" => base.clone(),
+                w => format!("{base} {w}"),
+            };
+            let (_, shown) = antigravity_used(b.get("remaining_fraction"))?;
+            limits.push(json!({"name": name, "used": shown, "resets": ts(b.get("reset_time"))?}));
+        }
+    }
+    Ok(limits)
+}
+
+/// The unofficial Google API path, kept as a fallback when the CLI can't be used.
+fn antigravity_api(d: &str) -> Fetch {
     // Google never rotates refresh tokens, so minting an access token here can't log Antigravity out.
     let creds = read_json(&format!("{d}/acp_token.json"))?;
     let field = |k: &str| -> Result<String, Err> { Ok(quote_plus(text(key(&creds, k)?)?)) };
@@ -608,7 +744,8 @@ fn antigravity_used(fraction: Option<&Value>) -> Result<(f64, Value), Err> {
     Ok(match fraction {
         None => (100.0, json!(100)),
         Some(r) if r.is_i64() || r.is_u64() => {
-            let u = 100 * (1 - to_i64(r));
+            // saturate: a fraction outside 0..1 must not overflow i64 (the release build wraps)
+            let u = 100i64.saturating_mul(1i64.saturating_sub(to_i64(r)));
             (u as f64, json!(u))
         }
         Some(r) => {
@@ -668,6 +805,21 @@ fn antigravity_summary(summary: &Value) -> Result<Vec<Value>, Err> {
 
 // ---------- OpenRouter ----------
 
+/// One text column of every row of a read-only db (bytes read as lossy UTF-8).
+fn sqlite_texts(db: &str, sql: &str) -> Result<Vec<String>, Err> {
+    let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], |r| {
+        r.get::<_, String>(0).or_else(|_| r.get::<_, Vec<u8>>(0).map(|b| String::from_utf8_lossy(&b).into_owned()))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The first row of `sqlite_texts`; None when there is no row.
+fn sqlite_text(db: &str, sql: &str) -> Result<Option<String>, Err> {
+    Ok(sqlite_texts(db, sql)?.into_iter().next())
+}
+
 /// opencode keeps the key it uses in its database (its auth.json copy can be an old dead one).
 fn openrouter_key() -> Result<String, Err> {
     if let Some(k) = env::var("OPENROUTER_API_KEY").ok().filter(|k| !k.is_empty()) {
@@ -677,19 +829,13 @@ fn openrouter_key() -> Result<String, Err> {
     if !Path::new(&db).exists() {
         return Err(Err::NotFound);
     }
-    use rusqlite::OptionalExtension;
-    let conn = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let row: Option<String> = conn
-        .query_row(
-            "SELECT value FROM credential WHERE integration_id = 'openrouter' AND active ORDER BY time_updated DESC",
-            [],
-            |r| {
-                r.get::<_, String>(0)
-                    .or_else(|_| r.get::<_, Vec<u8>>(0).map(|b| String::from_utf8_lossy(&b).into_owned()))
-            },
-        )
-        .optional()?;
-    let Some(row) = row else { return Err(Err::NotFound) }; // no OpenRouter key in opencode
+    let Some(row) = sqlite_text(
+        &db,
+        "SELECT value FROM credential WHERE integration_id = 'openrouter' AND active ORDER BY time_updated DESC",
+    )?
+    else {
+        return Err(Err::NotFound); // no OpenRouter key in opencode
+    };
     Ok(text(key(&serde_json::from_str(&row)?, "key")?)?.to_string())
 }
 
@@ -702,15 +848,16 @@ fn openrouter(_: &str) -> Fetch {
 }
 
 /// Money, not a plan: "used" still drives the bar, "value" is what the label shows instead of a percent.
+fn money_bar(name: &str, total: f64, spent: f64, value: String, resets: Option<f64>) -> Value {
+    let used = if total != 0.0 { json!(round1(100.0 * spent / total)) } else { json!(100) };
+    json!({"name": name, "used": used, "resets": resets, "value": value})
+}
+
 fn openrouter_limits(credits: &Value, info: &Value, now: f64) -> Result<Vec<Value>, Err> {
-    let bar = |name: &str, total: f64, spent: f64, value: String, resets: Option<f64>| {
-        let used = if total != 0.0 { json!(round1(100.0 * spent / total)) } else { json!(100) };
-        json!({"name": name, "used": used, "resets": resets, "value": value})
-    };
     let total = num(key(credits, "total_credits")?)?;
     let spent = num(key(credits, "total_usage")?)?;
     let left = if total - spent > 0.0 { total - spent } else { 0.0 };
-    let mut out = vec![bar("Credits", total, spent, format!("${left:.2} left"), None)];
+    let mut out = vec![money_bar("Credits", total, spent, format!("${left:.2} left"), None)];
     // daily / weekly / monthly / None
     let period = match info.get("limit_reset").and_then(Value::as_str) {
         Some("daily") => Some("day"),
@@ -722,9 +869,251 @@ fn openrouter_limits(credits: &Value, info: &Value, now: f64) -> Result<Vec<Valu
         let limit = num(&info["limit"])?;
         let used = limit - num(key(info, "limit_remaining")?)?; // what OpenRouter enforces, BYOK included when it counts
         let name = period.map_or("Key limit".to_string(), |p| format!("Key this {p}"));
-        out.push(bar(&name, limit, used, format!("${used:.2}/${}", fmt_g(limit)), next_reset(period, now)));
+        out.push(money_bar(&name, limit, used, format!("${used:.2}/${}", fmt_g(limit)), next_reset(period, now)));
     }
     Ok(out)
+}
+
+// ---------- Mistral ----------
+
+fn mistral(_: &str) -> Fetch {
+    let cache = read_json(&format!("{}/.vibe/whoami_cache.json", home()))?;
+    let free_until = fs::read_to_string(format!("{}/.config/leftovers/mistral_free_until", home())).ok();
+    Ok((String::new(), mistral_limits(&cache, free_until.as_deref(), now())?, None))
+}
+
+fn mistral_dirs() -> Vec<String> {
+    vec!["mistral".into()]
+}
+
+/// No usage API exists: the newest cached "chat" plan entry gives the plan name, nothing more.
+fn mistral_limits(cache: &Value, free_until: Option<&str>, now: f64) -> Result<Vec<Value>, Err> {
+    let mut best: Option<(&Value, f64)> = None;
+    for entry in cache.as_object().into_iter().flat_map(Map::values) {
+        let Some(payload) = entry.get("payload") else { continue };
+        if payload.get("plan_type").and_then(Value::as_str) != Some("chat") {
+            continue;
+        }
+        let stored = entry.get("stored_at_timestamp").and_then(Value::as_f64).unwrap_or(0.0);
+        if best.is_none_or(|(_, s)| stored > s) {
+            best = Some((payload, stored));
+        }
+    }
+    let Some((payload, _)) = best else { return Err(Err::NotFound) };
+    let raw = str_of(payload.get("plan_name"));
+    let upper = raw.to_uppercase();
+    let label = match upper.as_str() {
+        "FREE" => "Free",
+        "INDIVIDUAL" => "Pro",
+        "EDU" => "Student",
+        "TEAM" => "Team",
+        _ => raw.as_str(),
+    };
+    let value = match free_until.map(str::trim).and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()) {
+        Some(date) => {
+            // the free period ends at the END of that date (next day 00:00 UTC)
+            let end = date.succ_opt().and_then(|d| d.and_hms_opt(0, 0, 0)).map(|t| t.and_utc().timestamp() as f64);
+            if end.is_some_and(|e| e > now) { format!("free until {}", date.format("%b %-d")) } else { "free period over".to_string() }
+        }
+        None => "active".to_string(),
+    };
+    Ok(vec![json!({"name": format!("{label} plan"), "used": 0, "resets": null, "value": value, "extra": true})])
+}
+
+// ---------- OpenCode ----------
+
+fn opencode(_: &str) -> Fetch {
+    let db = format!("{}/.local/share/opencode/opencode.db", home());
+    if !Path::new(&db).exists() {
+        return Err(Err::NotFound);
+    }
+    // A Console login without a Go plan and a separate Go key can both be active: try every one, newest first.
+    let rows = sqlite_texts(
+        &db,
+        "SELECT value FROM credential WHERE integration_id IN ('opencode','opencode-go') AND active ORDER BY time_updated DESC",
+    )?;
+    let mut expired = false;
+    for row in rows {
+        let Ok((token, org)) = serde_json::from_str::<Value>(&row).map_err(Err::from).and_then(|v| opencode_login(&v)) else {
+            continue; // an odd row must not hide a good one
+        };
+        let bearer = format!("Bearer {token}");
+        let mut headers: Vec<(&str, &str)> = vec![("Authorization", bearer.as_str())];
+        if let Some(org) = &org {
+            headers.push(("x-opencode-org-id", org.as_str()));
+        }
+        match request("https://opencode.ai/zen/go/v1/usage", &headers, None) {
+            Err(ureq::Error::StatusCode(403)) => {} // this login has no Go plan: try the next
+            Err(ureq::Error::StatusCode(401)) => expired = true,
+            Err(e) => return Err(http_err(e)),
+            Ok(body) => return Ok((String::new(), opencode_limits(&serde_json::from_str::<Value>(&body)?)?, None)),
+        }
+    }
+    // nobody has a Go plan: hide, unless a login that might have one has expired
+    if expired { other("updates after next opencode use") } else { Err(Err::NotFound) }
+}
+
+fn opencode_dirs() -> Vec<String> {
+    vec!["opencode".into()]
+}
+
+/// The saved credential row: an OAuth login has `access`, an API key has `key`; the org id is optional.
+fn opencode_login(v: &Value) -> Result<(String, Option<String>), Err> {
+    let token = v
+        .get("access")
+        .and_then(Value::as_str)
+        .or_else(|| v.get("key").and_then(Value::as_str))
+        .ok_or_else(|| Err::Missing("key".into()))?
+        .to_string();
+    let org = v.get("metadata").and_then(|m| m.get("orgID")).and_then(Value::as_str).map(String::from);
+    Ok((token, org))
+}
+
+fn opencode_limits(data: &Value) -> Result<Vec<Value>, Err> {
+    let usage = key(data, "usage")?;
+    let mut limits = vec![];
+    for (k, name) in [("rolling", "5h"), ("weekly", "Weekly"), ("monthly", "Monthly")] {
+        if let Some(w) = usage.get(k).filter(|w| truthy(w)) {
+            let used = if w.get("status").and_then(Value::as_str) == Some("rate-limited") {
+                json!(100)
+            } else {
+                key(w, "percent")?.clone()
+            };
+            limits.push(json!({"name": name, "used": used, "resets": reset_secs(w.get("resetsAt"))}));
+        }
+    }
+    Ok(limits)
+}
+
+// ---------- fx ----------
+
+fn fx(_: &str) -> Fetch {
+    fx_with(&format!("{}/.fx/auth.json", home()), "fx")
+}
+
+fn fx_with(auth: &str, prog: &str) -> Fetch {
+    if !Path::new(auth).exists() {
+        return Err(Err::NotFound);
+    }
+    // Logged in but `fx` not on the widget's PATH: an ordinary error, so the cached bars stay visible.
+    let out = match cmd_stdout(prog, &["credits"]) {
+        Err(Err::NotFound) => other("fx CLI not found"),
+        r => r,
+    }?;
+    Ok((String::new(), fx_limits(&out)?, None))
+}
+
+fn fx_dirs() -> Vec<String> {
+    vec!["fx".into()]
+}
+
+/// `fx credits` prints `[credits] balance=4.717307997` / `[credits] used=0.282692003` lines.
+fn fx_limits(out: &str) -> Result<Vec<Value>, Err> {
+    let mut balance = None;
+    let mut used = None;
+    for line in out.lines() {
+        let Some(rest) = line.strip_prefix("[credits] ") else { continue };
+        let Some((k, v)) = rest.split_once('=') else { continue };
+        match k {
+            "balance" => balance = v.parse::<f64>().ok(),
+            "used" => used = v.parse::<f64>().ok(),
+            _ => {}
+        }
+    }
+    let balance = balance.ok_or_else(|| Err::Missing("balance".into()))?;
+    let used = used.ok_or_else(|| Err::Missing("used".into()))?;
+    Ok(vec![money_bar("Credits", balance + used, used, format!("${balance:.2} left"), None)])
+}
+
+// ---------- Kiro ----------
+
+fn kiro(_: &str) -> Fetch {
+    let db = format!("{}/.local/share/kiro-cli/data.sqlite3", home());
+    if !Path::new(&db).exists() {
+        return Err(Err::NotFound);
+    }
+    let Some(row) = sqlite_text(&db, "SELECT value FROM auth_kv WHERE key = 'kirocli:social:token'")? else {
+        return Err(Err::NotFound);
+    };
+    let v: Value = serde_json::from_str(&row)?;
+    fresh(ts_str(text(key(&v, "expires_at")?)?)?, "kiro-cli")?;
+    let bearer = format!("Bearer {}", text(key(&v, "access_token")?)?);
+    let data = get(
+        &format!(
+            "https://q.us-east-1.amazonaws.com/getUsageLimits?origin=KIRO_CLI&profileArn={}&resourceType=AGENTIC_REQUEST",
+            quote_plus(text(key(&v, "profile_arn")?)?)
+        ),
+        &[("Authorization", bearer.as_str())],
+    )?;
+    Ok((String::new(), kiro_limits(&data)?, None))
+}
+
+fn kiro_dirs() -> Vec<String> {
+    vec!["kiro".into()]
+}
+
+fn kiro_limits(data: &Value) -> Result<Vec<Value>, Err> {
+    let mut limits = vec![];
+    for item in key(data, "usageBreakdownList")?.as_array().into_iter().flatten() {
+        let used = item.get("currentUsageWithPrecision").and_then(Value::as_f64).or_else(|| item.get("currentUsage").and_then(Value::as_f64));
+        let limit = item.get("usageLimitWithPrecision").and_then(Value::as_f64).or_else(|| item.get("usageLimit").and_then(Value::as_f64));
+        let (Some(used), Some(limit)) = (used, limit) else { continue };
+        let name = item.get("displayNamePlural").and_then(Value::as_str).unwrap_or("Credits");
+        limits.push(money_bar(name, limit, used, format!("{}/{}", fmt_g(used), fmt_g(limit)), reset_secs(item.get("nextDateReset"))));
+        if let Some(ft) = item.get("freeTrialInfo").filter(|f| f.is_object() && f.get("freeTrialStatus").and_then(Value::as_str) == Some("ACTIVE")) {
+            let t_used = ft.get("currentUsageWithPrecision").and_then(Value::as_f64).or_else(|| ft.get("currentUsage").and_then(Value::as_f64));
+            let t_limit = ft.get("usageLimitWithPrecision").and_then(Value::as_f64).or_else(|| ft.get("usageLimit").and_then(Value::as_f64));
+            if let (Some(tu), Some(tl)) = (t_used, t_limit) {
+                limits.push(money_bar("Trial credits", tl, tu, format!("{}/{}", fmt_g(tu), fmt_g(tl)), None)); // expiry isn't a reset: Bar would show an expired trial as refilled
+            }
+        }
+    }
+    Ok(limits)
+}
+
+// ---------- Nous ----------
+
+fn nous(_: &str) -> Fetch {
+    let auth = read_json(&format!("{}/.hermes/auth.json", home()))?;
+    let Some(n) = auth.get("providers").and_then(|p| p.get("nous")).filter(|n| n.is_object()) else {
+        return Err(Err::NotFound);
+    };
+    fresh(ts_str(text(key(n, "expires_at")?)?)?, "hermes")?;
+    let base = n.get("portal_base_url").and_then(Value::as_str).unwrap_or("https://portal.nousresearch.com").trim_end_matches('/');
+    let bearer = format!("Bearer {}", text(key(n, "access_token")?)?);
+    let data = get(&format!("{base}/api/oauth/account"), &[("Authorization", bearer.as_str()), ("Accept", "application/json")])?;
+    Ok((String::new(), nous_limits(&data)?, None))
+}
+
+fn nous_dirs() -> Vec<String> {
+    vec!["nous".into()]
+}
+
+fn nous_limits(data: &Value) -> Result<Vec<Value>, Err> {
+    if let Some(gauges) = data.get("usage_window").and_then(|u| u.get("gauges")).and_then(Value::as_array).filter(|g| !g.is_empty()) {
+        let mut limits = vec![];
+        for g in gauges {
+            let Some(used_bp) = g.get("used_bp").and_then(Value::as_f64) else { continue };
+            let name = g.get("label").and_then(Value::as_str).or_else(|| g.get("id").and_then(Value::as_str)).unwrap_or("Usage");
+            let mut bar = json!({"name": name, "used": json!(round1(used_bp / 100.0)), "resets": reset_secs(g.get("resets_at_ms"))});
+            if g.get("scope").and_then(Value::as_str) == Some("top_tier") {
+                bar["extra"] = json!(true); // only top-tier models stop at this one: others stay usable
+            }
+            limits.push(bar);
+        }
+        return Ok(limits);
+    }
+    // credits fallback: a free-model account with $0 must not drag the panel to 0%, hence extra
+    let sub = key(data, "subscription")?;
+    let purchased = data.get("purchased_credits_remaining").and_then(Value::as_f64).unwrap_or(0.0);
+    let left = sub.get("credits_remaining").and_then(Value::as_f64).unwrap_or(0.0) + purchased;
+    let monthly = sub.get("monthly_credits").and_then(Value::as_f64).unwrap_or(0.0);
+    let total = monthly + purchased;
+    let spent = (total - left).max(0.0);
+    let resets = if monthly > 0.0 { ts(sub.get("current_period_end"))? } else { None };
+    let mut bar = money_bar("Credits", total, spent, format!("${left:.2} left"), resets);
+    bar["extra"] = json!(true);
+    Ok(vec![bar])
 }
 
 // ---------- accounts ----------
@@ -732,6 +1121,11 @@ fn openrouter_limits(credits: &Value, info: &Value, now: f64) -> Result<Vec<Valu
 /// Account dirs set up as provider instances in T3 Code (Settings > Providers).
 fn t3(driver: &str, keys: &[&str]) -> Vec<String> {
     let Ok(settings) = read_json(&format!("{}/.t3/userdata/settings.json", home())) else { return vec![] };
+    t3_instances(&settings, driver, keys)
+}
+
+/// The filter over already-parsed settings, so tests can pass synthetic ones.
+fn t3_instances(settings: &Value, driver: &str, keys: &[&str]) -> Vec<String> {
     let Some(instances) = settings.get("providerInstances").and_then(Value::as_object) else { return vec![] };
     instances
         .values()
@@ -811,30 +1205,75 @@ fn why(name: &str, e: &Err) -> String {
     }
 }
 
+/// Migrate pre-rename cache keys ("Grok:<dir>" -> "Grok Build:<dir>").
+fn migrate_cache(cache: &mut Map<String, Value>) {
+    let old_keys: Vec<String> = cache.keys().filter(|k| k.starts_with("Grok:")).cloned().collect();
+    for old in old_keys {
+        if let Some(val) = cache.remove(&old) {
+            let new = format!("Grok Build:{}", &old["Grok:".len()..]);
+            cache.entry(new).or_insert(val);
+        }
+    }
+}
+
 /// Provider names after a --skip arg (comma separated); their logins and APIs are never touched.
 fn skipped(argv: &[String]) -> HashSet<String> {
     for (i, a) in argv.iter().enumerate() {
         if a == "--skip" && i + 1 < argv.len() {
-            return argv[i + 1].split(',').filter(|s| !s.is_empty()).map(String::from).collect();
+            return argv[i + 1]
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(|s| if s == "Grok" { "Grok Build".into() } else { s.into() })
+                .collect();
         }
     }
     HashSet::new()
 }
 
+// ---------- cache ----------
+
+/// The cached numbers from the last good run; an unreadable or non-object file is just an empty cache.
+fn cache_read(path: &str) -> Map<String, Value> {
+    fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// Write then rename: a second widget reading mid-write would see half a file and drop the whole cache.
+/// Best effort (the Python crashed here when the cache dir couldn't be made).
+fn cache_write(path: &str, cache: &Map<String, Value>) -> io::Result<()> {
+    if let Some(dir) = Path::new(path).parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = format!("{path}.{}", std::process::id());
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    // 0600: it holds account emails.
+    fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?
+        .write_all(serde_json::to_string(cache)?.as_bytes())?;
+    fs::rename(tmp, path)
+}
+
 fn main() {
     type Provider = (&'static str, fn(&str) -> Fetch, fn() -> Vec<String>);
-    let providers: [Provider; 5] = [
+    type Task = (&'static str, String, fn(&str) -> Fetch);
+    type Row = (&'static str, String, Fetch);
+    let providers: [Provider; 10] = [
         ("Claude", claude, claude_dirs),
         ("Codex", codex, codex_dirs),
-        ("Grok", grok, grok_dirs),
+        ("Grok Build", grok, grok_dirs),
         ("Antigravity", antigravity, antigravity_dirs),
         ("OpenRouter", openrouter, openrouter_dirs),
+        ("Mistral", mistral, mistral_dirs),
+        ("OpenCode", opencode, opencode_dirs),
+        ("fx", fx, fx_dirs),
+        ("Kiro", kiro, kiro_dirs),
+        ("Nous", nous, nous_dirs),
     ];
     let cache_path = format!("{}/.cache/leftovers.json", home());
-    let mut cache: Map<String, Value> =
-        fs::read_to_string(&cache_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let mut cache = cache_read(&cache_path);
+    migrate_cache(&mut cache);
     let skip = skipped(&env::args().collect::<Vec<_>>());
     let mut result = vec![];
+    let mut tasks: Vec<Task> = vec![];
     for (name, fetch, dirs) in providers {
         if skip.contains(name) {
             continue; // unticked in the widget's Configure…: not even its login gets read
@@ -846,10 +1285,25 @@ fn main() {
             }
         }
         for d in accounts {
+            tasks.push((name, d, fetch));
+        }
+    }
+    // Fetches only read their own login files and hit the network/run a CLI; nothing mutable is
+    // shared (the statics are OnceLocks of Sync values), so they can all run at once.
+    let fetched: Vec<Row> = std::thread::scope(|s| {
+        // If the OS refuses a thread, run that fetch here instead of dropping its row.
+        let handles: Vec<_> = tasks.iter().map(|(name, d, fetch)| {
+            let job = || (*name, d.clone(), fetch(d));
+            std::thread::Builder::new().spawn_scoped(s, job).map_err(|_| job())
+        }).collect();
+        handles.into_iter().map(|h| h.map_or_else(|row| row, |h| h.join().expect("fetch thread panicked"))).collect()
+    });
+    for (name, d, fetched) in fetched {
+        {
             let cache_key = format!("{name}:{d}");
             let mut provider = Map::new();
             provider.insert("name".into(), name.into());
-            match fetch(&d) {
+            match fetched {
                 Ok((account, limits, tickets)) => {
                     // The Codex session-log fallback has no count: keep the last one rather than hide it.
                     let tickets = tickets.map_or_else(
@@ -879,20 +1333,7 @@ fn main() {
             result.push(Value::Object(provider));
         }
     }
-    // Write then rename: a second widget reading mid-write would see half a file and drop the whole cache.
-    // Best effort (the Python crashed here when the cache dir couldn't be made).
-    let _ = (|| -> io::Result<()> {
-        if let Some(dir) = Path::new(&cache_path).parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let tmp = format!("{cache_path}.{}", std::process::id());
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        // 0600: it holds account emails.
-        fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?
-            .write_all(serde_json::to_string(&cache)?.as_bytes())?;
-        fs::rename(tmp, &cache_path)
-    })();
+    let _ = cache_write(&cache_path, &cache);
     println!("{}", json!({"providers": result}));
 }
 
@@ -932,6 +1373,16 @@ mod tests {
                 json!({"name": "Claude & GPT", "used": 25.0, "resets": null}),
             ]
         );
+    }
+
+    #[test]
+    fn antigravity_used_extreme_fractions() {
+        // fractions outside 0..1 must saturate instead of overflowing i64 (Python's ints can't)
+        assert_eq!(antigravity_used(Some(&json!(0))).unwrap(), (100.0, json!(100)));
+        assert_eq!(antigravity_used(Some(&json!(1))).unwrap(), (0.0, json!(0)));
+        assert_eq!(antigravity_used(Some(&json!(9223372036854775807i64))).unwrap().1, json!(-9223372036854775808i64));
+        assert_eq!(antigravity_used(Some(&json!(-9223372036854775808i64))).unwrap().1, json!(9223372036854775807i64));
+        assert_eq!(antigravity_used(Some(&json!(18446744073709551615u64))).unwrap().1, json!(-9223372036854775808i64));
     }
 
     #[test]
@@ -978,6 +1429,15 @@ mod tests {
     }
 
     #[test]
+    fn resets_at_max_date() {
+        // the week branch must give up (null resets) instead of adding days past NaiveDate::MAX
+        let max = NaiveDate::MAX.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() as f64;
+        assert_eq!(next_reset(Some("week"), max), None);
+        assert_eq!(next_reset(Some("day"), max), None);
+        assert_eq!(next_reset(Some("month"), max), None);
+    }
+
+    #[test]
     fn openrouter() {
         let now = utc(2026, 11, 6, 18, 30);
         let credits = json!({"total_credits": 20, "total_usage": 4.9});
@@ -1021,12 +1481,16 @@ mod tests {
 
     #[test]
     fn errors_and_args() {
-        assert_eq!(why("Grok", &Err::Missing("creditUsagePercent".into())), "Grok changed its usage page (no creditUsagePercent)");
-        assert_eq!(why("Grok", &Err::Missing(String::new())), "Grok changed its usage page (no )");
+        assert_eq!(
+            why("Grok Build", &Err::Missing("creditUsagePercent".into())),
+            "Grok Build changed its usage page (no creditUsagePercent)"
+        );
+        assert_eq!(why("Grok Build", &Err::Missing(String::new())), "Grok Build changed its usage page (no )");
         assert_eq!(why("Codex", &Err::Other("login expired".into())), "login expired");
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
-        assert_eq!(skipped(&a(&["limits.py", "--skip", "Grok,Codex"])), set(&["Grok", "Codex"]));
+        assert_eq!(skipped(&a(&["limits.py", "--skip", "Grok,Codex"])), set(&["Grok Build", "Codex"]));
+        assert_eq!(skipped(&a(&["limits.py", "--skip", "Grok Build,Codex"])), set(&["Grok Build", "Codex"]));
         assert_eq!(skipped(&a(&["limits.py"])), set(&[]));
         assert_eq!(skipped(&a(&["limits.py", "--skip", ""])), set(&[]));
         assert_eq!(skipped(&a(&["limits.py", "--skip"])), set(&[]));
@@ -1085,6 +1549,17 @@ mod tests {
         assert_eq!(limits[1]["name"], "Weekly Sonnet");
         // a limit without "utilization" is a changed API
         assert_eq!(claude_parse(&json!({"five_hour": {"resets_at": null}}), now), Err(Err::Missing("utilization".into())));
+    }
+
+    #[test]
+    fn claude_tickets_extreme_resets_left() {
+        // grants at the i64 bounds must saturate the ticket count, not overflow it
+        let now = utc(2026, 11, 10, 0, 0);
+        let data = json!({"cedar_ember": {"eligible": true, "grants": [
+            {"usable_now": true, "paused": false, "resets_left": 9223372036854775807i64, "ends_at": "2026-12-01T00:00:00Z"},
+            {"usable_now": true, "paused": false, "resets_left": 9223372036854775807i64, "ends_at": "2026-12-01T00:00:00Z"}
+        ]}});
+        assert_eq!(claude_parse(&data, now).unwrap().1, 9223372036854775807i64);
     }
 
     #[test]
@@ -1160,9 +1635,9 @@ mod tests {
         let line = |used: f64| {
             format!(r#"{{"payload":{{"rate_limits":{{"primary":{{"window_minutes":43200,"used_percent":{used},"resets_at":1794000000}},"secondary":null}}}}}}"#)
         };
-        // oldest line first; a line without limits, one with only null windows, and a half-written last line
+        // Oldest first: unrelated data, null windows, then a malformed usage line and a half-written last line.
         let content = format!(
-            "{}\n{{\"payload\":{{\"type\":\"other\"}}}}\n{}\n{}\n{{\"payload\":{{\"rate_limits\":{{\"prim",
+            "{}\n{{\"payload\":{{\"type\":\"other\"}}}}\n{}\n{}\n{{\"payload\":{{\"rate_limits\":{{\"primary\":{{\"window_minutes\":300}}}}}}}}\n{{\"payload\":{{\"rate_limits\":{{\"prim",
             line(10.0),
             line(20.0),
             r#"{"payload":{"rate_limits":{"primary":null,"secondary":null}}}"#
@@ -1209,5 +1684,541 @@ mod tests {
             Err::from(io::Error::from(io::ErrorKind::NotFound)),
             Err::NotFound
         );
+    }
+
+    // ---- shapes seen or plausible in the wild, none covered before ----
+
+    #[test]
+    fn t3_instances_shapes() {
+        let settings = json!({
+            "providerInstances": {
+                "ok": {"driver": "codex", "config": {"homePath": "~/codex-a", "shadowHomePath": "~/codex-b"}},
+                "noConfig": {"driver": "codex"}, // AGENTS.md: some instances have no config key at all
+                "nullConfig": {"driver": "codex", "config": null},
+                "wrongType": {"driver": "codex", "config": {"homePath": 5}},
+                "emptyPath": {"driver": "codex", "config": {"homePath": ""}},
+                "otherDriver": {"driver": "claudeAgent", "config": {"homePath": "~/claude"}},
+                "noDriver": {"config": {"homePath": "~/x"}},
+                "broken": "not an object"
+            },
+            "instancesArray": []
+        });
+        let h = home();
+        assert_eq!(
+            t3_instances(&settings, "codex", &["homePath", "shadowHomePath"]),
+            vec![format!("{h}/codex-a"), format!("{h}/codex-b")]
+        );
+        assert_eq!(t3_instances(&settings, "claudeAgent", &["homePath"]), vec![format!("{h}/claude")]);
+        assert_eq!(t3_instances(&json!({}), "codex", &["homePath"]), Vec::<String>::new());
+        assert_eq!(t3_instances(&json!({"providerInstances": []}), "codex", &["homePath"]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn claude_promo_scope_variants() {
+        let now = utc(2026, 11, 10, 0, 0);
+        let data = json!({"limits": [
+            {"kind": "weekly_scoped", "group": "weekly", "percent": 19, "scope": {"surface": {"display_name": "Chat"}}},
+            {"kind": "weekly_scoped", "group": "weekly", "percent": 8,
+             "scope": {"model": {"display_name": "Fable"}, "surface": {"display_name": "Chat"}}}
+        ]});
+        let (limits, _) = claude_parse(&data, now).unwrap();
+        assert_eq!(
+            limits,
+            vec![
+                json!({"name": "Weekly Chat", "used": 19, "resets": null, "extra": true}),
+                json!({"name": "Weekly Fable Chat", "used": 8, "resets": null, "extra": true}),
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_wham_edge_shapes() {
+        // windows present but null: nothing usable, main() turns the empty list into "no active plan"
+        let data = json!({"rate_limit": {"primary_window": null, "secondary_window": null}});
+        assert_eq!(codex_wham(&data).unwrap(), (Vec::<Value>::new(), 0));
+        assert_eq!(codex_wham(&json!({"rate_limit": null})).unwrap(), (Vec::<Value>::new(), 0));
+        // a window object whose fields are all null: the fetch fails and codex() falls back to the logs
+        let null_fields = json!({"rate_limit": {"primary_window": {"limit_window_seconds": null, "used_percent": null}}});
+        assert_eq!(codex_wham(&null_fields), Err(Err::Other("expected a number, got null".into())));
+    }
+
+    #[test]
+    fn antigravity_limits_skips_internals() {
+        // a model without quotaInfo (or a displayName) is a completion internal, not a pickable model
+        let models = json!({
+            "claude-opus": {"displayName": "Claude Opus"},
+            "tab_flash": {"quotaInfo": {"remainingFraction": 0}},
+            "gemini-3-flash": {"displayName": "Gemini 3 Flash", "quotaInfo": {"remainingFraction": 0.5}}
+        });
+        assert_eq!(
+            antigravity_limits(&models).unwrap(),
+            vec![json!({"name": "Gemini", "used": 50.0, "resets": null})]
+        );
+    }
+
+    #[test]
+    fn antigravity_summary_edge_shapes() {
+        // a group without a display name counts as Claude & GPT; a bucket without a fraction is used up
+        let summary = json!({"groups": [{"buckets": [{"window": "weekly"}]}]});
+        assert_eq!(antigravity_summary(&summary).unwrap(), vec![json!({"name": "Claude & GPT", "used": 100, "resets": null})]);
+        assert_eq!(antigravity_summary(&json!({})).unwrap(), Vec::<Value>::new());
+        // a "Claude & GPT 5h"-only summary replaces the fetchAvailableModels bar of the same group
+        let merged = antigravity_merge(
+            vec![json!({"name": "Claude & GPT", "used": 50, "resets": null})],
+            vec![json!({"name": "Claude & GPT 5h", "used": 75.0, "resets": null})],
+        );
+        assert_eq!(merged, vec![json!({"name": "Claude & GPT 5h", "used": 75.0, "resets": null})]);
+    }
+
+    #[test]
+    fn antigravity_cli_usage() {
+        // the real `antigravity usage --json` output, 2026-12-02
+        let out = r#"{"conversation_id":"","status":"SUCCESS","response":"...","command":{"name":"usage","data":{"description":"...","groups":[{"name":"Gemini Models","description":"...","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"...","window":"weekly","remaining_fraction":0.5758439898490906,"reset_time":"2026-12-09T19:57:51Z"}]}]}}}"#;
+        assert_eq!(
+            antigravity_cli_limits(out).unwrap(),
+            vec![json!({"name": "Gemini", "used": 42.4, "resets": t("2026-12-09T19:57:51Z")})]
+        );
+        // two groups, a non-weekly window, and a disabled bucket that is skipped
+        let two = json!({
+            "status": "SUCCESS",
+            "command": {"name": "usage", "data": {"groups": [
+                {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.5, "reset_time": "2026-12-09T19:57:51Z"}]},
+                {"name": "Claude & GPT Models", "buckets": [
+                    {"window": "weekly", "remaining_fraction": 0, "reset_time": "2026-12-03T12:48:24Z"},
+                    {"window": "5h", "remaining_fraction": 0.25, "reset_time": "2026-12-02T17:48:24Z"},
+                    {"window": "daily", "disabled": true, "remaining_fraction": 0.9}
+                ]}
+            ]}}
+        });
+        assert_eq!(
+            antigravity_cli_limits(&two.to_string()).unwrap(),
+            vec![
+                json!({"name": "Gemini", "used": 50.0, "resets": t("2026-12-09T19:57:51Z")}),
+                json!({"name": "Claude & GPT", "used": 100, "resets": t("2026-12-03T12:48:24Z")}),
+                json!({"name": "Claude & GPT 5h", "used": 75.0, "resets": t("2026-12-02T17:48:24Z")}),
+            ]
+        );
+        // anything but SUCCESS (or unparseable / missing data) is an error: antigravity() falls back to the API
+        assert!(antigravity_cli_limits(r#"{"status":"ERROR","command":{"data":{"groups":[]}}}"#).is_err());
+        assert!(antigravity_cli_limits("not json").is_err());
+        assert!(antigravity_cli_limits(r#"{"status":"SUCCESS"}"#).is_err());
+        assert!(antigravity_cli_limits(r#"{"status":"SUCCESS","command":{"data":{}}}"#).is_err());
+        // malformed buckets is an error too (not "no plan"); an empty list is fine
+        let groups = |b: &str| format!(r#"{{"status":"SUCCESS","command":{{"data":{{"groups":[{{"name":"Gemini Models"{b}}}]}}}}}}"#);
+        assert!(antigravity_cli_limits(&groups(r#","buckets":{}"#)).is_err());
+        assert!(antigravity_cli_limits(&groups("")).is_err());
+        assert_eq!(antigravity_cli_limits(&groups(r#","buckets":[]"#)).unwrap(), Vec::<Value>::new());
+    }
+
+    #[test]
+    fn antigravity_cli_signed_in() {
+        let log = "I1204 server_oauth.go:226] OAuth: authenticated successfully as a@x.io\n\
+                   I1204 server_oauth.go:226] OAuth: authenticated successfully as b@y.io\nI1204 done";
+        assert_eq!(antigravity_cli_email(log), Some("b@y.io"));
+        assert_eq!(antigravity_cli_email("You are not logged into Antigravity."), None);
+    }
+
+    #[test]
+    fn antigravity_group_names() {
+        assert_eq!(antigravity_group_name("Gemini Models"), "Gemini");
+        assert_eq!(antigravity_group_name("Claude & GPT Models"), "Claude & GPT");
+        assert_eq!(antigravity_group_name("Gemini"), "Gemini");
+        assert_eq!(antigravity_group_name(""), "");
+    }
+
+    #[test]
+    fn openrouter_key_limit_without_reset() {
+        // a limit with no (or an unknown) limit_reset has no next reset and keeps the plain name
+        let credits = json!({"total_credits": 20, "total_usage": 4.9});
+        let now = utc(2026, 11, 6, 18, 30);
+        for info in [
+            json!({"limit": 20, "limit_remaining": 18.5}),
+            json!({"limit": 20, "limit_reset": "fortnightly", "limit_remaining": 18.5}),
+        ] {
+            assert_eq!(
+                openrouter_limits(&credits, &info, now).unwrap()[1],
+                json!({"name": "Key limit", "used": 7.5, "resets": null, "value": "$1.50/$20"})
+            );
+        }
+    }
+
+    #[test]
+    fn grok_zero_usage() {
+        // 0% used is a live bar; only a MISSING creditUsagePercent means "no active plan"
+        let live = json!({"creditUsagePercent": 0, "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2026-11-14T18:59:33.334+00:00"}});
+        assert_eq!(
+            grok_limits(&live).unwrap(),
+            vec![json!({"name": "Weekly", "used": 0, "resets": t("2026-11-14T18:59:33.334+00:00")})]
+        );
+    }
+
+    #[test]
+    fn truthy_and_to_i64() {
+        for falsy in [Value::Null, json!(false), json!(0), json!(0.0), json!(-0.0), json!(""), json!([]), json!({})] {
+            assert!(!truthy(&falsy), "{falsy} should be falsy");
+        }
+        for truthy_v in [json!(true), json!(1), json!("x"), json!([0]), json!({"a": 0})] {
+            assert!(truthy(&truthy_v), "{truthy_v} should be truthy");
+        }
+        // Python's int() reads numeric strings; the port only reads numbers and everything else is 0
+        assert_eq!(to_i64(&json!(5)), 5);
+        assert_eq!(to_i64(&json!(2.7)), 2);
+        assert_eq!(to_i64(&json!("5")), 0);
+        assert_eq!(to_i64(&json!(1e19)), 9223372036854775807i64);
+    }
+
+    #[test]
+    fn ts_str_variants() {
+        // an offset-less time reads as UTC (documented divergence: Python reads it as local time)
+        assert_eq!(ts_str("2026-11-08T17:00:00").unwrap(), utc(2026, 11, 8, 17, 0));
+        // nine fractional digits truncate to microseconds, like Python's fromisoformat
+        assert_eq!(ts_str("2026-11-08T17:00:00.123456789Z").unwrap(), t("2026-11-08T17:00:00.123456Z"));
+        // a bare date is not accepted here (Python's fromisoformat would take it)
+        assert!(ts_str("2026-11-08").is_err());
+    }
+
+    #[test]
+    fn cmp_json_ordering() {
+        assert_eq!(cmp_json(&json!("b"), &json!("a")), Ordering::Greater);
+        assert_eq!(cmp_json(&json!(2), &json!(10)), Ordering::Less);
+        // mixed types can't happen inside one auth.json; non-numbers just sort before numbers
+        assert_eq!(cmp_json(&json!("5"), &json!(5)), Ordering::Less);
+        assert_eq!(cmp_json(&json!(5), &json!("5")), Ordering::Greater);
+        assert_eq!(cmp_json(&json!(null), &json!(null)), Ordering::Equal);
+    }
+
+    #[test]
+    fn dir_listing() {
+        let d = tmp("dirs");
+        fs::create_dir_all(d.join(".hidden")).unwrap();
+        fs::create_dir_all(d.join(".claude")).unwrap(); // the default dir: same length as the prefix
+        fs::create_dir_all(d.join(".claude-3")).unwrap();
+        fs::create_dir_all(d.join(".claude-2")).unwrap();
+        fs::create_dir_all(d.join("a/shadow")).unwrap();
+        fs::create_dir_all(d.join("b")).unwrap();
+        fs::write(d.join(".claude.json"), "{}").unwrap(); // a file, not a dir
+        // subdirs hides dot dirs and sorts; dirs_with_prefix needs at least one extra character and a dir
+        assert_eq!(subdirs(&d), vec![d.join("a"), d.join("b")]);
+        let p = d.to_str().unwrap();
+        assert_eq!(dirs_with_prefix(p, ".claude"), vec![format!("{p}/.claude-2"), format!("{p}/.claude-3")]);
+        assert_eq!(dirs_with_prefix(p, ".nonexistent"), Vec::<String>::new());
+        assert_eq!(star_sub(p, "shadow"), vec![d.join("a/shadow").to_string_lossy().into_owned()]);
+        assert_eq!(star_sub(p, "nothing"), Vec::<String>::new());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    // ---- the cache never breaks the run: empty, half-written, not JSON, older shape, future times ----
+
+    #[test]
+    fn cache_read_shapes() {
+        let d = tmp("cache");
+        let p = d.join("leftovers.json");
+        let path = p.to_str().unwrap();
+        // missing file, empty file, half-written JSON, not JSON, and a non-object (older shape):
+        // all just an empty cache
+        assert_eq!(Value::Object(cache_read(path)), json!({}));
+        fs::write(&p, "").unwrap();
+        assert_eq!(Value::Object(cache_read(path)), json!({}));
+        fs::write(&p, r#"{"Claude:/h/.claude": {"account": "a@e", "limits""#).unwrap();
+        assert_eq!(Value::Object(cache_read(path)), json!({}));
+        fs::write(&p, "hello, not json").unwrap();
+        assert_eq!(Value::Object(cache_read(path)), json!({}));
+        fs::write(&p, "[]").unwrap();
+        assert_eq!(Value::Object(cache_read(path)), json!({}));
+        fs::write(&p, "null").unwrap();
+        assert_eq!(Value::Object(cache_read(path)), json!({}));
+        // odd entries and a reset time in the far future are kept as-is: main() only reads them with .get()
+        let future = json!({"Codex:/h/.codex": {"account": "", "limits": [{"name": "Monthly", "used": 1, "resets": 253402300799i64}]}});
+        fs::write(&p, future.to_string()).unwrap();
+        assert_eq!(Value::Object(cache_read(path)), future);
+        let junk = json!({"Claude:/h/.claude": "garbage", "Grok:/h/.grok": 5});
+        fs::write(&p, junk.to_string()).unwrap();
+        assert_eq!(Value::Object(cache_read(path)), junk);
+        // the way main() consumes a junk entry: no object -> the default, no tickets -> 0
+        let cache = cache_read(path);
+        assert!(cache.get("Claude:/h/.claude").and_then(Value::as_object).is_none());
+        assert_eq!(
+            cache.get("Claude:/h/.claude").and_then(|c| c.get("tickets")).cloned().unwrap_or(json!(0)),
+            json!(0)
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cache_write_roundtrip() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("cachewrite");
+        let path = d.join("sub/dir/leftovers.json");
+        let path = path.to_str().unwrap();
+        let mut cache = Map::new();
+        cache.insert("Claude:/h/.claude".into(), json!({"account": "a@e", "limits": [], "tickets": 0}));
+        cache_write(path, &cache).unwrap(); // makes the missing parents too
+        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600); // holds account emails
+        assert_eq!(Value::Object(cache_read(path)), Value::Object(cache));
+        // the pid-suffixed temp file is gone after the rename, so two runs can't collide
+        let names: Vec<String> = fs::read_dir(d.join("sub/dir"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["leftovers.json"]);
+        // a second run replaces the file atomically (truncate + rename)
+        let mut next = Map::new();
+        next.insert("Grok:/h/.grok".into(), json!({"account": "", "limits": []}));
+        cache_write(path, &next).unwrap();
+        assert_eq!(Value::Object(cache_read(path)), Value::Object(next));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cache_migrates_grok_to_grok_build() {
+        let mut cache = serde_json::from_value::<Map<String, Value>>(json!({
+            "Claude:/h/.claude": {"account": "a@e", "limits": []},
+            "Grok:/h/.grok": {"account": "g@e", "limits": [{"name": "Weekly", "used": 25.0, "resets": null}], "tickets": 0},
+        }))
+        .unwrap();
+        migrate_cache(&mut cache);
+        assert_eq!(
+            Value::Object(cache),
+            json!({
+                "Claude:/h/.claude": {"account": "a@e", "limits": []},
+                "Grok Build:/h/.grok": {"account": "g@e", "limits": [{"name": "Weekly", "used": 25.0, "resets": null}], "tickets": 0},
+            })
+        );
+
+        // When a newer "Grok Build:" entry already exists, drop the old "Grok:" one without overwriting.
+        let mut both = serde_json::from_value::<Map<String, Value>>(json!({
+            "Grok:/h/.grok": {"account": "old@e", "limits": []},
+            "Grok Build:/h/.grok": {"account": "new@e", "limits": [{"name": "Weekly", "used": 10.0, "resets": null}]},
+        }))
+        .unwrap();
+        migrate_cache(&mut both);
+        assert_eq!(
+            Value::Object(both),
+            json!({
+                "Grok Build:/h/.grok": {"account": "new@e", "limits": [{"name": "Weekly", "used": 10.0, "resets": null}]},
+            })
+        );
+    }
+
+    // ---- absurd numbers still print valid JSON ----
+
+    #[test]
+    fn absurd_numbers_stay_valid_json() {
+        // serde_json refuses to PARSE 1e999 ("number out of range"), so num() never sees an infinite
+        // value; but finite extremes can still overflow the maths below. json!() maps non-finite
+        // floats to null: no panic, and the printed JSON stays valid.
+        assert_eq!(antigravity_used(Some(&json!(1e308))).unwrap().1, json!(null)); // 100*(1-1e308) -> -inf
+        assert_eq!(antigravity_used(Some(&json!(-1e308))).unwrap().1, json!(null)); // 100*(1+1e308) -> inf
+        assert!(round1(f64::NAN).is_nan()); // round1 passes NaN through; json!() turns it into null
+        // openrouter: 100*spent/total overflows to inf -> null used, and "left" clamps to $0.00
+        let limits = openrouter_limits(
+            &json!({"total_credits": 1e-300, "total_usage": 1e300}),
+            &json!({"limit": null}),
+            now(),
+        )
+        .unwrap();
+        assert_eq!(limits, vec![json!({"name": "Credits", "used": null, "resets": null, "value": "$0.00 left"})]);
+        assert!(serde_json::to_string(&limits).is_ok());
+    }
+
+    #[test]
+    fn reset_times_far_past_and_future() {
+        // past and far-future reset times pass through unchanged; the widget owns the countdown
+        let now = utc(2026, 11, 29, 12, 0);
+        let data = json!({
+            "five_hour": {"utilization": 1, "resets_at": "9999-12-31T23:59:59Z"},
+            "seven_day": {"utilization": 2, "resets_at": "2000-01-01T00:00:00+00:00"}
+        });
+        let (limits, _) = claude_parse(&data, now).unwrap();
+        assert_eq!(limits[0]["resets"], t("9999-12-31T23:59:59Z"));
+        assert_eq!(limits[1]["resets"], t("2000-01-01T00:00:00+00:00"));
+    }
+
+    // ---- one provider failing must not take the rest down: every fetch returns Err, never panics ----
+
+    #[test]
+    fn fetch_errors_before_network() {
+        // every branch here fails on the login file, before any request is made
+        let d = tmp("fetch-err");
+        let p = d.to_str().unwrap();
+        // missing login files
+        assert_eq!(super::claude(p), Err(Err::NotFound));
+        assert_eq!(super::codex(p), Err(Err::NotFound));
+        assert_eq!(super::grok(p), Err(Err::NotFound)); // super::: the test fn grok() above shadows it
+        assert_eq!(super::antigravity(p), Err(Err::NotFound)); // same, for the test fn antigravity()
+        // empty / wrong-shaped login files: typed errors, no panic
+        fs::write(d.join(".credentials.json"), "{}").unwrap();
+        assert_eq!(super::claude(p), Err(Err::Missing("claudeAiOauth".into())));
+        fs::write(d.join("auth.json"), "{}").unwrap();
+        assert_eq!(super::grok(p), Err(Err::Other("max() arg is an empty sequence".into())));
+        fs::write(d.join("auth.json"), r#"{"tokens": {}}"#).unwrap();
+        assert_eq!(super::grok(p), Err(Err::Missing("expires_at".into())));
+        // the API fallback path, directly (antigravity() would try the real CLI first on a dev machine)
+        fs::write(d.join("acp_token.json"), "{}").unwrap();
+        assert_eq!(super::antigravity_api(p), Err(Err::Missing("client_id".into())));
+        // fx: no login file hides the card; logged in but no CLI is an ordinary error (cached bars stay)
+        let (auth, cli) = (d.join("fx-auth.json"), d.join("no-such-fx"));
+        let (auth, cli) = (auth.to_str().unwrap(), cli.to_str().unwrap());
+        assert_eq!(super::fx_with(auth, cli), Err(Err::NotFound));
+        fs::write(auth, "{}").unwrap();
+        assert_eq!(super::fx_with(auth, cli), Err(Err::Other("fx CLI not found".into())));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn codex_live_failure_falls_back_to_logs() {
+        let d = tmp("codex-fallback");
+        let p = d.to_str().unwrap();
+        // tokens without an access token: codex_live fails before any request, and the newest session
+        // log still has the numbers from the last real run
+        fs::write(d.join("auth.json"), r#"{"tokens": {"id_token": "x.eyJlbWFpbCI6InVzZXJAZXhhbXBsZS5jb20ifQ.y"}}"#)
+            .unwrap();
+        fs::create_dir_all(d.join("sessions/2026/11/08")).unwrap();
+        fs::write(
+            d.join("sessions/2026/11/08/rollout-a.jsonl"),
+            r#"{"payload":{"rate_limits":{"primary":{"window_minutes":43200,"used_percent":20,"resets_at":1794000000}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            super::codex(p).unwrap(),
+            ("user@example.com".to_string(), vec![json!({"name": "Monthly", "used": 20, "resets": 1794000000})], None)
+        );
+        // without any log the original error comes back instead of a panic
+        fs::remove_dir_all(d.join("sessions")).unwrap();
+        assert_eq!(super::codex(p), Err(Err::Missing("access_token".into())));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    // ---- the new providers' parsers ----
+
+    #[test]
+    fn reset_secs_variants() {
+        assert_eq!(reset_secs(Some(&json!(1798761600.0))), Some(1798761600.0));
+        assert_eq!(reset_secs(Some(&json!(1798761600000i64))), Some(1798761600.0)); // milliseconds
+        assert_eq!(reset_secs(Some(&json!("2026-12-23T00:00:00Z"))), Some(t("2026-12-23T00:00:00Z")));
+        assert_eq!(reset_secs(Some(&json!(null))), None);
+        assert_eq!(reset_secs(None), None);
+        assert_eq!(reset_secs(Some(&json!(true))), None);
+        assert_eq!(reset_secs(Some(&json!({}))), None);
+    }
+
+    #[test]
+    fn fx_credits() {
+        assert_eq!(
+            fx_limits("[credits] balance=4.717307997\n[credits] used=0.282692003\n").unwrap(),
+            vec![json!({"name": "Credits", "used": 5.7, "resets": null, "value": "$4.72 left"})]
+        );
+        assert_eq!(fx_limits("[credits] balance=1.0\n"), Err(Err::Missing("used".into())));
+        assert_eq!(fx_limits(""), Err(Err::Missing("balance".into())));
+    }
+
+    #[test]
+    fn kiro_usage_limits() {
+        let base = json!({"usageBreakdownList": [{"displayNamePlural": "Credits", "currentUsage": 0, "currentUsageWithPrecision": 12.5,
+            "usageLimit": 50, "usageLimitWithPrecision": 50.0, "nextDateReset": 1.7987616E+9, "freeTrialInfo": null}]});
+        assert_eq!(
+            kiro_limits(&base).unwrap(),
+            vec![json!({"name": "Credits", "used": 25.0, "resets": 1798761600.0, "value": "12.5/50"})]
+        );
+        let mut trial = base.clone();
+        trial["usageBreakdownList"][0]["freeTrialInfo"] =
+            json!({"freeTrialStatus": "ACTIVE", "currentUsageWithPrecision": 1.0, "usageLimitWithPrecision": 500.0, "freeTrialExpiry": 1.7990000E+9});
+        assert_eq!(
+            kiro_limits(&trial).unwrap(),
+            vec![
+                json!({"name": "Credits", "used": 25.0, "resets": 1798761600.0, "value": "12.5/50"}),
+                json!({"name": "Trial credits", "used": 0.2, "resets": null, "value": "1/500"}),
+            ]
+        );
+        trial["usageBreakdownList"][0]["freeTrialInfo"]["freeTrialStatus"] = json!("EXPIRED");
+        assert_eq!(kiro_limits(&trial).unwrap().len(), 1);
+        assert_eq!(kiro_limits(&json!({})), Err(Err::Missing("usageBreakdownList".into())));
+        assert_eq!(kiro_limits(&json!({"usageBreakdownList": []})).unwrap(), Vec::<Value>::new());
+    }
+
+    #[test]
+    fn opencode_usage() {
+        let data = json!({"usage": {
+            "rolling": {"status": "ok", "percent": 12, "resetsAt": "2026-12-02T05:00:00Z"},
+            "weekly": {"status": "rate-limited", "percent": 97, "resetsAt": 1798000000000i64},
+            "monthly": {"status": "ok", "percent": 3.5, "resetsAt": 1798761600}
+        }});
+        assert_eq!(
+            opencode_limits(&data).unwrap(),
+            vec![
+                json!({"name": "5h", "used": 12, "resets": t("2026-12-02T05:00:00Z")}),
+                json!({"name": "Weekly", "used": 100, "resets": 1798000000.0}),
+                json!({"name": "Monthly", "used": 3.5, "resets": 1798761600.0}),
+            ]
+        );
+        assert_eq!(opencode_limits(&json!({})), Err(Err::Missing("usage".into())));
+        assert_eq!(
+            opencode_login(&json!({"type": "oauth", "access": "tok-a", "metadata": {"orgID": "org-1"}})).unwrap(),
+            ("tok-a".to_string(), Some("org-1".to_string()))
+        );
+        assert_eq!(opencode_login(&json!({"key": "tok-k"})).unwrap(), ("tok-k".to_string(), None));
+        assert_eq!(opencode_login(&json!({})), Err(Err::Missing("key".into())));
+    }
+
+    #[test]
+    fn nous_portal() {
+        let free = json!({"subscription": {"plan": "Free", "monthly_credits": 0, "current_period_end": "2026-12-20T08:29:41.000Z", "credits_remaining": 0},
+            "purchased_credits_remaining": 0});
+        assert_eq!(
+            nous_limits(&free).unwrap(),
+            vec![json!({"name": "Credits", "used": 100, "resets": null, "value": "$0.00 left", "extra": true})]
+        );
+        let paid = json!({"subscription": {"monthly_credits": 20, "credits_remaining": 5, "current_period_end": "2026-12-20T08:29:41Z"},
+            "purchased_credits_remaining": 0});
+        assert_eq!(
+            nous_limits(&paid).unwrap(),
+            vec![json!({"name": "Credits", "used": 75.0, "resets": t("2026-12-20T08:29:41Z"), "value": "$5.00 left", "extra": true})]
+        );
+        let gauges = json!({"usage_window": {"gauges": [
+            {"id": "day", "scope": "all", "label": "Daily", "used_bp": 2500, "resets_at_ms": 1798761600000i64},
+            {"id": "week", "scope": "top_tier", "label": "Weekly top tier", "used_bp": 10000},
+            {"id": "bad", "label": "Bad"}
+        ]}, "subscription": {}});
+        assert_eq!(
+            nous_limits(&gauges).unwrap(),
+            vec![
+                json!({"name": "Daily", "used": 25.0, "resets": 1798761600.0}),
+                json!({"name": "Weekly top tier", "used": 100.0, "resets": null, "extra": true}),
+            ]
+        );
+        assert_eq!(nous_limits(&json!({})), Err(Err::Missing("subscription".into())));
+    }
+
+    #[test]
+    fn sqlite_rows_in_order() {
+        let d = tmp("sqlite");
+        let db = d.join("t.db");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch("CREATE TABLE c (v TEXT, t INTEGER); INSERT INTO c VALUES ('old', 1), ('new', 2);").unwrap();
+        drop(c);
+        let sql = "SELECT v FROM c ORDER BY t DESC";
+        let p = db.to_str().unwrap();
+        assert_eq!(sqlite_texts(p, sql).unwrap(), vec!["new", "old"]);
+        assert_eq!(sqlite_text(p, sql).unwrap().as_deref(), Some("new"));
+        assert_eq!(sqlite_text(p, "SELECT v FROM c WHERE t > 9").unwrap(), None);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mistral_plan() {
+        let now = utc(2026, 12, 2, 12, 0);
+        let cache = json!({
+            "h1": {"stored_at_timestamp": 100, "payload": {"plan_type": "chat", "plan_name": "FREE"}},
+            "h2": {"stored_at_timestamp": 200, "payload": {"plan_type": "chat", "plan_name": "INDIVIDUAL"}},
+            "h3": {"stored_at_timestamp": 999, "payload": {"plan_type": "api", "plan_name": "TEAM"}}
+        });
+        let expect = |value: &str| vec![json!({"name": "Pro plan", "used": 0, "resets": null, "value": value, "extra": true})];
+        assert_eq!(mistral_limits(&cache, Some("2026-12-23"), now).unwrap(), expect("free until Dec 23"));
+        assert_eq!(mistral_limits(&cache, Some("2026-12-01"), now).unwrap(), expect("free period over"));
+        assert_eq!(mistral_limits(&cache, None, now).unwrap(), expect("active"));
+        assert_eq!(mistral_limits(&cache, Some("garbage"), now).unwrap(), expect("active"));
+        let api_only = json!({"h3": {"stored_at_timestamp": 999, "payload": {"plan_type": "api", "plan_name": "TEAM"}}});
+        assert_eq!(mistral_limits(&api_only, None, now), Err(Err::NotFound));
+        assert_eq!(mistral_limits(&json!({}), None, now), Err(Err::NotFound));
     }
 }

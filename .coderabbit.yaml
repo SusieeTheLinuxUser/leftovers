@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# Small overrides on top of the organization settings in the CodeRabbit UI.
+inheritance: true
+reviews:
+  disable_cache: false
+  slop_detection:
+    # Check every author, so outside PRs (which CodeRabbit may class as "contributor") are checked too.
+    include_all_authors: true
+  auto_review:
+    # Save the free review quota for PRs that are ready.
+    drafts: false
+  pre_merge_checks:
+    docstrings:
+      mode: "off"

@@ -2,12 +2,20 @@
 
 Handoff notes for coding agents. User-facing docs are in README.md.
 
+## Branches (since 2026-11-28)
+
+- `dev` is the default branch. Branch from `origin/dev` and open PRs into `dev` (`gh pr create --base dev`).
+- `main` is prod: `v*` tags on it build the `.plasmoid` release. A release is a PR from `dev` into `main`, merged with a merge commit.
+- Both branches are protected by the ruleset "Protect dev and prod": no deletion, no force push, changes only through a PR, and CI `build` must pass.
+- Nothing else lives on GitHub: delete a feature branch once its PR is merged (`gh pr merge --delete-branch`). Never pass `--delete-branch` on a release PR (`dev` into prod): its head branch is `dev`.
+
 ## Files
 - `src/main.rs` (Rust, one file; `Cargo.toml` at the root): the helper binary `leftovers`. Reads each CLI's
   saved login, calls the usage APIs, prints JSON
   (`{"providers": [{name, account, limits: [{name, used, resets, value?, extra?}], tickets?, error?}]}`).
-  Never rotates saved logins (Antigravity only mints a short-lived Google access token).
-  `--skip Name,Name` skips providers entirely (main.qml passes the ones hidden in Configure…). Expired logins stay read-only; the widget shows cached numbers and says they update after the next CLI use.
+  Never rotates saved logins (Antigravity only mints a short-lived Google access token). `fx` runs its CLI (`fx credits`) instead of calling an API, and Antigravity prefers its own CLI (`antigravity usage --json`) with the API as a fallback.
+  Providers (since 2026-12-02): Claude, Codex, Grok Build, Antigravity, OpenRouter, Mistral, OpenCode, fx, Kiro, Nous. A new one needs: fetch + parser fn, entry in `main()`, a name in `configGeneral.qml`, a tint in `main.qml`, a README row.
+  `--skip Name,Name` skips providers entirely (main.qml passes the ones hidden in Configure…; `"Grok"` is aliased to `"Grok Build"` in `skipped()` and migrated in `main.qml` / `configGeneral.qml` for pre-rename configs). Expired logins stay read-only; the widget shows cached numbers and says they update after the next CLI use.
   Ported from `limits.py` on 2026-11-08 (same JSON, same cache; compared provider by provider on real accounts).
 - `package/contents/bin/leftovers`: where main.qml runs the helper from. Not in git: CI or the `install` step in README puts it there.
 - `.github/workflows/build.yml`: clippy, tests, static musl build, then `leftovers-<version>.plasmoid` as the
@@ -52,9 +60,10 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 ## Cache
 - `~/.cache/leftovers.json` (0600, written via temp file + rename) keeps the last good numbers per `Provider:dir`. When a fetch fails, the
   widget shows those with `error` set ("last known numbers · …"). Codex keeps the last ticket count.
+- `migrate_cache()` moves legacy `"Grok:<dir>"` entries to `"Grok Build:<dir>"` on startup (without overwriting a newer `"Grok Build:<dir>"` entry).
 
 ## Data shapes (checked 2026-11-07)
-- Antigravity (checked 2026-11-26): use `daily-cloudcode-pa.googleapis.com` for `v1internal:` calls. `retrieveUserQuotaSummary` returns groups of buckets with `window`, `resetTime`, `remainingFraction`, and optional `disabled`; the main `cloudcode-pa.googleapis.com` host's Claude/GPT numbers can be fake (`remainingFraction: 1` with a rolling now+7d reset).
+- Antigravity (checked 2026-12-02): the helper first runs Antigravity's own CLI — `antigravity usage --json` (a standalone `agy` on PATH, else the newest `~/.t3/tools/antigravity-acp/<arch>/versions/<hash>/antigravity` by mtime; no env needed, ~1 s). It prints `command.data.groups[].buckets[]` with snake_case `remaining_fraction`/`reset_time`; `disabled` buckets are skipped and group names lose a trailing " Models" ("Gemini Models" → "Gemini", "Claude & GPT Models" → "Claude & GPT"). The account label is `id_token_email` in the account dir's `antigravity-oauth-token`. The CLI has its own login (system keyring, not T3's file) and its JSON names no account, so the helper runs `antigravity --log-file <$XDG_RUNTIME_DIR/leftovers-antigravity-<pid>-<n>.log> usage --json`, reads the last "authenticated successfully as <email>" line (checked 2026-12-04), deletes the log, and uses the CLI numbers only when that email matches. A group whose `buckets` is missing or not an array is an error. The API below stays as the fallback when no binary is found, it times out, exits non-zero, `status != "SUCCESS"`, or the account doesn't match. (API details checked 2026-11-26): use `daily-cloudcode-pa.googleapis.com` for `v1internal:` calls. `retrieveUserQuotaSummary` returns groups of buckets with `window`, `resetTime`, `remainingFraction`, and optional `disabled`; the main `cloudcode-pa.googleapis.com` host's Claude/GPT numbers can be fake (`remainingFraction: 1` with a rolling now+7d reset).
 - Claude `api/oauth/usage` (checked 2026-11-10): the fixed keys `five_hour`, `seven_day`, `seven_day_opus`,
   `seven_day_sonnet` hold `utilization` + `resets_at`; ~20 more codenamed keys (`omelette_promotional`,
   `promo_credits`, …) were all null. A `limits` list carries every window with a display name:
@@ -73,9 +82,15 @@ Handoff notes for coding agents. User-facing docs are in README.md.
   on some lines, so the fallback keeps scanning back.
 - T3 `~/.t3/userdata/settings.json`: `providerInstances` is a dict, and some instances have no
   `config` key at all.
-- Grok `cli-chat-proxy.grok.com/v1/billing?format=credits` (checked 2026-11-08): `config.creditUsagePercent`
+- Grok Build `cli-chat-proxy.grok.com/v1/billing?format=credits` (checked 2026-11-08, re-verified 2026-12-02 on `grok` 1.0.97 "Grok Build TUI" + `~/.grok/auth.json`): `config.creditUsagePercent`
   plus `currentPeriod` {type, end}. After the plan lapsed, `creditUsagePercent` is gone (only
   `currentPeriod`, `prepaidBalance`, billing dates): `grok_limits()` returns [] and the widget says "no active plan".
+- Mistral (checked 2026-12-02): no usage API a subscriber's key can call (Vibe's code only has `/api/vibe/whoami`; the account page's "Included API/Vibe & Studio usage" € meters come from the console behind a browser session; the Admin API is Enterprise-only). `~/.vibe/whoami_cache.json` is `{<hash of key>: {stored_at_timestamp, payload: {plan_type: "chat", plan_name: "INDIVIDUAL" (= Pro; FREE/EDU/TEAM), ...}}}`; the newest `chat` entry gives the plan label. The free-offer end date isn't in any API: `~/.config/leftovers/mistral_free_until` (`YYYY-MM-DD`, user-made) turns the row's text into "free until Dec 23". The row is `extra` with `used: 0`.
+- OpenCode (NOT tested live, no Go login on the dev machine; read from opencode's own binary 2026-12-02): `GET https://opencode.ai/zen/go/v1/usage` with `Authorization: Bearer <access|key>` (+ `x-opencode-org-id` when the credential has `metadata.orgID`) returns `{usage: {rolling|weekly|monthly: {status: "ok"|"rate-limited", percent, resetsAt}}}`. Credential rows: `credential` table, `integration_id` `opencode` or `opencode-go`, JSON `{type, access|key, metadata?}`; every active row is tried newest first (a Console login without Go can sit next to a Go key). HTTP 403 = that login has no Go plan (next row; none left = hidden), 401 = login expired (shown only if no other row works). `resetsAt` may be an ISO string or epoch (`reset_secs` takes both). Whether `percent` is 0-100 is unconfirmed.
+- fx (checked 2026-12-02): `fx credits` prints `[credits] balance=…` / `[credits] used=…`; the helper runs the CLI (10 s cap) instead of calling the gateway: the stored `fx login` OAuth token is rejected by `ai-gateway.vercel.sh/v1/credits` (401, wants an API key). Hidden when `~/.fx/auth.json` or the `fx` program is missing.
+- Kiro (checked 2026-12-02): kiro-cli's login is in `~/.local/share/kiro-cli/data.sqlite3`, table `auth_kv`, key `kirocli:social:token` (`access_token`, `expires_at`, `profile_arn`). `GET https://q.us-east-1.amazonaws.com/getUsageLimits?origin=KIRO_CLI&profileArn=…&resourceType=AGENTIC_REQUEST` returns `usageBreakdownList[{displayNamePlural, currentUsageWithPrecision, usageLimitWithPrecision, nextDateReset (epoch secs, float), freeTrialInfo}]` and `subscriptionInfo.subscriptionTitle` ("KIRO FREE", 50 credits). The `freeTrialInfo` shape (`freeTrialStatus` "ACTIVE", usage/limit, `freeTrialExpiry`) is from memory, not seen live; the trial bar gets no reset (an expiry in `resets` would make Bar show it refilled). Builder-ID/IdC logins (`kirocli:odic:token`) aren't read.
+- Nous (checked 2026-12-02): `GET <portal_base_url>/api/oauth/account` with the Hermes login's `providers.nous.access_token` (short-lived, ~30 min: usually the widget shows cached numbers until Hermes runs again). Free plan: `subscription {plan: "Free", monthly_credits: 0, credits_remaining: 0, current_period_end}` + `purchased_credits_remaining`; no `usage_window`. Window plans (not seen live; shape from Hermes' `agent/usage_gauges.py`) send `usage_window.gauges: [{id, scope, label, used_bp (0..10000), resets_at_ms}]`, shown one bar each; `scope: "top_tier"` ones are `extra`. The credits fallback is `extra` so a $0 free account doesn't pin the panel at 0%.
+- CodeBuddy (skipped 2026-12-02): no balance API in its CLI (only per-session `credit-usage` history lines); the balance is on codebuddy.ai behind a browser login.
 
 ## Errors
 - A provider that returns no limits gets `error: "no active plan"` and its cache becomes [] (no stale bar).
@@ -83,4 +98,4 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 
 ## Git
 - GitHub commits must be by `96988330+SusieeTheLinuxUser@users.noreply.github.com`: check
-  `git log --format=%ae origin/main..HEAD` before pushing. The owner merges PRs.
+  `git log --format=%ae origin/dev..HEAD` before pushing. The owner merges PRs.
