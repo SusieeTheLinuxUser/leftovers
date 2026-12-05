@@ -74,7 +74,7 @@ PlasmoidItem {
         return mix(c, fg, t)
     }
     readonly property color fg: !custom ? Kirigami.Theme.textColor
-        : contrast(bg, "white") >= contrast(bg, "black") ? "white" : "black"
+        : contrast(bg, Qt.rgba(1, 1, 1, 1)) >= contrast(bg, Qt.rgba(0, 0, 0, 1)) ? Qt.rgba(1, 1, 1, 1) : Qt.rgba(0, 0, 0, 1)
     readonly property color dim: {  // fg faded as far as it still keeps 4.5:1 on the card
         if (!custom) return Kirigami.Theme.disabledTextColor
         let t = 0.6
