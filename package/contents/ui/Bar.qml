@@ -13,6 +13,7 @@ ColumnLayout {
     property var ends  // epoch seconds an offer runs out (Mistral's free period), null for none
     property real warnLeft: 30  // % left below which the row turns red; 0 = never
     property color fg: Kirigami.Theme.textColor  // main.qml passes the card's text color
+    property color dim: Kirigami.Theme.disabledTextColor  // same, for the dimmed labels
     property real now: Date.now()
 
     readonly property real secs: resets ? resets - now / 1000 : 0
@@ -32,7 +33,7 @@ ColumnLayout {
     RowLayout {
         Text {
             text: bar.label
-            color: Kirigami.Theme.disabledTextColor
+            color: bar.dim
             Layout.fillWidth: true
         }
         Text {
@@ -44,14 +45,14 @@ ColumnLayout {
         Text {
             visible: bar.secs > 0
             text: `↻ ${bar.fmt(bar.secs)}`
-            color: Kirigami.Theme.disabledTextColor
+            color: bar.dim
             font: Kirigami.Theme.smallFont
         }
         Text {
             visible: bar.daysLeft > 0
             text: bar.daysLeft === 1 ? "1 day left" : `${bar.daysLeft} days left`
             // neutral = the theme's orange: the last week of an offer
-            color: bar.daysLeft <= 7 ? Kirigami.Theme.neutralTextColor : Kirigami.Theme.disabledTextColor
+            color: bar.daysLeft <= 7 ? Kirigami.Theme.neutralTextColor : bar.dim
             font: Kirigami.Theme.smallFont
         }
         Text {

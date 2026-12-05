@@ -338,6 +338,7 @@ PlasmoidItem {
                             ends: modelData.ends || null
                             warnLeft: Plasmoid.configuration.warnLeft
                             fg: root.fg
+                            dim: root.dim
                             now: root.now
                         }
                     }
