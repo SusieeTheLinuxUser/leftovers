@@ -14,6 +14,8 @@ ColumnLayout {
     property real warnLeft: 30  // % left below which the row turns red; 0 = never
     property color fg: Kirigami.Theme.textColor  // main.qml passes the card's text color
     property color dim: Kirigami.Theme.disabledTextColor  // same, for the dimmed labels
+    property color negative: Kirigami.Theme.negativeTextColor
+    property color neutral: Kirigami.Theme.neutralTextColor
     property real now: Date.now()
 
     readonly property real secs: resets ? resets - now / 1000 : 0
@@ -52,12 +54,12 @@ ColumnLayout {
             visible: bar.daysLeft > 0
             text: bar.daysLeft === 1 ? "1 day left" : `${bar.daysLeft} days left`
             // neutral = the theme's orange: the last week of an offer
-            color: bar.daysLeft <= 7 ? Kirigami.Theme.neutralTextColor : bar.dim
+            color: bar.daysLeft <= 7 ? bar.neutral : bar.dim
             font: Kirigami.Theme.smallFont
         }
         Text {
             text: (bar.value || (bar.remaining <= 0 ? "empty" : `${Math.round(bar.remaining)}%`)) + (bar.low ? " !" : "")
-            color: bar.low ? Kirigami.Theme.negativeTextColor : bar.fg
+            color: bar.low ? bar.negative : bar.fg
             font.weight: Font.DemiBold
             font.features: { "tnum": 1 }
             horizontalAlignment: Text.AlignRight
@@ -75,7 +77,7 @@ ColumnLayout {
             width: parent.width * bar.remaining / 100
             height: parent.height
             radius: parent.radius
-            color: bar.low ? Kirigami.Theme.negativeTextColor : bar.tint
+            color: bar.low ? bar.negative : bar.tint
             Behavior on width { NumberAnimation { duration: 400; easing.type: Easing.OutCubic } }
         }
     }

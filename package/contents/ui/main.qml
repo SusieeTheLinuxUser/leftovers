@@ -1,4 +1,6 @@
-import QtQuick
+        const out = tints[name] && Kirigami.ColorUtils.brightnessForColor(bg) === Kirigami.ColorUtils.Light
+            ? lightTints[name] || Qt.darker(color, 1.35) : color
+        return onCard ? onBg(out) : outimport QtQuick
 import QtQuick.Effects
 import QtQuick.Layouts
 import org.kde.plasma.plasmoid
@@ -54,9 +56,33 @@ PlasmoidItem {
     readonly property string bgMode: Plasmoid.configuration.background
     readonly property color bg: bgMode === "black" ? "black" : bgMode === "custom" ? Plasmoid.configuration.customBackground
         : Kirigami.Theme.backgroundColor
-    readonly property color fg: bgMode === "system" ? Kirigami.Theme.textColor
-        : Kirigami.ColorUtils.brightnessForColor(bg) === Kirigami.ColorUtils.Dark ? "#fcfcfc" : "#232629"
-    readonly property color dim: bgMode === "system" ? Kirigami.Theme.disabledTextColor : Qt.rgba(fg.r, fg.g, fg.b, 0.6)
+    readonly property bool custom: bgMode !== "system"
+    function lum(c) {  // WCAG relative luminance
+        const f = v => v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)
+        return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+    }
+    function contrast(a, b) {
+        const x = lum(a), y = lum(b)
+        return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05)
+    }
+    function mix(a, b, t) { return Qt.rgba(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1) }
+    // Move c toward the text color until it reads on the card (3:1) in black/custom mode; system mode keeps the theme's own.
+    function onBg(c) {
+        if (!custom) return c
+        let t = 0
+        while (t < 1 && contrast(mix(c, fg, t), bg) < 3) t += 0.1
+        return mix(c, fg, t)
+    }
+    readonly property color fg: !custom ? Kirigami.Theme.textColor
+        : contrast(bg, "white") >= contrast(bg, "black") ? "white" : "black"
+    readonly property color dim: {  // fg faded as far as it still keeps 4.5:1 on the card
+        if (!custom) return Kirigami.Theme.disabledTextColor
+        let t = 0.6
+        while (t < 1 && contrast(mix(bg, fg, t), bg) < 4.5) t += 0.1
+        return mix(bg, fg, t)
+    }
+    readonly property color negative: onBg(Kirigami.Theme.negativeTextColor)
+    readonly property color neutral: onBg(Kirigami.Theme.neutralTextColor)
     property string failure: ""  // the helper didn't run or printed no JSON
     property real lastGood: 0  // Date.now() of the last successful parse
     property bool reveal: false  // emails stay blurred until clicked
@@ -227,7 +253,7 @@ PlasmoidItem {
             Text {
                 visible: root.failure !== "" && root.providers.length > 0
                 text: `⚠ last refresh failed · last good one at ${new Date(root.lastGood).toLocaleTimeString(Qt.locale(), Locale.ShortFormat)}`
-                color: Kirigami.Theme.neutralTextColor
+                color: root.neutral
                 font: Kirigami.Theme.smallFont
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
@@ -339,6 +365,8 @@ PlasmoidItem {
                             warnLeft: Plasmoid.configuration.warnLeft
                             fg: root.fg
                             dim: root.dim
+                            negative: root.negative
+                            neutral: root.neutral
                             now: root.now
                         }
                     }
