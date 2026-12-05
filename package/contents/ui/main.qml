@@ -99,14 +99,14 @@ PlasmoidItem {
         if (providers.length === 0 && !failure && lastGood === 0) return "…"
         return "–"
     }
-    function tint(name, onCard) {  // onCard: drawn on the card (its background setting), not the panel
-        const bg = onCard ? root.bg : Kirigami.Theme.backgroundColor
-        const color = name === "Codex" ? (onCard ? root.fg : Kirigami.Theme.textColor)
-            : name === "Grok Build" ? (onCard ? root.dim : Kirigami.Theme.disabledTextColor)
+    function tint(name, min) {  // min: contrast to keep on the card (4.5 text, 3 fills); unset = drawn on the panel
+        const bg = min ? root.bg : Kirigami.Theme.backgroundColor
+        const color = name === "Codex" ? (min ? root.fg : Kirigami.Theme.textColor)
+            : name === "Grok Build" ? (min ? root.dim : Kirigami.Theme.disabledTextColor)
             : tints[name] || Kirigami.Theme.highlightColor
         const out = tints[name] && Kirigami.ColorUtils.brightnessForColor(bg) === Kirigami.ColorUtils.Light
             ? lightTints[name] || Qt.darker(color, 1.35) : color
-        return onCard ? onBg(out, 3) : out
+        return min ? onBg(out, min) : out
     }
     function fetch() { exec.connectSource(command) }
 
@@ -281,7 +281,8 @@ PlasmoidItem {
                     readonly property int count: group.accounts.length
                     readonly property int pick: (root.picks[group.name] || 0) % count
                     readonly property var account: group.accounts[pick]
-                    readonly property color tint: root.tint(group.name, true)
+                    readonly property color tint: root.tint(group.name, 4.5)  // heading text
+                    readonly property color fill: root.tint(group.name, 3)  // dot and bar fill
                     function flip(step) {
                         const p = Object.assign({}, root.picks)
                         p[group.name] = (pick + step + count) % count
@@ -304,7 +305,7 @@ PlasmoidItem {
                             implicitWidth: 6
                             implicitHeight: 6
                             radius: 3
-                            color: provider.tint
+                            color: provider.fill
                         }
                         Text {
                             text: provider.group.name
@@ -370,7 +371,7 @@ PlasmoidItem {
                             label: modelData.name
                             used: modelData.used
                             resets: modelData.resets
-                            tint: provider.tint
+                            tint: provider.fill
                             tickets: index === 0 ? provider.account.tickets || 0 : 0  // once per account
                             value: modelData.value || ""
                             ends: modelData.ends || null
