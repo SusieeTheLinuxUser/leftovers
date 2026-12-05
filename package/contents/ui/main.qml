@@ -12,7 +12,7 @@ PlasmoidItem {
     id: root
     property var providers: []
     property real now: Date.now()
-    readonly property string helper: Qt.resolvedUrl("../bin/leftovers").toString().replace("file://", "")
+    readonly property string helper: decodeURIComponent(Qt.resolvedUrl("../bin/leftovers").toString().replace("file://", ""))
     readonly property var hidden: {
         const out = []
         for (const p of (Plasmoid.configuration.hiddenProviders || [])) {

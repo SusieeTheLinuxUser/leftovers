@@ -405,11 +405,15 @@ fn cmd_run(prog: &str, args: &[&str], limit: Duration) -> Result<(String, bool),
     Ok((out, status.success()))
 }
 
+/// Most a CLI may print. A flood past this fails at once instead of growing memory and spinning past the cap.
+const MAX_OUT: usize = 1 << 20;
+
 /// Read what is already in the pipe. `Ok(true)` means EOF.
 fn read_ready(stdout: &mut impl Read, out: &mut Vec<u8>, buf: &mut [u8]) -> io::Result<bool> {
     loop {
         match stdout.read(buf) {
             Ok(0) => return Ok(true),
+            Ok(n) if out.len() + n > MAX_OUT => return Err(io::Error::other("output too large")),
             Ok(n) => out.extend_from_slice(&buf[..n]),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
@@ -2461,6 +2465,14 @@ mod tests {
         assert_eq!(err, Err::Other("sh timed out".into()));
         assert!(elapsed < Duration::from_secs(3), "timeout waited on the grandchild: {elapsed:?}");
         assert!(elapsed >= Duration::from_millis(300), "returned before the cap: {elapsed:?}");
+    }
+
+    #[test]
+    fn cmd_stdout_flood_stops_at_the_output_cap() {
+        // `yes` never stops writing, so reads never hit WouldBlock; the cap must end it, not the deadline.
+        let start = Instant::now();
+        assert_eq!(cmd_run("yes", &[], Duration::from_secs(5)), Err(Err::Other("output too large".into())));
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
     }
 
     #[test]
