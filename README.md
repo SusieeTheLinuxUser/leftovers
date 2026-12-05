@@ -60,4 +60,4 @@ Debug the data side with `target/release/leftovers` (it prints the JSON the widg
 
 ## License
 
-MIT
+MIT, see [LICENSE](LICENSE).
