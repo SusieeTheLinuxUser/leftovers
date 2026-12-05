@@ -62,7 +62,6 @@ PlasmoidItem {
     property bool reveal: false  // emails stay blurred until clicked
     property var picks: ({})  // provider name -> account index, kept on root so refreshes don't reset it
 
-    function tint(name) {
     function tint(name, onCard) {  // onCard: drawn on the card (its background setting), not the panel
         const bg = onCard ? root.bg : Kirigami.Theme.backgroundColor
         const color = name === "Codex" ? (onCard ? root.fg : Kirigami.Theme.textColor)
