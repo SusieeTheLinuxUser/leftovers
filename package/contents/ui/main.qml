@@ -7,6 +7,7 @@ import org.kde.plasma.components as PlasmaComponents
 import org.kde.plasma.plasma5support as P5Support
 import org.kde.kirigami as Kirigami
 import org.kde.notification
+import "order.js" as Order
 
 PlasmoidItem {
     id: root
@@ -48,7 +49,8 @@ PlasmoidItem {
             if (g) g.accounts.push(p)
             else out.push({ name: p.name, accounts: [p] })
         }
-        return out
+        const rank = Order.sorted(out.map(g => g.name), Plasmoid.configuration.providerOrder || [])
+        return out.sort((a, b) => rank.indexOf(a.name) - rank.indexOf(b.name))
     }
     property string failure: ""  // the helper didn't run or printed no JSON
     property real lastGood: 0  // Date.now() of the last successful parse
