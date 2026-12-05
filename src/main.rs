@@ -2405,6 +2405,8 @@ mod tests {
             ]
         );
         assert_eq!(opencode_limits(&json!({})), Err(Err::Missing("usage".into())));
+        assert_eq!(opencode_limits(&json!({"usage": null})), Err(Err::Missing("usage".into())));
+        assert_eq!(opencode_limits(&json!({"usage": []})), Err(Err::Missing("usage".into())));
         assert_eq!(
             opencode_login(&json!({"type": "oauth", "access": "tok-a", "metadata": {"orgID": "org-1"}})).unwrap(),
             ("tok-a".to_string(), Some("org-1".to_string()))
