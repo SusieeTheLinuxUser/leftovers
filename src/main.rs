@@ -308,27 +308,135 @@ fn claude_version() -> &'static str {
 /// Run `prog args…` and return its stdout and whether it exited zero; a missing program is
 /// Err::NotFound, 10 s at most.
 fn cmd_stdout_status(prog: &str, args: &[&str]) -> Result<(String, bool), Err> {
+    cmd_run(prog, args, Duration::from_secs(10))
+}
+
+/// SIGKILL `pid`'s process group. Killing only the direct child leaves a grandchild holding
+/// the stdout pipe, and a reader waiting for EOF then sits there until that grandchild exits.
+fn kill_group(pid: u32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    if let Ok(pid) = i32::try_from(pid) {
+        if pid > 0 {
+            // SAFETY: pid is the child we spawned, negated so the signal hits its group, not us.
+            unsafe { kill(-pid, SIGKILL); }
+        }
+    }
+}
+
+fn stop_child(child: &mut std::process::Child) {
+    kill_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Linux O_NONBLOCK. A blocking read can't notice the 10 s cap while a grandchild holds the pipe.
+fn set_nonblocking(fd: i32) -> bool {
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+    }
+    const F_GETFL: i32 = 3;
+    const F_SETFL: i32 = 4;
+    const O_NONBLOCK: i32 = 0o4000;
+    unsafe {
+        let flags = fcntl(fd, F_GETFL, 0);
+        flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0
+    }
+}
+
+fn cmd_run(prog: &str, args: &[&str], limit: Duration) -> Result<(String, bool), Err> {
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    // Own process group, so the timeout can kill grandchildren that inherited the pipe.
     let mut child = Command::new(prog)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()?;
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            let mut out = String::new();
-            if let Some(mut pipe) = child.stdout.take() {
-                pipe.read_to_string(&mut out)?;
+    let Some(mut stdout) = child.stdout.take() else {
+        stop_child(&mut child);
+        return other(format!("{prog} has no stdout"));
+    };
+    if !set_nonblocking(stdout.as_raw_fd()) {
+        stop_child(&mut child);
+        return other(format!("{prog} stdout could not be read"));
+    }
+    let deadline = Instant::now() + limit;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    let status = loop {
+        let eof = match read_ready(&mut stdout, &mut out, &mut buf, deadline) {
+            Ok(eof) => eof,
+            Err(e) => {
+                stop_child(&mut child);
+                return Err(e.into());
             }
-            return Ok((out, status.success()));
+        };
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // The child is gone. Drain what it already wrote, but don't wait on a grandchild.
+                if !eof {
+                    let drained = read_ready_until(&mut stdout, &mut out, &mut buf, Instant::now() + Duration::from_millis(200));
+                    kill_group(child.id());
+                    // A flood past the cap is still an error, not a short successful reply.
+                    drained?;
+                }
+                break status;
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                stop_child(&mut child);
+                return other(format!("{prog} timed out"));
+            }
+            Ok(None) => {
+                let pause = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(20));
+                if !pause.is_zero() {
+                    std::thread::sleep(pause);
+                }
+            }
+            Err(e) => {
+                stop_child(&mut child);
+                return Err(e.into());
+            }
         }
-        if start.elapsed() > Duration::from_secs(10) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return other(format!("{prog} timed out"));
+    };
+    let out = String::from_utf8(out).map_err(|e| Err::Other(e.to_string()))?;
+    Ok((out, status.success()))
+}
+
+/// Most a CLI may print. A flood past this fails at once instead of growing memory and spinning past the cap.
+const MAX_OUT: usize = 1 << 20;
+
+/// Read what is already in the pipe, stopping at `deadline` so a steady stream can't hold us past it. `Ok(true)` means EOF.
+fn read_ready(stdout: &mut impl Read, out: &mut Vec<u8>, buf: &mut [u8], deadline: Instant) -> io::Result<bool> {
+    loop {
+        match stdout.read(buf) {
+            Ok(0) => return Ok(true),
+            Ok(n) if out.len() + n > MAX_OUT => return Err(io::Error::other("output too large")),
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(e) => return Err(e),
         }
-        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Keep reading until EOF or `deadline`, whichever comes first. A quiet grandchild must not stall us.
+fn read_ready_until(stdout: &mut impl Read, out: &mut Vec<u8>, buf: &mut [u8], deadline: Instant) -> io::Result<bool> {
+    loop {
+        match read_ready(stdout, out, buf, deadline)? {
+            true => return Ok(true),
+            false if Instant::now() >= deadline => return Ok(false),
+            false => std::thread::sleep(Duration::from_millis(20)),
+        }
     }
 }
 
@@ -533,11 +641,15 @@ fn codex_log_line(line: &str) -> Result<Option<Vec<Value>>, Err> {
     };
     let mut out = vec![];
     for w in rl.values() {
-        let Some(minutes) = w.as_object().and_then(|w| w.get("window_minutes")).filter(|m| truthy(m)) else { continue };
+        let Some(obj) = w.as_object() else { continue };
+        let Some(minutes) = obj.get("window_minutes").filter(|m| truthy(m)) else { continue };
+        // A null (or other non-number) used_percent must not become a bar: that stops the scan
+        // and the widget shows it as 100% left. Skip the window and keep any good one on the line.
+        let Some(used) = obj.get("used_percent").filter(|u| u.is_number()) else { continue };
         out.push(json!({
             "name": window_name(to_i64(minutes)),
-            "used": key(w, "used_percent")?,
-            "resets": w.get("resets_at").unwrap_or(&Value::Null),
+            "used": used,
+            "resets": obj.get("resets_at").unwrap_or(&Value::Null),
         }));
     }
     Ok(Some(out).filter(|o| !o.is_empty()))
@@ -934,6 +1046,7 @@ fn opencode(_: &str) -> Fetch {
         "SELECT value FROM credential WHERE integration_id IN ('opencode','opencode-go') AND active ORDER BY time_updated DESC",
     )?;
     let mut expired = false;
+    let mut failed: Option<Err> = None;
     for row in rows {
         let Ok((token, org)) = serde_json::from_str::<Value>(&row).map_err(Err::from).and_then(|v| opencode_login(&v)) else {
             continue; // an odd row must not hide a good one
@@ -943,15 +1056,56 @@ fn opencode(_: &str) -> Fetch {
         if let Some(org) = &org {
             headers.push(("x-opencode-org-id", org.as_str()));
         }
-        match request("https://opencode.ai/zen/go/v1/usage", &headers, None) {
-            Err(ureq::Error::StatusCode(403)) => {} // this login has no Go plan: try the next
-            Err(ureq::Error::StatusCode(401)) => expired = true,
-            Err(e) => return Err(http_err(e)),
-            Ok(body) => return Ok((String::new(), opencode_limits(&serde_json::from_str::<Value>(&body)?)?, None)),
+        let step = match request("https://opencode.ai/zen/go/v1/usage", &headers, None) {
+            Err(ureq::Error::StatusCode(403)) => OpencodeRow::NoPlan, // this login has no Go plan
+            Err(ureq::Error::StatusCode(401)) => OpencodeRow::Expired,
+            Err(e) => OpencodeRow::Failed(http_err(e)),
+            Ok(body) => match serde_json::from_str::<Value>(&body).map_err(Err::from).and_then(|v| opencode_limits(&v)) {
+                Ok(limits) => OpencodeRow::Ready(limits),
+                Err(e) => OpencodeRow::Failed(e),
+            },
+        };
+        // A 500 or a dropped connection on the newest login must not hide an older one that works.
+        if let Some(limits) = opencode_step(step, &mut expired, &mut failed) {
+            return Ok((String::new(), limits, None));
         }
     }
-    // nobody has a Go plan: hide, unless a login that might have one has expired
-    if expired { other("updates after next opencode use") } else { Err(Err::NotFound) }
+    opencode_done(expired, failed).map(|limits| (String::new(), limits, None))
+}
+
+/// One saved OpenCode credential's usage call, before the loop decides to keep looking.
+enum OpencodeRow {
+    Ready(Vec<Value>),
+    NoPlan,
+    Expired,
+    Failed(Err),
+}
+
+/// `Some` when this row has the numbers to show. Other outcomes are remembered for `opencode_done`.
+fn opencode_step(step: OpencodeRow, expired: &mut bool, failed: &mut Option<Err>) -> Option<Vec<Value>> {
+    match step {
+        OpencodeRow::Ready(v) => Some(v),
+        OpencodeRow::NoPlan => None,
+        OpencodeRow::Expired => {
+            *expired = true;
+            None
+        }
+        OpencodeRow::Failed(e) => {
+            *failed = Some(e);
+            None
+        }
+    }
+}
+
+/// No row worked. A transport or server error beats "login expired", which beats hiding the provider.
+fn opencode_done(expired: bool, failed: Option<Err>) -> Result<Vec<Value>, Err> {
+    if let Some(e) = failed {
+        Err(e)
+    } else if expired {
+        other("updates after next opencode use")
+    } else {
+        Err(Err::NotFound)
+    }
 }
 
 fn opencode_dirs() -> Vec<String> {
@@ -997,11 +1151,17 @@ fn fx_with(auth: &str, prog: &str) -> Fetch {
         return Err(Err::NotFound);
     }
     // Logged in but `fx` not on the widget's PATH: an ordinary error, so the cached bars stay visible.
-    let out = match cmd_stdout(prog, &["credits"]) {
-        Err(Err::NotFound) => other("fx CLI not found"),
-        r => r,
-    }?;
-    Ok((String::new(), fx_limits(&out)?, None))
+    let (out, ok) = match cmd_stdout_status(prog, &["credits"]) {
+        Err(Err::NotFound) => return other("fx CLI not found"),
+        Err(e) => return Err(e),
+        Ok(v) => v,
+    };
+    match fx_limits(&out) {
+        Ok(limits) => Ok((String::new(), limits, None)),
+        // The CLI failed and printed no numbers: don't call that a changed output shape.
+        Err(Err::Missing(_)) if !ok => other("fx credits failed"),
+        Err(e) => Err(e),
+    }
 }
 
 fn fx_dirs() -> Vec<String> {
@@ -1009,20 +1169,37 @@ fn fx_dirs() -> Vec<String> {
 }
 
 /// `fx credits` prints `[credits] balance=4.717307997` / `[credits] used=0.282692003` lines.
+/// A failure is `[credits] error: …` or `[credits] no data returned by gateway` and no numbers.
 fn fx_limits(out: &str) -> Result<Vec<Value>, Err> {
     let mut balance = None;
     let mut used = None;
+    let mut reported = None;
     for line in out.lines() {
         let Some(rest) = line.strip_prefix("[credits] ") else { continue };
+        if let Some(msg) = rest.strip_prefix("error:") {
+            let msg = msg.trim();
+            if !msg.is_empty() {
+                reported = Some(msg.to_string());
+            }
+            continue;
+        }
+        if rest.trim() == "no data returned by gateway" {
+            reported = Some("no data returned by gateway".into());
+            continue;
+        }
         let Some((k, v)) = rest.split_once('=') else { continue };
         match k {
-            "balance" => balance = v.parse::<f64>().ok(),
-            "used" => used = v.parse::<f64>().ok(),
+            "balance" => balance = v.trim().parse::<f64>().ok(),
+            "used" => used = v.trim().parse::<f64>().ok(),
             _ => {}
         }
     }
-    let balance = balance.ok_or_else(|| Err::Missing("balance".into()))?;
-    let used = used.ok_or_else(|| Err::Missing("used".into()))?;
+    let (Some(balance), Some(used)) = (balance, used) else {
+        if let Some(msg) = reported {
+            return other(msg);
+        }
+        return Err(if balance.is_none() { Err::Missing("balance".into()) } else { Err::Missing("used".into()) });
+    };
     Ok(vec![money_bar("Credits", balance + used, used, format!("${balance:.2} left"), None)])
 }
 
@@ -1238,6 +1415,40 @@ fn cache_read(path: &str) -> Map<String, Value> {
     fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
+/// Exclusive lock beside the cache. Held only around the final read-modify-write, not the fetches.
+fn cache_lock(path: &str) -> io::Result<fs::File> {
+    if let Some(dir) = Path::new(path).parent() {
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir)?;
+        }
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new().write(true).create(true).mode(0o600).open(format!("{path}.lock"))
+}
+
+/// Re-read the cache, migrate old keys, and apply this run's updates. Two widgets used to each
+/// write the snapshot they had read at the start, so the slower one dropped the other's numbers.
+fn cache_merge(path: &str, updates: &Map<String, Value>) {
+    let guard = cache_lock(path).ok();
+    if let Some(guard) = &guard {
+        let _ = guard.lock();
+    }
+    let mut cache = cache_read(path);
+    migrate_cache(&mut cache);
+    for (k, v) in updates {
+        let mut v = v.clone();
+        // An update with no `tickets` (Codex session-log fallback) keeps the newest stored count.
+        if let (Some(o), Some(t)) = (v.as_object_mut(), cache.get(k).and_then(|c| c.get("tickets"))) {
+            o.entry("tickets").or_insert_with(|| t.clone());
+        }
+        cache.insert(k.clone(), v);
+    }
+    let _ = cache_write(path, &cache);
+    if let Some(guard) = &guard {
+        let _ = guard.unlock();
+    }
+}
+
 /// Write then rename: a second widget reading mid-write would see half a file and drop the whole cache.
 /// Best effort (the Python crashed here when the cache dir couldn't be made).
 fn cache_write(path: &str, cache: &Map<String, Value>) -> io::Result<()> {
@@ -1274,6 +1485,7 @@ fn main() {
     migrate_cache(&mut cache);
     let skip = skipped(&env::args().collect::<Vec<_>>());
     let mut result = vec![];
+    let mut updates = Map::new();
     let mut tasks: Vec<Task> = vec![];
     for (name, fetch, dirs) in providers {
         if skip.contains(name) {
@@ -1306,6 +1518,7 @@ fn main() {
             provider.insert("name".into(), name.into());
             match fetched {
                 Ok((account, limits, tickets)) => {
+                    let fallback_tickets = tickets.is_none();
                     // The Codex session-log fallback has no count: keep the last one rather than hide it.
                     let tickets = tickets.map_or_else(
                         || cache.get(&cache_key).and_then(|c| c.get("tickets")).cloned().unwrap_or(json!(0)),
@@ -1319,6 +1532,14 @@ fn main() {
                     if no_plan {
                         provider.insert("error".into(), "no active plan".into());
                     }
+                    let mut update = entry.clone();
+                    if fallback_tickets {
+                        // Let cache_merge keep the count another widget wrote since startup.
+                        if let Some(o) = update.as_object_mut() {
+                            o.remove("tickets");
+                        }
+                    }
+                    updates.insert(cache_key.clone(), update);
                     cache.insert(cache_key, entry);
                 }
                 Err(Err::NotFound) => continue, // not installed / not an account dir: just don't show it
@@ -1334,7 +1555,7 @@ fn main() {
             result.push(Value::Object(provider));
         }
     }
-    let _ = cache_write(&cache_path, &cache);
+    cache_merge(&cache_path, &updates);
     println!("{}", json!({"providers": result}));
 }
 
@@ -1647,7 +1868,19 @@ mod tests {
         fs::write(day.join("notes.txt"), "ignored").unwrap();
         let got = codex_logs(d.to_str().unwrap()).unwrap().unwrap();
         assert_eq!(got, vec![json!({"name": "Monthly", "used": 20, "resets": 1794000000})]);
-        assert_eq!(codex_log_line(r#"{"payload":{"rate_limits":{"primary":{"window_minutes":300}}}}"#), Err(Err::Missing("used_percent".into())));
+        // a window with no numeric used_percent is skipped, not turned into a bar
+        assert_eq!(codex_log_line(r#"{"payload":{"rate_limits":{"primary":{"window_minutes":300}}}}"#), Ok(None));
+        assert_eq!(
+            codex_log_line(r#"{"payload":{"rate_limits":{"primary":{"window_minutes":300,"used_percent":null}}}}"#),
+            Ok(None)
+        );
+        // the good window on the same line is kept
+        assert_eq!(
+            codex_log_line(r#"{"payload":{"rate_limits":{"primary":{"window_minutes":300,"used_percent":10,"resets_at":1},"secondary":{"window_minutes":10080,"used_percent":null}}}}"#)
+                .unwrap()
+                .unwrap(),
+            vec![json!({"name": "Session", "used": 10, "resets": 1})]
+        );
         assert_eq!(codex_log_line("not json with \"rate_limits\""), Ok(None));
         assert_eq!(codex_logs("/nonexistent-leftovers-test").unwrap(), None);
         let _ = fs::remove_dir_all(&d);
@@ -2225,5 +2458,142 @@ mod tests {
         let api_only = json!({"h3": {"stored_at_timestamp": 999, "payload": {"plan_type": "api", "plan_name": "TEAM"}}});
         assert_eq!(mistral_limits(&api_only, None, now), Err(Err::NotFound));
         assert_eq!(mistral_limits(&json!({}), None, now), Err(Err::NotFound));
+    }
+
+    #[test]
+    fn cmd_stdout_reads_past_the_pipe_buffer() {
+        let (out, ok) = cmd_stdout_status("sh", &["-c", "printf hi"]).unwrap();
+        assert!(ok);
+        assert_eq!(out, "hi");
+        let (out, ok) = cmd_stdout_status("sh", &["-c", "printf hi; exit 1"]).unwrap();
+        assert!(!ok);
+        assert_eq!(out, "hi");
+        assert_eq!(cmd_stdout_status("leftovers-no-such-bin", &[]), Err(Err::NotFound));
+        // 80 KiB is past a 64 KiB pipe. Reading only after exit used to hit the 10 s cap and drop it.
+        let (out, ok) = cmd_stdout_status("sh", &["-c", "head -c 81920 /dev/zero"]).unwrap();
+        assert!(ok);
+        assert_eq!(out.len(), 81920);
+    }
+
+    #[test]
+    fn cmd_stdout_timeout_does_not_wait_on_a_grandchild() {
+        // `wait` keeps the shell alive, and the background sleep holds its stdout. Killing only
+        // the shell used to leave the reader blocked until that sleep exited.
+        let start = Instant::now();
+        let err = cmd_run("sh", &["-c", "sleep 120 & wait"], Duration::from_millis(400)).unwrap_err();
+        let elapsed = start.elapsed();
+        assert_eq!(err, Err::Other("sh timed out".into()));
+        assert!(elapsed < Duration::from_secs(3), "timeout waited on the grandchild: {elapsed:?}");
+        assert!(elapsed >= Duration::from_millis(300), "returned before the cap: {elapsed:?}");
+    }
+
+    #[test]
+    fn cmd_stdout_flood_stops_at_the_output_cap() {
+        // `yes` never stops writing, so reads never hit WouldBlock; the cap must end it, not the deadline.
+        let start = Instant::now();
+        assert_eq!(cmd_run("yes", &[], Duration::from_secs(5)), Err(Err::Other("output too large".into())));
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn cmd_stdout_cap_and_deadline_hold_on_every_path() {
+        // the shell exits at once and `yes` keeps the pipe: the drain must still report the cap
+        assert_eq!(cmd_run("sh", &["-c", "yes & exit 0"], Duration::from_secs(5)), Err(Err::Other("output too large".into())));
+        // a stream that is always readable, but too slow to reach the cap, still stops at the deadline
+        struct Trickle;
+        impl Read for Trickle {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(1));
+                buf[0] = b'y';
+                Ok(1)
+            }
+        }
+        let (mut out, mut buf) = (Vec::new(), [0u8; 16]);
+        let start = Instant::now();
+        assert!(!read_ready(&mut Trickle, &mut out, &mut buf, start + Duration::from_millis(50)).unwrap());
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn opencode_row_errors_do_not_hide_a_later_login() {
+        let weekly = vec![json!({"name": "Weekly", "used": 1, "resets": null})];
+        let mut expired = false;
+        let mut failed = None;
+        assert!(opencode_step(OpencodeRow::Failed(Err::Other("HTTP Error 500: Internal Server Error".into())), &mut expired, &mut failed).is_none());
+        assert_eq!(opencode_step(OpencodeRow::Ready(weekly.clone()), &mut expired, &mut failed), Some(weekly));
+
+        let mut expired = false;
+        let mut failed = None;
+        opencode_step(OpencodeRow::NoPlan, &mut expired, &mut failed);
+        opencode_step(OpencodeRow::Expired, &mut expired, &mut failed);
+        assert_eq!(opencode_done(expired, failed), Err(Err::Other("updates after next opencode use".into())));
+        assert_eq!(opencode_done(false, None), Err(Err::NotFound));
+        // a server error is what the widget shows when nothing later succeeds, even if another row was expired
+        assert_eq!(
+            opencode_done(true, Some(Err::Other("HTTP Error 500: Internal Server Error".into()))),
+            Err(Err::Other("HTTP Error 500: Internal Server Error".into()))
+        );
+    }
+
+    #[test]
+    fn fx_reports_cli_failure() {
+        assert_eq!(
+            fx_limits("[credits] error: failed to fetch credits from gateway\n"),
+            Err(Err::Other("failed to fetch credits from gateway".into()))
+        );
+        assert_eq!(
+            fx_limits("[credits] no data returned by gateway\n"),
+            Err(Err::Other("no data returned by gateway".into()))
+        );
+        // numbers still win when an error line is printed next to them
+        assert!(fx_limits("[credits] error: boom\n[credits] balance=1\n[credits] used=0\n").is_ok());
+
+        let d = tmp("fxfail");
+        let auth = d.join("auth.json");
+        let prog = d.join("fx");
+        fs::write(&auth, "{}").unwrap();
+        fs::write(&prog, "#!/bin/sh\nexit 1\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&prog, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            fx_with(auth.to_str().unwrap(), prog.to_str().unwrap()),
+            Err(Err::Other("fx credits failed".into()))
+        );
+        fs::write(&prog, "#!/bin/sh\nprintf '[credits] balance=1\\n[credits] used=1\\n'\nexit 1\n").unwrap();
+        let got = fx_with(auth.to_str().unwrap(), prog.to_str().unwrap());
+        assert!(got.is_ok(), "{got:?}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cache_merge_keeps_other_keys_and_blocks() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("merge");
+        let path = d.join("leftovers.json");
+        let path = path.to_str().unwrap();
+        let mut initial = Map::new();
+        initial.insert("A".into(), json!(1));
+        initial.insert("C".into(), json!({"limits": [1], "tickets": 7}));
+        initial.insert("Grok:/h".into(), json!({"account": "old"}));
+        cache_write(path, &initial).unwrap();
+        let mut updates = Map::new();
+        updates.insert("B".into(), json!(2));
+        updates.insert("C".into(), json!({"limits": []}));
+        cache_merge(path, &updates);
+        let cache = cache_read(path);
+        assert_eq!(cache["A"], json!(1));
+        assert_eq!(cache["B"], json!(2));
+        // an update without tickets keeps the stored count
+        assert_eq!(cache["C"], json!({"limits": [], "tickets": 7}));
+        assert!(cache.get("Grok:/h").is_none());
+        assert_eq!(cache["Grok Build:/h"]["account"], "old");
+        assert_eq!(fs::metadata(format!("{path}.lock")).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let hold = cache_lock(path).unwrap();
+        hold.lock().unwrap();
+        let second = cache_lock(path).unwrap();
+        assert!(matches!(second.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        hold.unlock().unwrap();
+        let _ = fs::remove_dir_all(&d);
     }
 }

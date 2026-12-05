@@ -12,7 +12,7 @@ PlasmoidItem {
     id: root
     property var providers: []
     property real now: Date.now()
-    readonly property string helper: Qt.resolvedUrl("../bin/leftovers").toString().replace("file://", "")
+    readonly property string helper: decodeURIComponent(Qt.resolvedUrl("../bin/leftovers").toString().replace("file://", ""))
     readonly property var hidden: {
         const out = []
         for (const p of (Plasmoid.configuration.hiddenProviders || [])) {
@@ -22,7 +22,12 @@ PlasmoidItem {
         return out
     }
     // "|| exit" forces a shell: run directly, a binary for another CPU fails silently and never reports back.
-    readonly property string command: `'${helper}'` + (hidden.length > 0 ? ` --skip '${hidden.join(",")}'` : "") + " || exit"
+    // Single-quote for the shell `|| exit` forces, and escape any quote already in the string.
+    // A saved provider name or an install path with a quote would otherwise break out of the command.
+    function shellQuote(s) {
+        return `'${String(s).replace(/'/g, "'\\''")}'`
+    }
+    readonly property string command: shellQuote(helper) + (hidden.length > 0 ? ` --skip ${shellQuote(hidden.join(","))}` : "") + " || exit"
     readonly property var tints: ({ Claude: "#d97757", Antigravity: "#4c8bf5", OpenRouter: "#8b8ff8", Mistral: "#ff7000", OpenCode: "#34d399", fx: "#f472b6", Kiro: "#a855f7", Nous: "#facc15" })
     // Light themes: the pale tints, darkened by hand so a part-filled bar stands out from its grey track.
     readonly property var lightTints: ({ Nous: "#a16207", OpenCode: "#047857" })
@@ -55,6 +60,12 @@ PlasmoidItem {
     property bool reveal: false  // emails stay blurred until clicked
     property var picks: ({})  // provider name -> account index, kept on root so refreshes don't reset it
 
+    // … is only "still loading". After a refresh, nothing to count (no account, or only extra limits) is –.
+    function panelLabel() {
+        if (lowest) return `${Math.round(lowestLeft)}%`
+        if (providers.length === 0 && !failure && lastGood === 0) return "…"
+        return "–"
+    }
     function tint(name) {
         const color = name === "Codex" ? Kirigami.Theme.textColor
             : name === "Grok Build" ? Kirigami.Theme.disabledTextColor
@@ -151,7 +162,7 @@ PlasmoidItem {
         PlasmaComponents.Label {
             id: compactLabel
             anchors.centerIn: parent
-            text: root.lowest ? `${Math.round(root.lowestLeft)}%` : "…"
+            text: root.panelLabel()
             color: root.lowest ? root.tint(root.lowest.provider) : Kirigami.Theme.textColor
             font.weight: Font.DemiBold
         }
