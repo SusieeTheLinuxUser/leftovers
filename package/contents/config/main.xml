@@ -8,6 +8,10 @@
             <label>Providers not to fetch or show</label>
             <default/>
         </entry>
+        <entry name="providerOrder" type="StringList">
+            <label>Order of the provider rows (empty = A-Z)</label>
+            <default/>
+        </entry>
         <entry name="warnLeft" type="Int">
             <label>Turn a bar red below this % left (0 = never)</label>
             <default>30</default>

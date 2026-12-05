@@ -21,8 +21,8 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 - `.github/workflows/build.yml`: clippy, tests, static musl build, then `leftovers-<version>.plasmoid` as the
   `plasmoid` artifact of every run (and a GitHub release asset on `v*` tags). That file is what goes to the KDE Store.
 - `package/contents/config/main.xml` + `package/contents/config/config.qml`: the settings (KConfigXT:
-  `hiddenProviders`, `warnLeft` Int default 30, `notifyRefills` Bool default true, `background` String system/black/custom, `customBackground` Color) and the Configure… page list.
-- `package/contents/ui/configGeneral.qml`: one checkbox per provider (unticked ones are not fetched or shown),
+  `hiddenProviders`, `providerOrder` (StringList, empty = A–Z), `warnLeft` Int default 30, `notifyRefills` Bool default true, `background` String system/black/custom, `customBackground` Color) and the Configure… page list.
+- `package/contents/ui/configGeneral.qml`: one checkbox per provider (unticked ones are not fetched or shown) with ↑ ↓ buttons and "Reset to A–Z" that write `providerOrder`,
   the "Warn below" spin box (0 = "never"), the refill-notification checkbox and the Background combo + color button. main.qml derives `bg`/`fg`/`dim` from them (card only; the panel label keeps the theme).
 - `package/contents/ui/main.qml`: runs `bin/leftovers` every 5 min (shows a clear message if it can't run, or a "⚠ last refresh failed · last good one at HH:MM" line above the old bars), picks the lowest limit for the panel,
   draws the card with one section per provider and ‹ › to flip accounts.
@@ -31,6 +31,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
   ≤50% (or its `resets` passed) sends one KNotification (`org.kde.notification`, Plasma's generic
   `plasma_workspace`/`notification` event, so no notifyrc ships). `lastUsed` lives in memory and starts empty,
   so the first load (and a plasmashell restart) never notifies; keys survive a fetch where the provider is missing.
+- `package/contents/ui/order.js`: `sorted(names, saved)` (saved names first, rest A–Z); main.qml sorts `groups` with it, the config page orders its rows. Test: `QT_QPA_PLATFORM=offscreen qml tests/order.qml` (add the logging vars from **Test**).
 - `package/contents/ui/Bar.qml`: one limit row (label, reset countdown, "N days left" for `ends`, % or `value`, bar).
   `low` (remaining < `warnLeft`) turns the bar and number `negativeTextColor` and adds " !".
   `daysLeft` = ceil((ends − now) / 1 day), shown in `neutralTextColor` (orange) when ≤ 7.
