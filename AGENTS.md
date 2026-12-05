@@ -21,9 +21,9 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 - `.github/workflows/build.yml`: clippy, tests, static musl build, then `leftovers-<version>.plasmoid` as the
   `plasmoid` artifact of every run (and a GitHub release asset on `v*` tags). That file is what goes to the KDE Store.
 - `package/contents/config/main.xml` + `package/contents/config/config.qml`: the settings (KConfigXT:
-  `hiddenProviders`, `warnLeft` Int default 30, `notifyRefills` Bool default true) and the Configure… page list.
+  `hiddenProviders`, `warnLeft` Int default 30, `notifyRefills` Bool default true, `background` String system/black/custom, `customBackground` Color) and the Configure… page list.
 - `package/contents/ui/configGeneral.qml`: one checkbox per provider (unticked ones are not fetched or shown),
-  the "Warn below" spin box (0 = "never") and the refill-notification checkbox.
+  the "Warn below" spin box (0 = "never"), the refill-notification checkbox and the Background combo + color button. main.qml derives `bg`/`fg`/`dim` from them (card only; the panel label keeps the theme).
 - `package/contents/ui/main.qml`: runs `bin/leftovers` every 5 min (shows a clear message if it can't run, or a "⚠ last refresh failed · last good one at HH:MM" line above the old bars), picks the lowest limit for the panel,
   draws the card with one section per provider and ‹ › to flip accounts.
   `notifyRefills()` runs after each good parse: a limit key `provider|account|name` that was ≥95% used and is now

@@ -50,16 +50,25 @@ PlasmoidItem {
         }
         return out
     }
+    // Card background: "system" follows the theme; black and custom need their own readable text colors.
+    readonly property string bgMode: Plasmoid.configuration.background
+    readonly property color bg: bgMode === "black" ? "black" : bgMode === "custom" ? Plasmoid.configuration.customBackground
+        : Kirigami.Theme.backgroundColor
+    readonly property color fg: bgMode === "system" ? Kirigami.Theme.textColor
+        : Kirigami.ColorUtils.brightnessForColor(bg) === Kirigami.ColorUtils.Dark ? "#fcfcfc" : "#232629"
+    readonly property color dim: bgMode === "system" ? Kirigami.Theme.disabledTextColor : Qt.rgba(fg.r, fg.g, fg.b, 0.6)
     property string failure: ""  // the helper didn't run or printed no JSON
     property real lastGood: 0  // Date.now() of the last successful parse
     property bool reveal: false  // emails stay blurred until clicked
     property var picks: ({})  // provider name -> account index, kept on root so refreshes don't reset it
 
     function tint(name) {
-        const color = name === "Codex" ? Kirigami.Theme.textColor
-            : name === "Grok Build" ? Kirigami.Theme.disabledTextColor
+    function tint(name, onCard) {  // onCard: drawn on the card (its background setting), not the panel
+        const bg = onCard ? root.bg : Kirigami.Theme.backgroundColor
+        const color = name === "Codex" ? (onCard ? root.fg : Kirigami.Theme.textColor)
+            : name === "Grok Build" ? (onCard ? root.dim : Kirigami.Theme.disabledTextColor)
             : tints[name] || Kirigami.Theme.highlightColor
-        return tints[name] && Kirigami.ColorUtils.brightnessForColor(Kirigami.Theme.backgroundColor) === Kirigami.ColorUtils.Light
+        return tints[name] && Kirigami.ColorUtils.brightnessForColor(bg) === Kirigami.ColorUtils.Light
             ? lightTints[name] || Qt.darker(color, 1.35) : color
     }
     function fetch() { exec.connectSource(command) }
@@ -204,7 +213,7 @@ PlasmoidItem {
             y: -card.gap(1)
             width: card.width + card.gap(0) + card.gap(2)
             height: card.fitHeight + card.gap(1) + card.gap(3)
-            color: Kirigami.Theme.backgroundColor
+            color: root.bg
             topLeftRadius: card.square(0, 1)
             topRightRadius: card.square(2, 1)
             bottomLeftRadius: card.square(0, 3)
@@ -235,7 +244,7 @@ PlasmoidItem {
                     readonly property int count: group.accounts.length
                     readonly property int pick: (root.picks[group.name] || 0) % count
                     readonly property var account: group.accounts[pick]
-                    readonly property color tint: root.tint(group.name)
+                    readonly property color tint: root.tint(group.name, true)
                     function flip(step) {
                         const p = Object.assign({}, root.picks)
                         p[group.name] = (pick + step + count) % count
@@ -249,7 +258,7 @@ PlasmoidItem {
                         Layout.fillWidth: true
                         Layout.bottomMargin: Kirigami.Units.smallSpacing
                         implicitHeight: 1
-                        color: Kirigami.Theme.textColor
+                        color: root.fg
                         opacity: 0.15
                     }
                     RowLayout {
@@ -270,7 +279,7 @@ PlasmoidItem {
                             delegate: Text {
                                 required property int modelData
                                 text: modelData < 0 ? "‹" : "›"
-                                color: arrow.containsMouse ? Kirigami.Theme.textColor : Kirigami.Theme.disabledTextColor
+                                color: arrow.containsMouse ? root.fg : root.dim
                                 font.weight: Font.DemiBold
                                 font.pointSize: Kirigami.Theme.defaultFont.pointSize * 1.3
                                 leftPadding: Kirigami.Units.smallSpacing
@@ -288,12 +297,12 @@ PlasmoidItem {
                         Text {
                             visible: provider.count > 1
                             text: `${provider.pick + 1}/${provider.count} ·`
-                            color: Kirigami.Theme.disabledTextColor
+                            color: root.dim
                             font: Kirigami.Theme.smallFont
                         }
                         Text {
                             text: provider.account.account
-                            color: Kirigami.Theme.disabledTextColor
+                            color: root.dim
                             font: Kirigami.Theme.smallFont
                             elide: Text.ElideMiddle
                             horizontalAlignment: Text.AlignRight
@@ -310,7 +319,7 @@ PlasmoidItem {
                     Text {
                         visible: !!provider.account.error
                         text: (provider.account.limits.length ? "last known numbers · " : "") + provider.account.error
-                        color: Kirigami.Theme.disabledTextColor
+                        color: root.dim
                         font: Kirigami.Theme.smallFont
                         wrapMode: Text.Wrap
                         Layout.fillWidth: true
@@ -329,6 +338,7 @@ PlasmoidItem {
                             value: modelData.value || ""
                             ends: modelData.ends || null
                             warnLeft: Plasmoid.configuration.warnLeft
+                            fg: root.fg
                             now: root.now
                         }
                     }
@@ -339,7 +349,7 @@ PlasmoidItem {
                 text: root.failure ? root.failure
                      : root.hidden.length >= 10 ? "All providers are hidden. Right-click → Configure Leftovers… to show some."
                      : "Log in to claude, codex, Grok Build, T3 Code's Antigravity, opencode, Mistral Vibe, fx, Kiro or Hermes (Nous), or set OPENROUTER_API_KEY, and they'll show up here."
-                color: Kirigami.Theme.disabledTextColor
+                color: root.dim
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
             }

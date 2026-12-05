@@ -12,6 +12,7 @@ ColumnLayout {
     property string value  // shown instead of the percentage, e.g. "$15.10" for money
     property var ends  // epoch seconds an offer runs out (Mistral's free period), null for none
     property real warnLeft: 30  // % left below which the row turns red; 0 = never
+    property color fg: Kirigami.Theme.textColor  // main.qml passes the card's text color
     property real now: Date.now()
 
     readonly property real secs: resets ? resets - now / 1000 : 0
@@ -37,7 +38,7 @@ ColumnLayout {
         Text {
             visible: bar.tickets > 0
             text: `🎟 ${bar.tickets}`
-            color: Kirigami.Theme.textColor
+            color: bar.fg
             font: Kirigami.Theme.smallFont
         }
         Text {
@@ -55,7 +56,7 @@ ColumnLayout {
         }
         Text {
             text: (bar.value || (bar.remaining <= 0 ? "empty" : `${Math.round(bar.remaining)}%`)) + (bar.low ? " !" : "")
-            color: bar.low ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
+            color: bar.low ? Kirigami.Theme.negativeTextColor : bar.fg
             font.weight: Font.DemiBold
             font.features: { "tnum": 1 }
             horizontalAlignment: Text.AlignRight
@@ -67,7 +68,7 @@ ColumnLayout {
         Layout.fillWidth: true
         implicitHeight: 3
         radius: height / 2
-        color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.15)
+        color: Qt.rgba(bar.fg.r, bar.fg.g, bar.fg.b, 0.15)
 
         Rectangle {
             width: parent.width * bar.remaining / 100
