@@ -18,5 +18,13 @@
             <label>Notify when a used-up limit refills</label>
             <default>true</default>
         </entry>
+        <entry name="background" type="String">
+            <label>Card background: system, black or custom</label>
+            <default>system</default>
+        </entry>
+        <entry name="customBackground" type="Color">
+            <label>Card background color when set to custom</label>
+            <default>#1b1e20</default>
+        </entry>
     </group>
 </kcfg>
