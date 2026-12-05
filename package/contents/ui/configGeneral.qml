@@ -60,6 +60,7 @@ KCM.SimpleKCM {
                     icon.name: "go-up"
                     enabled: index > 0
                     onClicked: root.move(index, -1)
+                    Accessible.name: "Move " + modelData + " up"
                     QQC2.ToolTip.text: "Move up"
                     QQC2.ToolTip.visible: hovered
                 }
@@ -67,6 +68,7 @@ KCM.SimpleKCM {
                     icon.name: "go-down"
                     enabled: index < root.ordered.length - 1
                     onClicked: root.move(index, 1)
+                    Accessible.name: "Move " + modelData + " down"
                     QQC2.ToolTip.text: "Move down"
                     QQC2.ToolTip.visible: hovered
                 }

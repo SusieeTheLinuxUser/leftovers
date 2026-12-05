@@ -1,7 +1,7 @@
 import QtQuick
 import "../package/contents/ui/order.js" as Order
 
-// QT_QPA_PLATFORM=offscreen qml tests/order.qml  (prints PASS or FAIL lines)
+// QT_QPA_PLATFORM=offscreen QT_FORCE_STDERR_LOGGING=1 QT_LOGGING_RULES="*.debug=true;qt.*.debug=false" qml tests/order.qml  (prints PASS or FAIL lines)
 QtObject {
     Component.onCompleted: {
         const n = ["Kiro", "fx", "Claude", "Nous", "Codex"]
