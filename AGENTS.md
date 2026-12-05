@@ -30,7 +30,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
   `notifyRefills()` runs after each good parse: a limit key `provider|account|name` that was ≥95% used and is now
   ≤50% (or its `resets` passed) sends one KNotification (`org.kde.notification`, Plasma's generic
   `plasma_workspace`/`notification` event, so no notifyrc ships). `lastUsed` lives in memory and starts empty,
-  so the first load (and a plasmashell restart) never notifies; keys survive a fetch where the provider is missing.
+  so the first load (and a plasmashell restart) never notifies; keys survive a fetch where the provider is missing. A row with `error` (cached numbers) only counts when its `resets` passed. Notifications use `autoDelete`.
 - `package/contents/ui/order.js`: `sorted(names, saved)` (saved names first, rest A–Z); main.qml sorts `groups` with it, the config page orders its rows. Test: `QT_QPA_PLATFORM=offscreen qml tests/order.qml` (add the logging vars from **Test**).
 - `package/contents/ui/Bar.qml`: one limit row (label, reset countdown, "N days left" for `ends`, % or `value`, bar).
   `low` (remaining < `warnLeft`) turns the bar and number `negativeTextColor` and adds " !".
@@ -73,7 +73,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 ## Cache
 - `~/.cache/leftovers.json` (0600, written via temp file + rename) keeps the last good numbers per `Provider:dir`. When a fetch fails, the
   widget shows those with `error` set ("last known numbers · …"). Codex keeps the last ticket count.
-  `leftovers.json.lock` is held across the final re-read and write, so two widgets can't drop each other's updates. Fetches stay outside the lock. On the same key the last writer wins, not the freshest fetch (a slow widget can put back slightly older numbers until the next refresh); a Codex update with no ticket count keeps the stored one. Best effort: if the lock file can't be opened or locked, the merge still writes (a lost update beats losing this run's numbers).
+  `leftovers.json.lock` is held across the final re-read and write, so two widgets can't drop each other's updates. Fetches stay outside the lock. On the same key the last writer wins, not the freshest fetch (a slow widget can put back slightly older numbers until the next refresh); a Codex update with no ticket count keeps the stored one, only when it is the same account. Best effort: if the lock file can't be opened or locked, the merge still writes (a lost update beats losing this run's numbers); if another helper holds it for ~2 s, this run skips its cache write and still prints its numbers.
 - `migrate_cache()` moves legacy `"Grok:<dir>"` entries to `"Grok Build:<dir>"` on startup (without overwriting a newer `"Grok Build:<dir>"` entry).
 
 ## Data shapes (checked 2026-11-07)
@@ -93,7 +93,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
   (shown as "Monthly"), and `secondary_window` is null.
 - Codex session logs (`sessions/YYYY/MM/DD/rollout-*.jsonl`): `payload.rate_limits.primary` /
   `secondary` with `window_minutes`, `used_percent` and `resets_at` (epoch seconds). Either window can be null,
-  and a window whose `used_percent` isn't a number is skipped, so the fallback keeps scanning back instead of showing a full bar.
+  and a line with a window whose `used_percent` isn't a number is skipped whole, so the fallback keeps scanning back instead of showing a full bar or dropping that window.
 - T3 `~/.t3/userdata/settings.json`: `providerInstances` is a dict, and some instances have no
   `config` key at all.
 - Grok Build `cli-chat-proxy.grok.com/v1/billing?format=credits` (checked 2026-11-08, re-verified 2026-12-02 on `grok` 1.0.97 "Grok Build TUI" + `~/.grok/auth.json`): `config.creditUsagePercent`
