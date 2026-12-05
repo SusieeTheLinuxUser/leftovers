@@ -3,6 +3,7 @@ import QtQuick.Layouts
 import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
 import org.kde.kcmutils as KCM
+import org.kde.kquickcontrols as KQuickControls
 import "order.js" as Order
 
 KCM.SimpleKCM {
@@ -16,6 +17,10 @@ KCM.SimpleKCM {
     property int cfg_warnLeftDefault: 30
     property alias cfg_notifyRefills: notifyRefills.checked
     property bool cfg_notifyRefillsDefault: true
+    property string cfg_background: "system"
+    property string cfg_backgroundDefault: "system"
+    property alias cfg_customBackground: customColor.color
+    property color cfg_customBackgroundDefault: "#1b1e20"
 
     readonly property var names: ["Claude", "Codex", "Grok Build", "Antigravity", "OpenRouter", "Mistral", "OpenCode", "fx", "Kiro", "Nous"]
     readonly property var ordered: Order.sorted(names, cfg_providerOrder)
@@ -87,6 +92,21 @@ KCM.SimpleKCM {
             id: notifyRefills
             Kirigami.FormData.label: "Notifications:"
             text: "When a used-up limit refills"
+        }
+        QQC2.ComboBox {
+            id: bgMode
+            Kirigami.FormData.label: "Background:"
+            textRole: "text"
+            valueRole: "value"
+            model: [{text: "System theme", value: "system"}, {text: "Pure black", value: "black"}, {text: "Custom color", value: "custom"}]
+            currentIndex: Math.max(0, indexOfValue(root.cfg_background))
+            onActivated: root.cfg_background = currentValue
+        }
+        KQuickControls.ColorButton {
+            id: customColor
+            visible: root.cfg_background === "custom"
+            Kirigami.FormData.label: "Custom color:"
+            showAlphaChannel: false
         }
     }
 }

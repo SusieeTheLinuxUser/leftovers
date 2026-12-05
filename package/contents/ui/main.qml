@@ -13,7 +13,7 @@ PlasmoidItem {
     id: root
     property var providers: []
     property real now: Date.now()
-    readonly property string helper: Qt.resolvedUrl("../bin/leftovers").toString().replace("file://", "")
+    readonly property string helper: decodeURIComponent(Qt.resolvedUrl("../bin/leftovers").toString().replace("file://", ""))
     readonly property var hidden: {
         const out = []
         for (const p of (Plasmoid.configuration.hiddenProviders || [])) {
@@ -23,7 +23,12 @@ PlasmoidItem {
         return out
     }
     // "|| exit" forces a shell: run directly, a binary for another CPU fails silently and never reports back.
-    readonly property string command: `'${helper}'` + (hidden.length > 0 ? ` --skip '${hidden.join(",")}'` : "") + " || exit"
+    // Single-quote for the shell `|| exit` forces, and escape any quote already in the string.
+    // A saved provider name or an install path with a quote would otherwise break out of the command.
+    function shellQuote(s) {
+        return `'${String(s).replace(/'/g, "'\\''")}'`
+    }
+    readonly property string command: shellQuote(helper) + (hidden.length > 0 ? ` --skip ${shellQuote(hidden.join(","))}` : "") + " || exit"
     readonly property var tints: ({ Claude: "#d97757", Antigravity: "#4c8bf5", OpenRouter: "#8b8ff8", Mistral: "#ff7000", OpenCode: "#34d399", fx: "#f472b6", Kiro: "#a855f7", Nous: "#facc15" })
     // Light themes: the pale tints, darkened by hand so a part-filled bar stands out from its grey track.
     readonly property var lightTints: ({ Nous: "#a16207", OpenCode: "#047857" })
@@ -52,17 +57,58 @@ PlasmoidItem {
         const rank = Order.sorted(out.map(g => g.name), Plasmoid.configuration.providerOrder || [])
         return out.sort((a, b) => rank.indexOf(a.name) - rank.indexOf(b.name))
     }
+    // Card background: "system" follows the theme; black and custom need their own readable text colors.
+    readonly property string bgMode: Plasmoid.configuration.background
+    readonly property color bg: bgMode === "black" ? "black" : bgMode === "custom" ? Plasmoid.configuration.customBackground
+        : Kirigami.Theme.backgroundColor
+    readonly property bool custom: bgMode !== "system"
+    function lum(c) {  // WCAG relative luminance
+        const f = v => v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)
+        return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+    }
+    function contrast(a, b) {
+        const x = lum(a), y = lum(b)
+        return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05)
+    }
+    function mix(a, b, t) { return Qt.rgba(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1) }
+    // Move c toward the text color until it has min contrast on the card (4.5:1 for text, 3:1 for fills/headings) in black/custom mode; system mode keeps the theme's own.
+    function onBg(c, min = 4.5) {
+        if (!custom) return c
+        if (typeof c === "string") c = Qt.color(c)  // the tint tables hold plain strings
+        let t = 0
+        while (t < 1 && contrast(mix(c, fg, t), bg) < min) t += 0.1
+        return mix(c, fg, t)
+    }
+    readonly property color fg: !custom ? Kirigami.Theme.textColor
+        : contrast(bg, Qt.rgba(1, 1, 1, 1)) >= contrast(bg, Qt.rgba(0, 0, 0, 1)) ? Qt.rgba(1, 1, 1, 1) : Qt.rgba(0, 0, 0, 1)
+    readonly property color dim: {  // fg faded as far as it still keeps 4.5:1 on the card
+        if (!custom) return Kirigami.Theme.disabledTextColor
+        let t = 0.6
+        while (t < 1 && contrast(mix(bg, fg, t), bg) < 4.5) t += 0.1
+        return mix(bg, fg, t)
+    }
+    readonly property color negative: onBg(Kirigami.Theme.negativeTextColor)
+    readonly property color neutral: onBg(Kirigami.Theme.neutralTextColor)
+    readonly property color negativeFill: onBg(Kirigami.Theme.negativeTextColor, 3)
     property string failure: ""  // the helper didn't run or printed no JSON
     property real lastGood: 0  // Date.now() of the last successful parse
     property bool reveal: false  // emails stay blurred until clicked
     property var picks: ({})  // provider name -> account index, kept on root so refreshes don't reset it
 
-    function tint(name) {
-        const color = name === "Codex" ? Kirigami.Theme.textColor
-            : name === "Grok Build" ? Kirigami.Theme.disabledTextColor
+    // … is only "still loading". After a refresh, nothing to count (no account, or only extra limits) is –.
+    function panelLabel() {
+        if (lowest) return `${Math.round(lowestLeft)}%`
+        if (providers.length === 0 && !failure && lastGood === 0) return "…"
+        return "–"
+    }
+    function tint(name, min) {  // min: contrast to keep on the card (4.5 text, 3 fills); unset = drawn on the panel
+        const bg = min ? root.bg : Kirigami.Theme.backgroundColor
+        const color = name === "Codex" ? (min ? root.fg : Kirigami.Theme.textColor)
+            : name === "Grok Build" ? (min ? root.dim : Kirigami.Theme.disabledTextColor)
             : tints[name] || Kirigami.Theme.highlightColor
-        return tints[name] && Kirigami.ColorUtils.brightnessForColor(Kirigami.Theme.backgroundColor) === Kirigami.ColorUtils.Light
+        const out = tints[name] && Kirigami.ColorUtils.brightnessForColor(bg) === Kirigami.ColorUtils.Light
             ? lightTints[name] || Qt.darker(color, 1.35) : color
+        return min ? onBg(out, min) : out
     }
     function fetch() { exec.connectSource(command) }
 
@@ -153,7 +199,7 @@ PlasmoidItem {
         PlasmaComponents.Label {
             id: compactLabel
             anchors.centerIn: parent
-            text: root.lowest ? `${Math.round(root.lowestLeft)}%` : "…"
+            text: root.panelLabel()
             color: root.lowest ? root.tint(root.lowest.provider) : Kirigami.Theme.textColor
             font.weight: Font.DemiBold
         }
@@ -206,7 +252,7 @@ PlasmoidItem {
             y: -card.gap(1)
             width: card.width + card.gap(0) + card.gap(2)
             height: card.fitHeight + card.gap(1) + card.gap(3)
-            color: Kirigami.Theme.backgroundColor
+            color: root.bg
             topLeftRadius: card.square(0, 1)
             topRightRadius: card.square(2, 1)
             bottomLeftRadius: card.square(0, 3)
@@ -221,7 +267,7 @@ PlasmoidItem {
             Text {
                 visible: root.failure !== "" && root.providers.length > 0
                 text: `⚠ last refresh failed · last good one at ${new Date(root.lastGood).toLocaleTimeString(Qt.locale(), Locale.ShortFormat)}`
-                color: Kirigami.Theme.neutralTextColor
+                color: root.neutral
                 font: Kirigami.Theme.smallFont
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
@@ -237,7 +283,8 @@ PlasmoidItem {
                     readonly property int count: group.accounts.length
                     readonly property int pick: (root.picks[group.name] || 0) % count
                     readonly property var account: group.accounts[pick]
-                    readonly property color tint: root.tint(group.name)
+                    readonly property color tint: root.tint(group.name, 4.5)  // heading text
+                    readonly property color fill: root.tint(group.name, 3)  // dot and bar fill
                     function flip(step) {
                         const p = Object.assign({}, root.picks)
                         p[group.name] = (pick + step + count) % count
@@ -251,7 +298,7 @@ PlasmoidItem {
                         Layout.fillWidth: true
                         Layout.bottomMargin: Kirigami.Units.smallSpacing
                         implicitHeight: 1
-                        color: Kirigami.Theme.textColor
+                        color: root.fg
                         opacity: 0.15
                     }
                     RowLayout {
@@ -260,7 +307,7 @@ PlasmoidItem {
                             implicitWidth: 6
                             implicitHeight: 6
                             radius: 3
-                            color: provider.tint
+                            color: provider.fill
                         }
                         Text {
                             text: provider.group.name
@@ -272,7 +319,7 @@ PlasmoidItem {
                             delegate: Text {
                                 required property int modelData
                                 text: modelData < 0 ? "‹" : "›"
-                                color: arrow.containsMouse ? Kirigami.Theme.textColor : Kirigami.Theme.disabledTextColor
+                                color: arrow.containsMouse ? root.fg : root.dim
                                 font.weight: Font.DemiBold
                                 font.pointSize: Kirigami.Theme.defaultFont.pointSize * 1.3
                                 leftPadding: Kirigami.Units.smallSpacing
@@ -290,12 +337,12 @@ PlasmoidItem {
                         Text {
                             visible: provider.count > 1
                             text: `${provider.pick + 1}/${provider.count} ·`
-                            color: Kirigami.Theme.disabledTextColor
+                            color: root.dim
                             font: Kirigami.Theme.smallFont
                         }
                         Text {
                             text: provider.account.account
-                            color: Kirigami.Theme.disabledTextColor
+                            color: root.dim
                             font: Kirigami.Theme.smallFont
                             elide: Text.ElideMiddle
                             horizontalAlignment: Text.AlignRight
@@ -312,7 +359,7 @@ PlasmoidItem {
                     Text {
                         visible: !!provider.account.error
                         text: (provider.account.limits.length ? "last known numbers · " : "") + provider.account.error
-                        color: Kirigami.Theme.disabledTextColor
+                        color: root.dim
                         font: Kirigami.Theme.smallFont
                         wrapMode: Text.Wrap
                         Layout.fillWidth: true
@@ -326,11 +373,16 @@ PlasmoidItem {
                             label: modelData.name
                             used: modelData.used
                             resets: modelData.resets
-                            tint: provider.tint
+                            tint: provider.fill
                             tickets: index === 0 ? provider.account.tickets || 0 : 0  // once per account
                             value: modelData.value || ""
                             ends: modelData.ends || null
                             warnLeft: Plasmoid.configuration.warnLeft
+                            fg: root.fg
+                            dim: root.dim
+                            negative: root.negative
+                            negativeFill: root.negativeFill
+                            neutral: root.neutral
                             now: root.now
                         }
                     }
@@ -341,7 +393,7 @@ PlasmoidItem {
                 text: root.failure ? root.failure
                      : root.hidden.length >= 10 ? "All providers are hidden. Right-click → Configure Leftovers… to show some."
                      : "Log in to claude, codex, Grok Build, T3 Code's Antigravity, opencode, Mistral Vibe, fx, Kiro or Hermes (Nous), or set OPENROUTER_API_KEY, and they'll show up here."
-                color: Kirigami.Theme.disabledTextColor
+                color: root.dim
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
             }

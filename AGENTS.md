@@ -21,12 +21,12 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 - `.github/workflows/build.yml`: clippy, tests, static musl build, then `leftovers-<version>.plasmoid` as the
   `plasmoid` artifact of every run (and a GitHub release asset on `v*` tags). That file is what goes to the KDE Store.
 - `package/contents/config/main.xml` + `package/contents/config/config.qml`: the settings (KConfigXT:
-  `hiddenProviders`, `providerOrder` (StringList, empty = A–Z), `warnLeft` Int default 30, `notifyRefills` Bool default true) and the Configure… page list.
-- `package/contents/ui/configGeneral.qml`: one checkbox per provider (unticked ones are not fetched or shown),
-  with ↑ ↓ buttons and "Reset to A–Z" that write `providerOrder`,
-  the "Warn below" spin box (0 = "never") and the refill-notification checkbox.
+  `hiddenProviders`, `providerOrder` (StringList, empty = A–Z), `warnLeft` Int default 30, `notifyRefills` Bool default true, `background` String system/black/custom, `customBackground` Color) and the Configure… page list.
+- `package/contents/ui/configGeneral.qml`: one checkbox per provider (unticked ones are not fetched or shown) with ↑ ↓ buttons and "Reset to A–Z" that write `providerOrder`,
+  the "Warn below" spin box (0 = "never"), the refill-notification checkbox and the Background combo + color button. main.qml derives `bg`/`fg`/`dim` from them (card only; the panel label keeps the theme).
 - `package/contents/ui/main.qml`: runs `bin/leftovers` every 5 min (shows a clear message if it can't run, or a "⚠ last refresh failed · last good one at HH:MM" line above the old bars), picks the lowest limit for the panel,
   draws the card with one section per provider and ‹ › to flip accounts.
+  The panel shows … until the first refresh finishes, then – when there is nothing to count (no account, or only `extra` limits).
   `notifyRefills()` runs after each good parse: a limit key `provider|account|name` that was ≥95% used and is now
   ≤50% (or its `resets` passed) sends one KNotification (`org.kde.notification`, Plasma's generic
   `plasma_workspace`/`notification` event, so no notifyrc ships). `lastUsed` lives in memory and starts empty,
@@ -66,12 +66,14 @@ Handoff notes for coding agents. User-facing docs are in README.md.
   (c) binary + limits.py fallback: two implementations to keep in sync, and still needs Python.
 - The executable bit survives `kpackagetool6`/store installs (tested). main.qml appends ` || exit` so the
   command goes through a shell: run directly, a wrong-CPU binary fails without any newData (tested, 0/5).
+  The helper path and the `--skip` list are single-quoted, with any `'` in them escaped, so a path or a saved name can't break out of that command.
 - Add an aarch64 build to CI when someone asks for it.
 - Locally there's no musl target (and agents don't add toolchain targets): build with plain `cargo build --release`.
 
 ## Cache
 - `~/.cache/leftovers.json` (0600, written via temp file + rename) keeps the last good numbers per `Provider:dir`. When a fetch fails, the
   widget shows those with `error` set ("last known numbers · …"). Codex keeps the last ticket count.
+  `leftovers.json.lock` is held across the final re-read and write, so two widgets can't drop each other's updates. Fetches stay outside the lock. On the same key the last writer wins, not the freshest fetch (a slow widget can put back slightly older numbers until the next refresh); a Codex update with no ticket count keeps the stored one. Best effort: if the lock file can't be opened or locked, the merge still writes (a lost update beats losing this run's numbers).
 - `migrate_cache()` moves legacy `"Grok:<dir>"` entries to `"Grok Build:<dir>"` on startup (without overwriting a newer `"Grok Build:<dir>"` entry).
 
 ## Data shapes (checked 2026-11-07)
@@ -90,16 +92,16 @@ Handoff notes for coding agents. User-facing docs are in README.md.
   `limit_window_seconds` and `reset_at` (epoch seconds). The Go plan has a single 30-day window
   (shown as "Monthly"), and `secondary_window` is null.
 - Codex session logs (`sessions/YYYY/MM/DD/rollout-*.jsonl`): `payload.rate_limits.primary` /
-  `secondary` with `window_minutes`, `used_percent` and `resets_at` (epoch seconds). Both can be null
-  on some lines, so the fallback keeps scanning back.
+  `secondary` with `window_minutes`, `used_percent` and `resets_at` (epoch seconds). Either window can be null,
+  and a window whose `used_percent` isn't a number is skipped, so the fallback keeps scanning back instead of showing a full bar.
 - T3 `~/.t3/userdata/settings.json`: `providerInstances` is a dict, and some instances have no
   `config` key at all.
 - Grok Build `cli-chat-proxy.grok.com/v1/billing?format=credits` (checked 2026-11-08, re-verified 2026-12-02 on `grok` 1.0.97 "Grok Build TUI" + `~/.grok/auth.json`): `config.creditUsagePercent`
   plus `currentPeriod` {type, end}. After the plan lapsed, `creditUsagePercent` is gone (only
   `currentPeriod`, `prepaidBalance`, billing dates): `grok_limits()` returns [] and the widget says "no active plan".
 - Mistral (checked 2026-12-02): no usage API a subscriber's key can call (Vibe's code only has `/api/vibe/whoami`; the account page's "Included API/Vibe & Studio usage" € meters come from the console behind a browser session; the Admin API is Enterprise-only). `~/.vibe/whoami_cache.json` is `{<hash of key>: {stored_at_timestamp, payload: {plan_type: "chat", plan_name: "INDIVIDUAL" (= Pro; FREE/EDU/TEAM), ...}}}`; the newest `chat` entry gives the plan label. The free-offer end date isn't in any API: `~/.config/leftovers/mistral_free_until` (`YYYY-MM-DD`, user-made) turns the row's text into "free until Dec 23". The row is `extra` with `used: 0`.
-- OpenCode (NOT tested live, no Go login on the dev machine; read from opencode's own binary 2026-12-02): `GET https://opencode.ai/zen/go/v1/usage` with `Authorization: Bearer <access|key>` (+ `x-opencode-org-id` when the credential has `metadata.orgID`) returns `{usage: {rolling|weekly|monthly: {status: "ok"|"rate-limited", percent, resetsAt}}}`. Credential rows: `credential` table, `integration_id` `opencode` or `opencode-go`, JSON `{type, access|key, metadata?}`; every active row is tried newest first (a Console login without Go can sit next to a Go key). HTTP 403 = that login has no Go plan (next row; none left = hidden), 401 = login expired (shown only if no other row works). `resetsAt` may be an ISO string or epoch (`reset_secs` takes both). Whether `percent` is 0-100 is unconfirmed.
-- fx (checked 2026-12-02): `fx credits` prints `[credits] balance=…` / `[credits] used=…`; the helper runs the CLI (10 s cap) instead of calling the gateway: the stored `fx login` OAuth token is rejected by `ai-gateway.vercel.sh/v1/credits` (401, wants an API key). Hidden when `~/.fx/auth.json` or the `fx` program is missing.
+- OpenCode (NOT tested live, no Go login on the dev machine; read from opencode's own binary 2026-12-02): `GET https://opencode.ai/zen/go/v1/usage` with `Authorization: Bearer <access|key>` (+ `x-opencode-org-id` when the credential has `metadata.orgID`) returns `{usage: {rolling|weekly|monthly: {status: "ok"|"rate-limited", percent, resetsAt}}}`. Credential rows: `credential` table, `integration_id` `opencode` or `opencode-go`, JSON `{type, access|key, metadata?}`; every active row is tried newest first (a Console login without Go can sit next to a Go key). HTTP 403 = that login has no Go plan (next row; none left = hidden), 401 = login expired (shown only if no other row works). Any other error tries the next row too, and is shown if none of them work. `resetsAt` may be an ISO string or epoch (`reset_secs` takes both). Whether `percent` is 0-100 is unconfirmed.
+- fx (checked 2026-12-02): `fx credits` prints `[credits] balance=…` / `[credits] used=…`; the helper runs the CLI (10 s cap) instead of calling the gateway: the stored `fx login` OAuth token is rejected by `ai-gateway.vercel.sh/v1/credits` (401, wants an API key). Hidden when `~/.fx/auth.json` or the `fx` program is missing. An `[credits] error:` line (or `no data returned by gateway`) with no numbers is that error; a non-zero exit with no numbers is "fx credits failed". Stdout is read while the CLI runs, so a reply bigger than the pipe buffer can't stall the 10 s cap. The child is its own process group: on timeout the whole group is killed, so a grandchild still holding the pipe can't keep the read blocked. Output over 1 MiB fails as "output too large".
 - Kiro (checked 2026-12-02): kiro-cli's login is in `~/.local/share/kiro-cli/data.sqlite3`, table `auth_kv`, key `kirocli:social:token` (`access_token`, `expires_at`, `profile_arn`). `GET https://q.us-east-1.amazonaws.com/getUsageLimits?origin=KIRO_CLI&profileArn=…&resourceType=AGENTIC_REQUEST` returns `usageBreakdownList[{displayNamePlural, currentUsageWithPrecision, usageLimitWithPrecision, nextDateReset (epoch secs, float), freeTrialInfo}]` and `subscriptionInfo.subscriptionTitle` ("KIRO FREE", 50 credits). The `freeTrialInfo` shape (`freeTrialStatus` "ACTIVE", usage/limit, `freeTrialExpiry`) is from memory, not seen live; the trial bar gets no reset (an expiry in `resets` would make Bar show it refilled). Builder-ID/IdC logins (`kirocli:odic:token`) aren't read.
 - Nous (checked 2026-12-02): `GET <portal_base_url>/api/oauth/account` with the Hermes login's `providers.nous.access_token` (short-lived, ~30 min: usually the widget shows cached numbers until Hermes runs again). Free plan: `subscription {plan: "Free", monthly_credits: 0, credits_remaining: 0, current_period_end}` + `purchased_credits_remaining`; no `usage_window`. Window plans (not seen live; shape from Hermes' `agent/usage_gauges.py`) send `usage_window.gauges: [{id, scope, label, used_bp (0..10000), resets_at_ms}]`, shown one bar each; `scope: "top_tier"` ones are `extra`. The credits fallback is `extra` so a $0 free account doesn't pin the panel at 0%.
 - CodeBuddy (skipped 2026-12-02): no balance API in its CLI (only per-session `credit-usage` history lines); the balance is on codebuddy.ai behind a browser login.
