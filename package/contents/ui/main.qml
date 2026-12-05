@@ -69,12 +69,12 @@ PlasmoidItem {
         return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05)
     }
     function mix(a, b, t) { return Qt.rgba(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1) }
-    // Move c toward the text color until it reads on the card (4.5:1, the text target; the bar fills use the same colors) in black/custom mode; system mode keeps the theme's own.
-    function onBg(c) {
+    // Move c toward the text color until it has min contrast on the card (4.5:1 for text, 3:1 for fills/headings) in black/custom mode; system mode keeps the theme's own.
+    function onBg(c, min = 4.5) {
         if (!custom) return c
         if (typeof c === "string") c = Qt.color(c)  // the tint tables hold plain strings
         let t = 0
-        while (t < 1 && contrast(mix(c, fg, t), bg) < 4.5) t += 0.1
+        while (t < 1 && contrast(mix(c, fg, t), bg) < min) t += 0.1
         return mix(c, fg, t)
     }
     readonly property color fg: !custom ? Kirigami.Theme.textColor
@@ -87,6 +87,7 @@ PlasmoidItem {
     }
     readonly property color negative: onBg(Kirigami.Theme.negativeTextColor)
     readonly property color neutral: onBg(Kirigami.Theme.neutralTextColor)
+    readonly property color negativeFill: onBg(Kirigami.Theme.negativeTextColor, 3)
     property string failure: ""  // the helper didn't run or printed no JSON
     property real lastGood: 0  // Date.now() of the last successful parse
     property bool reveal: false  // emails stay blurred until clicked
@@ -105,7 +106,7 @@ PlasmoidItem {
             : tints[name] || Kirigami.Theme.highlightColor
         const out = tints[name] && Kirigami.ColorUtils.brightnessForColor(bg) === Kirigami.ColorUtils.Light
             ? lightTints[name] || Qt.darker(color, 1.35) : color
-        return onCard ? onBg(out) : out
+        return onCard ? onBg(out, 3) : out
     }
     function fetch() { exec.connectSource(command) }
 
@@ -377,6 +378,7 @@ PlasmoidItem {
                             fg: root.fg
                             dim: root.dim
                             negative: root.negative
+                            negativeFill: root.negativeFill
                             neutral: root.neutral
                             now: root.now
                         }

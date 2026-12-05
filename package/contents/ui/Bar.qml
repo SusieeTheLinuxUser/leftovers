@@ -15,6 +15,7 @@ ColumnLayout {
     property color fg: Kirigami.Theme.textColor  // main.qml passes the card's text color
     property color dim: Kirigami.Theme.disabledTextColor  // same, for the dimmed labels
     property color negative: Kirigami.Theme.negativeTextColor
+    property color negativeFill: Kirigami.Theme.negativeTextColor  // the bar fill needs only 3:1
     property color neutral: Kirigami.Theme.neutralTextColor
     property real now: Date.now()
 
@@ -77,7 +78,7 @@ ColumnLayout {
             width: parent.width * bar.remaining / 100
             height: parent.height
             radius: parent.radius
-            color: bar.low ? bar.negative : bar.tint
+            color: bar.low ? bar.negativeFill : bar.tint
             Behavior on width { NumberAnimation { duration: 400; easing.type: Easing.OutCubic } }
         }
     }
