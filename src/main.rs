@@ -1436,7 +1436,12 @@ fn cache_merge(path: &str, updates: &Map<String, Value>) {
     let mut cache = cache_read(path);
     migrate_cache(&mut cache);
     for (k, v) in updates {
-        cache.insert(k.clone(), v.clone());
+        let mut v = v.clone();
+        // An update with no `tickets` (Codex session-log fallback) keeps the newest stored count.
+        if let (Some(o), Some(t)) = (v.as_object_mut(), cache.get(k).and_then(|c| c.get("tickets"))) {
+            o.entry("tickets").or_insert_with(|| t.clone());
+        }
+        cache.insert(k.clone(), v);
     }
     let _ = cache_write(path, &cache);
     if let Some(guard) = &guard {
@@ -1513,6 +1518,7 @@ fn main() {
             provider.insert("name".into(), name.into());
             match fetched {
                 Ok((account, limits, tickets)) => {
+                    let fallback_tickets = tickets.is_none();
                     // The Codex session-log fallback has no count: keep the last one rather than hide it.
                     let tickets = tickets.map_or_else(
                         || cache.get(&cache_key).and_then(|c| c.get("tickets")).cloned().unwrap_or(json!(0)),
@@ -1526,7 +1532,14 @@ fn main() {
                     if no_plan {
                         provider.insert("error".into(), "no active plan".into());
                     }
-                    updates.insert(cache_key.clone(), entry.clone());
+                    let mut update = entry.clone();
+                    if fallback_tickets {
+                        // Let cache_merge keep the count another widget wrote since startup.
+                        if let Some(o) = update.as_object_mut() {
+                            o.remove("tickets");
+                        }
+                    }
+                    updates.insert(cache_key.clone(), update);
                     cache.insert(cache_key, entry);
                 }
                 Err(Err::NotFound) => continue, // not installed / not an account dir: just don't show it
@@ -2560,14 +2573,18 @@ mod tests {
         let path = path.to_str().unwrap();
         let mut initial = Map::new();
         initial.insert("A".into(), json!(1));
+        initial.insert("C".into(), json!({"limits": [1], "tickets": 7}));
         initial.insert("Grok:/h".into(), json!({"account": "old"}));
         cache_write(path, &initial).unwrap();
         let mut updates = Map::new();
         updates.insert("B".into(), json!(2));
+        updates.insert("C".into(), json!({"limits": []}));
         cache_merge(path, &updates);
         let cache = cache_read(path);
         assert_eq!(cache["A"], json!(1));
         assert_eq!(cache["B"], json!(2));
+        // an update without tickets keeps the stored count
+        assert_eq!(cache["C"], json!({"limits": [], "tickets": 7}));
         assert!(cache.get("Grok:/h").is_none());
         assert_eq!(cache["Grok Build:/h"]["account"], "old");
         assert_eq!(fs::metadata(format!("{path}.lock")).unwrap().permissions().mode() & 0o777, 0o600);

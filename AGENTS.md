@@ -72,7 +72,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 ## Cache
 - `~/.cache/leftovers.json` (0600, written via temp file + rename) keeps the last good numbers per `Provider:dir`. When a fetch fails, the
   widget shows those with `error` set ("last known numbers · …"). Codex keeps the last ticket count.
-  `leftovers.json.lock` is held across the final re-read and write, so two widgets can't drop each other's updates. Fetches stay outside the lock. Best effort: if the lock file can't be opened or locked, the merge still writes (a lost update beats losing this run's numbers).
+  `leftovers.json.lock` is held across the final re-read and write, so two widgets can't drop each other's updates. Fetches stay outside the lock. On the same key the last writer wins, not the freshest fetch (a slow widget can put back slightly older numbers until the next refresh); a Codex update with no ticket count keeps the stored one. Best effort: if the lock file can't be opened or locked, the merge still writes (a lost update beats losing this run's numbers).
 - `migrate_cache()` moves legacy `"Grok:<dir>"` entries to `"Grok Build:<dir>"` on startup (without overwriting a newer `"Grok Build:<dir>"` entry).
 
 ## Data shapes (checked 2026-11-07)
