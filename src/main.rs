@@ -308,49 +308,125 @@ fn claude_version() -> &'static str {
 /// Run `prog args…` and return its stdout and whether it exited zero; a missing program is
 /// Err::NotFound, 10 s at most.
 fn cmd_stdout_status(prog: &str, args: &[&str]) -> Result<(String, bool), Err> {
+    cmd_run(prog, args, Duration::from_secs(10))
+}
+
+/// SIGKILL `pid`'s process group. Killing only the direct child leaves a grandchild holding
+/// the stdout pipe, and a reader waiting for EOF then sits there until that grandchild exits.
+fn kill_group(pid: u32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    if let Ok(pid) = i32::try_from(pid) {
+        if pid > 0 {
+            // SAFETY: pid is the child we spawned, negated so the signal hits its group, not us.
+            unsafe { kill(-pid, SIGKILL); }
+        }
+    }
+}
+
+fn stop_child(child: &mut std::process::Child) {
+    kill_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Linux O_NONBLOCK. A blocking read can't notice the 10 s cap while a grandchild holds the pipe.
+fn set_nonblocking(fd: i32) -> bool {
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+    }
+    const F_GETFL: i32 = 3;
+    const F_SETFL: i32 = 4;
+    const O_NONBLOCK: i32 = 0o4000;
+    unsafe {
+        let flags = fcntl(fd, F_GETFL, 0);
+        flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0
+    }
+}
+
+fn cmd_run(prog: &str, args: &[&str], limit: Duration) -> Result<(String, bool), Err> {
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    // Own process group, so the timeout can kill grandchildren that inherited the pipe.
     let mut child = Command::new(prog)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()?;
-    // Read while it runs. Waiting until exit deadlocks once the pipe fills (~64 KiB): the child
-    // blocks on write, never exits, and the cap below kills it and throws the output away.
     let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+        stop_child(&mut child);
         return other(format!("{prog} has no stdout"));
     };
-    let reader = std::thread::spawn(move || {
-        let mut out = String::new();
-        stdout.read_to_string(&mut out).map(|_| out)
-    });
-    let start = Instant::now();
+    if !set_nonblocking(stdout.as_raw_fd()) {
+        stop_child(&mut child);
+        return other(format!("{prog} stdout could not be read"));
+    }
+    let deadline = Instant::now() + limit;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) if start.elapsed() > Duration::from_secs(10) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(Err::Other(format!("{prog} timed out")));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+        let eof = match read_ready(&mut stdout, &mut out, &mut buf) {
+            Ok(eof) => eof,
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(Err::from(e));
+                stop_child(&mut child);
+                return Err(e.into());
+            }
+        };
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // The child is gone. Drain what it already wrote, but don't wait on a grandchild.
+                if !eof {
+                    let _ = read_ready_until(&mut stdout, &mut out, &mut buf, Instant::now() + Duration::from_millis(200));
+                    kill_group(child.id());
+                }
+                break status;
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                stop_child(&mut child);
+                return other(format!("{prog} timed out"));
+            }
+            Ok(None) => {
+                let pause = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(20));
+                if !pause.is_zero() {
+                    std::thread::sleep(pause);
+                }
+            }
+            Err(e) => {
+                stop_child(&mut child);
+                return Err(e.into());
             }
         }
     };
-    // Join even on the timeout path, so the reader isn't left blocked on a live pipe.
-    let read = reader.join();
-    let status = status?;
-    let out = match read {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => return Err(e.into()),
-        Err(_) => return other(format!("{prog} stdout reader panicked")),
-    };
+    let out = String::from_utf8(out).map_err(|e| Err::Other(e.to_string()))?;
     Ok((out, status.success()))
+}
+
+/// Read what is already in the pipe. `Ok(true)` means EOF.
+fn read_ready(stdout: &mut impl Read, out: &mut Vec<u8>, buf: &mut [u8]) -> io::Result<bool> {
+    loop {
+        match stdout.read(buf) {
+            Ok(0) => return Ok(true),
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Keep reading until EOF or `deadline`, whichever comes first. A quiet grandchild must not stall us.
+fn read_ready_until(stdout: &mut impl Read, out: &mut Vec<u8>, buf: &mut [u8], deadline: Instant) -> io::Result<bool> {
+    loop {
+        match read_ready(stdout, out, buf)? {
+            true => return Ok(true),
+            false if Instant::now() >= deadline => return Ok(false),
+            false => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
 }
 
 /// Run `prog args…` and return its stdout; a missing program is Err::NotFound, 10 s at most.
@@ -2376,6 +2452,18 @@ mod tests {
     }
 
     #[test]
+    fn cmd_stdout_timeout_does_not_wait_on_a_grandchild() {
+        // `wait` keeps the shell alive, and the background sleep holds its stdout. Killing only
+        // the shell used to leave the reader blocked until that sleep exited.
+        let start = Instant::now();
+        let err = cmd_run("sh", &["-c", "sleep 120 & wait"], Duration::from_millis(400)).unwrap_err();
+        let elapsed = start.elapsed();
+        assert_eq!(err, Err::Other("sh timed out".into()));
+        assert!(elapsed < Duration::from_secs(3), "timeout waited on the grandchild: {elapsed:?}");
+        assert!(elapsed >= Duration::from_millis(300), "returned before the cap: {elapsed:?}");
+    }
+
+    #[test]
     fn opencode_row_errors_do_not_hide_a_later_login() {
         let weekly = vec![json!({"name": "Weekly", "used": 1, "resets": null})];
         let mut expired = false;
@@ -2421,7 +2509,8 @@ mod tests {
             Err(Err::Other("fx credits failed".into()))
         );
         fs::write(&prog, "#!/bin/sh\nprintf '[credits] balance=1\\n[credits] used=1\\n'\nexit 1\n").unwrap();
-        assert!(fx_with(auth.to_str().unwrap(), prog.to_str().unwrap()).is_ok());
+        let got = fx_with(auth.to_str().unwrap(), prog.to_str().unwrap());
+        assert!(got.is_ok(), "{got:?}");
         let _ = fs::remove_dir_all(&d);
     }
 
