@@ -25,8 +25,14 @@ KCM.SimpleKCM {
     readonly property var names: ["Claude", "Codex", "Grok Build", "Antigravity", "OpenRouter", "Mistral", "OpenCode", "fx", "Kiro", "Nous"]
     readonly property var ordered: Order.sorted(names, cfg_providerOrder)
     // Saves the whole list, so later additions to `names` still land after it.
+    // The rows are rebuilt after a move, which destroys the focused button: remember it by provider name
+    // and let the new row take focus back (the other arrow if this one is now disabled, e.g. at the top).
+    property string refocus: ""
+    property bool refocusUp: false
     function move(i, step) {
         const o = ordered.slice()
+        refocus = o[i]
+        refocusUp = step < 0
         o.splice(i + step, 0, o.splice(i, 1)[0])
         cfg_providerOrder = o
     }
@@ -43,6 +49,11 @@ KCM.SimpleKCM {
                 required property string modelData
                 required property int index
                 Kirigami.FormData.label: index === 0 ? "Show and order:" : ""
+                Component.onCompleted: if (modelData === root.refocus) {
+                    root.refocus = ""
+                    const first = root.refocusUp ? up : down, second = root.refocusUp ? down : up
+                    Qt.callLater(() => (first.enabled ? first : second).forceActiveFocus())
+                }
 
                 QQC2.CheckBox {
                     text: modelData
@@ -57,6 +68,7 @@ KCM.SimpleKCM {
                     }
                 }
                 QQC2.Button {
+                    id: up
                     icon.name: "go-up"
                     enabled: index > 0
                     onClicked: root.move(index, -1)
@@ -65,6 +77,7 @@ KCM.SimpleKCM {
                     QQC2.ToolTip.visible: hovered
                 }
                 QQC2.Button {
+                    id: down
                     icon.name: "go-down"
                     enabled: index < root.ordered.length - 1
                     onClicked: root.move(index, 1)
