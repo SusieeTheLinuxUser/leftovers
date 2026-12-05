@@ -182,7 +182,13 @@ PlasmoidItem {
         // ponytail: the desktop container only enforces these hints when they push its size out of range,
         // so it never shrinks after the content does, and the frame/click area drift off the card. Resize it
         // by hand; this reaches into Plasma's private container, so revisit if a Plasma update breaks it.
-        function fitContainer() { if (onDesktop && root.parent) root.parent.height = fitHeight }
+        function fitContainer() {
+            const c = root.parent
+            if (!onDesktop || !c || c.height === fitHeight) return
+            c.height = fitHeight
+            // positionItem() would snap the height to the 16px grid, so just keep the card on screen.
+            c.y = Math.max(0, Math.min(c.y, c.layout.height - fitHeight))
+        }
         onFitHeightChanged: fitContainer()
 
         // On the desktop, a card pushed against a screen edge grows into the leftover gap and squares
