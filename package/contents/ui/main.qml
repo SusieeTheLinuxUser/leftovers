@@ -69,12 +69,12 @@ PlasmoidItem {
         return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05)
     }
     function mix(a, b, t) { return Qt.rgba(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1) }
-    // Move c toward the text color until it reads on the card (3:1) in black/custom mode; system mode keeps the theme's own.
+    // Move c toward the text color until it reads on the card (4.5:1, the text target; the bar fills use the same colors) in black/custom mode; system mode keeps the theme's own.
     function onBg(c) {
         if (!custom) return c
         if (typeof c === "string") c = Qt.color(c)  // the tint tables hold plain strings
         let t = 0
-        while (t < 1 && contrast(mix(c, fg, t), bg) < 3) t += 0.1
+        while (t < 1 && contrast(mix(c, fg, t), bg) < 4.5) t += 0.1
         return mix(c, fg, t)
     }
     readonly property color fg: !custom ? Kirigami.Theme.textColor
