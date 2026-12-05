@@ -12,6 +12,11 @@ ColumnLayout {
     property string value  // shown instead of the percentage, e.g. "$15.10" for money
     property var ends  // epoch seconds an offer runs out (Mistral's free period), null for none
     property real warnLeft: 30  // % left below which the row turns red; 0 = never
+    property color fg: Kirigami.Theme.textColor  // main.qml passes the card's text color
+    property color dim: Kirigami.Theme.disabledTextColor  // same, for the dimmed labels
+    property color negative: Kirigami.Theme.negativeTextColor
+    property color negativeFill: Kirigami.Theme.negativeTextColor  // the bar fill needs only 3:1
+    property color neutral: Kirigami.Theme.neutralTextColor
     property real now: Date.now()
 
     readonly property real secs: resets ? resets - now / 1000 : 0
@@ -31,31 +36,31 @@ ColumnLayout {
     RowLayout {
         Text {
             text: bar.label
-            color: Kirigami.Theme.disabledTextColor
+            color: bar.dim
             Layout.fillWidth: true
         }
         Text {
             visible: bar.tickets > 0
             text: `🎟 ${bar.tickets}`
-            color: Kirigami.Theme.textColor
+            color: bar.fg
             font: Kirigami.Theme.smallFont
         }
         Text {
             visible: bar.secs > 0
             text: `↻ ${bar.fmt(bar.secs)}`
-            color: Kirigami.Theme.disabledTextColor
+            color: bar.dim
             font: Kirigami.Theme.smallFont
         }
         Text {
             visible: bar.daysLeft > 0
             text: bar.daysLeft === 1 ? "1 day left" : `${bar.daysLeft} days left`
             // neutral = the theme's orange: the last week of an offer
-            color: bar.daysLeft <= 7 ? Kirigami.Theme.neutralTextColor : Kirigami.Theme.disabledTextColor
+            color: bar.daysLeft <= 7 ? bar.neutral : bar.dim
             font: Kirigami.Theme.smallFont
         }
         Text {
             text: (bar.value || (bar.remaining <= 0 ? "empty" : `${Math.round(bar.remaining)}%`)) + (bar.low ? " !" : "")
-            color: bar.low ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
+            color: bar.low ? bar.negative : bar.fg
             font.weight: Font.DemiBold
             font.features: { "tnum": 1 }
             horizontalAlignment: Text.AlignRight
@@ -67,13 +72,13 @@ ColumnLayout {
         Layout.fillWidth: true
         implicitHeight: 3
         radius: height / 2
-        color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.15)
+        color: Qt.rgba(bar.fg.r, bar.fg.g, bar.fg.b, 0.15)
 
         Rectangle {
             width: parent.width * bar.remaining / 100
             height: parent.height
             radius: parent.radius
-            color: bar.low ? Kirigami.Theme.negativeTextColor : bar.tint
+            color: bar.low ? bar.negativeFill : bar.tint
             Behavior on width { NumberAnimation { duration: 400; easing.type: Easing.OutCubic } }
         }
     }
