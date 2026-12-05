@@ -1,6 +1,4 @@
-        const out = tints[name] && Kirigami.ColorUtils.brightnessForColor(bg) === Kirigami.ColorUtils.Light
-            ? lightTints[name] || Qt.darker(color, 1.35) : color
-        return onCard ? onBg(out) : outimport QtQuick
+import QtQuick
 import QtQuick.Effects
 import QtQuick.Layouts
 import org.kde.plasma.plasmoid
@@ -93,8 +91,9 @@ PlasmoidItem {
         const color = name === "Codex" ? (onCard ? root.fg : Kirigami.Theme.textColor)
             : name === "Grok Build" ? (onCard ? root.dim : Kirigami.Theme.disabledTextColor)
             : tints[name] || Kirigami.Theme.highlightColor
-        return tints[name] && Kirigami.ColorUtils.brightnessForColor(bg) === Kirigami.ColorUtils.Light
+        const out = tints[name] && Kirigami.ColorUtils.brightnessForColor(bg) === Kirigami.ColorUtils.Light
             ? lightTints[name] || Qt.darker(color, 1.35) : color
+        return onCard ? onBg(out) : out
     }
     function fetch() { exec.connectSource(command) }
 
