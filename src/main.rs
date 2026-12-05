@@ -369,7 +369,7 @@ fn cmd_run(prog: &str, args: &[&str], limit: Duration) -> Result<(String, bool),
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     let status = loop {
-        let eof = match read_ready(&mut stdout, &mut out, &mut buf) {
+        let eof = match read_ready(&mut stdout, &mut out, &mut buf, deadline) {
             Ok(eof) => eof,
             Err(e) => {
                 stop_child(&mut child);
@@ -380,8 +380,10 @@ fn cmd_run(prog: &str, args: &[&str], limit: Duration) -> Result<(String, bool),
             Ok(Some(status)) => {
                 // The child is gone. Drain what it already wrote, but don't wait on a grandchild.
                 if !eof {
-                    let _ = read_ready_until(&mut stdout, &mut out, &mut buf, Instant::now() + Duration::from_millis(200));
+                    let drained = read_ready_until(&mut stdout, &mut out, &mut buf, Instant::now() + Duration::from_millis(200));
                     kill_group(child.id());
+                    // A flood past the cap is still an error, not a short successful reply.
+                    drained?;
                 }
                 break status;
             }
@@ -408,13 +410,18 @@ fn cmd_run(prog: &str, args: &[&str], limit: Duration) -> Result<(String, bool),
 /// Most a CLI may print. A flood past this fails at once instead of growing memory and spinning past the cap.
 const MAX_OUT: usize = 1 << 20;
 
-/// Read what is already in the pipe. `Ok(true)` means EOF.
-fn read_ready(stdout: &mut impl Read, out: &mut Vec<u8>, buf: &mut [u8]) -> io::Result<bool> {
+/// Read what is already in the pipe, stopping at `deadline` so a steady stream can't hold us past it. `Ok(true)` means EOF.
+fn read_ready(stdout: &mut impl Read, out: &mut Vec<u8>, buf: &mut [u8], deadline: Instant) -> io::Result<bool> {
     loop {
         match stdout.read(buf) {
             Ok(0) => return Ok(true),
             Ok(n) if out.len() + n > MAX_OUT => return Err(io::Error::other("output too large")),
-            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(e) => return Err(e),
@@ -425,7 +432,7 @@ fn read_ready(stdout: &mut impl Read, out: &mut Vec<u8>, buf: &mut [u8]) -> io::
 /// Keep reading until EOF or `deadline`, whichever comes first. A quiet grandchild must not stall us.
 fn read_ready_until(stdout: &mut impl Read, out: &mut Vec<u8>, buf: &mut [u8], deadline: Instant) -> io::Result<bool> {
     loop {
-        match read_ready(stdout, out, buf)? {
+        match read_ready(stdout, out, buf, deadline)? {
             true => return Ok(true),
             false if Instant::now() >= deadline => return Ok(false),
             false => std::thread::sleep(Duration::from_millis(20)),
@@ -2473,6 +2480,25 @@ mod tests {
         let start = Instant::now();
         assert_eq!(cmd_run("yes", &[], Duration::from_secs(5)), Err(Err::Other("output too large".into())));
         assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn cmd_stdout_cap_and_deadline_hold_on_every_path() {
+        // the shell exits at once and `yes` keeps the pipe: the drain must still report the cap
+        assert_eq!(cmd_run("sh", &["-c", "yes & exit 0"], Duration::from_secs(5)), Err(Err::Other("output too large".into())));
+        // a stream that is always readable, but too slow to reach the cap, still stops at the deadline
+        struct Trickle;
+        impl Read for Trickle {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(1));
+                buf[0] = b'y';
+                Ok(1)
+            }
+        }
+        let (mut out, mut buf) = (Vec::new(), [0u8; 16]);
+        let start = Instant::now();
+        assert!(!read_ready(&mut Trickle, &mut out, &mut buf, start + Duration::from_millis(50)).unwrap());
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
