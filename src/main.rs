@@ -792,8 +792,7 @@ fn antigravity_cli_usage(email: &str) -> Option<Vec<Value>> {
     match antigravity_cli_limits(&out) {
         Ok(limits) => Some(limits),
         Err(e) => {
-            // why() keeps the message token-, email- and body-free.
-            eprintln!("leftovers: Antigravity CLI usage skipped: {}", why("Antigravity", &e));
+            eprintln!("leftovers: Antigravity CLI usage skipped: {}", diag(&e));
             None
         }
     }
@@ -876,8 +875,7 @@ fn antigravity_api(d: &str) -> Fetch {
     let summary = match summary {
         Ok(l) => l,
         Err(e) => {
-            // Err has no Display; why() keeps it token- and body-free.
-            eprintln!("leftovers: Antigravity quota summary failed: {}", why("Antigravity", &e));
+            eprintln!("leftovers: Antigravity quota summary failed: {}", diag(&e));
             vec![]
         }
     };
@@ -1433,6 +1431,17 @@ fn why(name: &str, e: &Err) -> String {
         Err::Missing(k) => format!("{name} changed its usage page (no {k})"),
         Err::Other(m) => m.clone(),
         Err::NotFound => "No such file or directory".into(),
+    }
+}
+
+/// For stderr diagnostics: the error kind only. Parser messages (num(), ts_str()) quote the reply's
+/// values, which can hold an email or token, so only key names and HTTP statuses get through.
+fn diag(e: &Err) -> String {
+    match e {
+        Err::Missing(k) => format!("no {k}"),
+        Err::Other(m) if m.starts_with("HTTP Error ") => m.clone(),
+        Err::Other(_) => "unexpected value in the reply".into(),
+        Err::NotFound => "not found".into(),
     }
 }
 
@@ -2171,6 +2180,14 @@ mod tests {
         );
         assert_eq!(antigravity_cli_limits(&bucket("")), Err(Err::Missing("remaining_fraction".into())));
         assert_eq!(antigravity_cli_limits(&bucket(r#""remaining_fraction":null,"#)), Err(Err::Missing("remaining_fraction".into())));
+    }
+
+    #[test]
+    fn diag_hides_reply_values() {
+        // parser messages quote reply values (maybe an email): only the kind reaches stderr
+        assert_eq!(diag(&num(&json!({"email": "a@b.c"})).unwrap_err()), "unexpected value in the reply");
+        assert_eq!(diag(&Err::Other("HTTP Error 403: Forbidden".into())), "HTTP Error 403: Forbidden");
+        assert_eq!(diag(&Err::Missing("remaining_fraction".into())), "no remaining_fraction");
     }
 
     #[test]
