@@ -75,8 +75,11 @@ PlasmoidItem {
     function onBg(c, min = 4.5) {
         if (!custom) return c
         if (typeof c === "string") c = Qt.color(c)  // the tint tables hold plain strings
+        // Fills (3:1) sit on Bar.qml's track, fg at 15% over the card: they must stand out from that too.
+        const track = mix(bg, fg, 0.15)
+        const ok = x => contrast(x, bg) >= min && (min >= 4.5 || contrast(x, track) >= min)
         let t = 0
-        while (t < 1 && contrast(mix(c, fg, t), bg) < min) t += 0.1
+        while (t < 1 && !ok(mix(c, fg, t))) t += 0.1
         return mix(c, fg, t)
     }
     readonly property color fg: !custom ? Kirigami.Theme.textColor
@@ -118,14 +121,19 @@ PlasmoidItem {
     // A limit that was (nearly) used up and is now at most half used refilled: say so once.
     function notifyRefills() {
         const out = Object.assign({}, lastUsed), nowSecs = Date.now() / 1000
-        for (const p of providers)
+        for (const p of providers) {
             for (const l of p.limits) {
                 const key = `${p.name}|${p.account}|${l.name}`
-                const used = l.resets && l.resets <= nowSecs ? 0 : l.used
+                const reset = l.resets && l.resets <= nowSecs
+                // A row with `error` shows cached numbers, not a new reading: only its passed reset counts
+                // (two dirs with the same email would otherwise flip the history between fresh and cached).
+                if (p.error && !reset) continue
+                const used = reset ? 0 : l.used
                 if (Plasmoid.configuration.notifyRefills && lastUsed[key] >= 95 && used <= 50)
                     refill.createObject(root, { title: `${p.name} is back!`, text: `${l.name} refilled` }).sendEvent()
                 out[key] = used
             }
+        }
         lastUsed = out
     }
     Component {
@@ -134,6 +142,7 @@ PlasmoidItem {
             componentName: "plasma_workspace"  // Plasma's own generic event: no notifyrc to ship
             eventId: "notification"
             iconName: "office-chart-bar"
+            autoDelete: true  // freed once shown, so refills don't pile up objects
         }
     }
 

@@ -383,7 +383,10 @@ fn cmd_run(prog: &str, args: &[&str], limit: Duration) -> Result<(String, bool),
                     let drained = read_ready_until(&mut stdout, &mut out, &mut buf, Instant::now() + Duration::from_millis(200));
                     kill_group(child.id());
                     // A flood past the cap is still an error, not a short successful reply.
-                    drained?;
+                    // So is output cut off before EOF: it may be only the first part of the reply.
+                    if !drained? {
+                        return other(format!("{prog} output was cut off"));
+                    }
                 }
                 break status;
             }
@@ -643,9 +646,9 @@ fn codex_log_line(line: &str) -> Result<Option<Vec<Value>>, Err> {
     for w in rl.values() {
         let Some(obj) = w.as_object() else { continue };
         let Some(minutes) = obj.get("window_minutes").filter(|m| truthy(m)) else { continue };
-        // A null (or other non-number) used_percent must not become a bar: that stops the scan
-        // and the widget shows it as 100% left. Skip the window and keep any good one on the line.
-        let Some(used) = obj.get("used_percent").filter(|u| u.is_number()) else { continue };
+        // A null (or other non-number) used_percent must not become a bar (the widget would show
+        // 100% left), nor drop that window's bar: skip the whole line so the scan reaches an older one.
+        let Some(used) = obj.get("used_percent").filter(|u| u.is_number()) else { return Ok(None) };
         out.push(json!({
             "name": window_name(to_i64(minutes)),
             "used": used,
@@ -1126,6 +1129,10 @@ fn opencode_login(v: &Value) -> Result<(String, Option<String>), Err> {
 
 fn opencode_limits(data: &Value) -> Result<Vec<Value>, Err> {
     let usage = key(data, "usage")?;
+    // `{"usage": null}` is a broken reply, not "no plan": let the loop try the next login and keep the cache.
+    if !usage.is_object() {
+        return Err(Err::Missing("usage".into()));
+    }
     let mut limits = vec![];
     for (k, name) in [("rolling", "5h"), ("weekly", "Weekly"), ("monthly", "Monthly")] {
         if let Some(w) = usage.get(k).filter(|w| truthy(w)) {
@@ -1423,7 +1430,7 @@ fn cache_lock(path: &str) -> io::Result<fs::File> {
         }
     }
     use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new().write(true).create(true).mode(0o600).open(format!("{path}.lock"))
+    fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(format!("{path}.lock"))
 }
 
 /// Re-read the cache, migrate old keys, and apply this run's updates. Two widgets used to each
@@ -1431,14 +1438,25 @@ fn cache_lock(path: &str) -> io::Result<fs::File> {
 fn cache_merge(path: &str, updates: &Map<String, Value>) {
     let guard = cache_lock(path).ok();
     if let Some(guard) = &guard {
-        let _ = guard.lock();
+        // A stuck holder (e.g. a suspended widget) must not stop this run printing its numbers:
+        // wait ~2 s, then skip this write rather than race it. Can't lock at all: write anyway.
+        let mut tries = 0;
+        while let Err(fs::TryLockError::WouldBlock) = guard.try_lock() {
+            tries += 1;
+            if tries >= 100 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     let mut cache = cache_read(path);
     migrate_cache(&mut cache);
     for (k, v) in updates {
         let mut v = v.clone();
-        // An update with no `tickets` (Codex session-log fallback) keeps the newest stored count.
-        if let (Some(o), Some(t)) = (v.as_object_mut(), cache.get(k).and_then(|c| c.get("tickets"))) {
+        // An update with no `tickets` (Codex session-log fallback) keeps the newest stored count,
+        // but only the same account's: another login may have been saved under this dir since.
+        let stored = cache.get(k).filter(|c| c.get("account") == v.get("account")).and_then(|c| c.get("tickets"));
+        if let (Some(o), Some(t)) = (v.as_object_mut(), stored) {
             o.entry("tickets").or_insert_with(|| t.clone());
         }
         cache.insert(k.clone(), v);
@@ -1521,7 +1539,10 @@ fn main() {
                     let fallback_tickets = tickets.is_none();
                     // The Codex session-log fallback has no count: keep the last one rather than hide it.
                     let tickets = tickets.map_or_else(
-                        || cache.get(&cache_key).and_then(|c| c.get("tickets")).cloned().unwrap_or(json!(0)),
+                        || {
+                            let same = |c: &&Value| c.get("account").and_then(Value::as_str) == Some(account.as_str());
+                            cache.get(&cache_key).filter(same).and_then(|c| c.get("tickets")).cloned().unwrap_or(json!(0))
+                        },
                         Value::from,
                     );
                     let no_plan = limits.is_empty();
@@ -1874,12 +1895,10 @@ mod tests {
             codex_log_line(r#"{"payload":{"rate_limits":{"primary":{"window_minutes":300,"used_percent":null}}}}"#),
             Ok(None)
         );
-        // the good window on the same line is kept
+        // one bad window skips the whole line, so the scan reaches an older line with both bars
         assert_eq!(
-            codex_log_line(r#"{"payload":{"rate_limits":{"primary":{"window_minutes":300,"used_percent":10,"resets_at":1},"secondary":{"window_minutes":10080,"used_percent":null}}}}"#)
-                .unwrap()
-                .unwrap(),
-            vec![json!({"name": "Session", "used": 10, "resets": 1})]
+            codex_log_line(r#"{"payload":{"rate_limits":{"primary":{"window_minutes":300,"used_percent":10,"resets_at":1},"secondary":{"window_minutes":10080,"used_percent":null}}}}"#),
+            Ok(None)
         );
         assert_eq!(codex_log_line("not json with \"rate_limits\""), Ok(None));
         assert_eq!(codex_logs("/nonexistent-leftovers-test").unwrap(), None);
@@ -2386,6 +2405,8 @@ mod tests {
             ]
         );
         assert_eq!(opencode_limits(&json!({})), Err(Err::Missing("usage".into())));
+        assert_eq!(opencode_limits(&json!({"usage": null})), Err(Err::Missing("usage".into())));
+        assert_eq!(opencode_limits(&json!({"usage": []})), Err(Err::Missing("usage".into())));
         assert_eq!(
             opencode_login(&json!({"type": "oauth", "access": "tok-a", "metadata": {"orgID": "org-1"}})).unwrap(),
             ("tok-a".to_string(), Some("org-1".to_string()))
@@ -2574,17 +2595,21 @@ mod tests {
         let mut initial = Map::new();
         initial.insert("A".into(), json!(1));
         initial.insert("C".into(), json!({"limits": [1], "tickets": 7}));
+        initial.insert("D".into(), json!({"account": "b@e", "tickets": 5}));
         initial.insert("Grok:/h".into(), json!({"account": "old"}));
         cache_write(path, &initial).unwrap();
         let mut updates = Map::new();
         updates.insert("B".into(), json!(2));
         updates.insert("C".into(), json!({"limits": []}));
+        updates.insert("D".into(), json!({"account": "a@e"}));
         cache_merge(path, &updates);
         let cache = cache_read(path);
         assert_eq!(cache["A"], json!(1));
         assert_eq!(cache["B"], json!(2));
         // an update without tickets keeps the stored count
         assert_eq!(cache["C"], json!({"limits": [], "tickets": 7}));
+        // ...but never another account's
+        assert_eq!(cache["D"], json!({"account": "a@e"}));
         assert!(cache.get("Grok:/h").is_none());
         assert_eq!(cache["Grok Build:/h"]["account"], "old");
         assert_eq!(fs::metadata(format!("{path}.lock")).unwrap().permissions().mode() & 0o777, 0o600);
@@ -2593,6 +2618,9 @@ mod tests {
         hold.lock().unwrap();
         let second = cache_lock(path).unwrap();
         assert!(matches!(second.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        // a held lock skips the write (after ~2 s) instead of blocking forever
+        cache_merge(path, &Map::from_iter([("E".to_string(), json!(3))]));
+        assert!(cache_read(path).get("E").is_none());
         hold.unlock().unwrap();
         let _ = fs::remove_dir_all(&d);
     }
