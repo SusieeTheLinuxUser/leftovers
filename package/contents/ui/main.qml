@@ -120,7 +120,7 @@ PlasmoidItem {
     property var lastUsed: ({})
     // A limit that was (nearly) used up and is now at most half used refilled: say so once.
     function notifyRefills() {
-        const out = Object.assign({}, lastUsed), nowSecs = Date.now() / 1000
+        const out = Object.assign({}, lastUsed), told = {}, seen = {}, nowSecs = Date.now() / 1000
         for (const p of providers) {
             for (const l of p.limits) {
                 const key = `${p.name}|${p.account}|${l.name}`
@@ -129,9 +129,14 @@ PlasmoidItem {
                 // (two dirs with the same email would otherwise flip the history between fresh and cached).
                 if (p.error && !reset) continue
                 const used = reset ? 0 : l.used
-                if (Plasmoid.configuration.notifyRefills && lastUsed[key] >= 95 && used <= 50)
+                // `told`: a second row with the same key (same email in two dirs) must not notify again
+                if (Plasmoid.configuration.notifyRefills && lastUsed[key] >= 95 && used <= 50 && !told[key]) {
+                    told[key] = true
                     refill.createObject(root, { title: `${p.name} is back!`, text: `${l.name} refilled` }).sendEvent()
-                out[key] = used
+                }
+                // Duplicates keep their lowest reading, so 20 then 98 doesn't store 98 and re-notify every fetch.
+                out[key] = seen[key] ? Math.min(out[key], used) : used
+                seen[key] = true
             }
         }
         lastUsed = out
