@@ -5,6 +5,7 @@ import org.kde.kirigami as Kirigami
 import org.kde.kcmutils as KCM
 import org.kde.kquickcontrols as KQuickControls
 import "order.js" as Order
+import "names.js" as Names
 
 KCM.SimpleKCM {
     id: root
@@ -19,6 +20,8 @@ KCM.SimpleKCM {
     property bool cfg_notifyRefillsDefault: true
     property alias cfg_showBestPick: showBestPick.checked
     property bool cfg_showBestPickDefault: true
+    property string cfg_accountNames: "{}"
+    property string cfg_accountNamesDefault: "{}"
     property string cfg_background: "system"
     property string cfg_backgroundDefault: "system"
     property alias cfg_customBackground: customColor.color
@@ -114,6 +117,14 @@ KCM.SimpleKCM {
             id: showBestPick
             Kirigami.FormData.label: "Best pick:"
             text: "Provider with the most room left, on top of the card"
+        }
+        QQC2.Button {
+            Kirigami.FormData.label: "Account names:"
+            text: "Clear all account names"
+            // Names are set on the card itself (click the account label next to a provider);
+            // emails never have to be typed here.
+            enabled: Object.keys(Names.parse(root.cfg_accountNames)).length > 0
+            onClicked: root.cfg_accountNames = "{}"
         }
         QQC2.ComboBox {
             id: bgMode

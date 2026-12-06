@@ -9,6 +9,7 @@ import org.kde.kirigami as Kirigami
 import org.kde.notification
 import "order.js" as Order
 import "bestpick.js" as BestPick
+import "names.js" as Names
 
 PlasmoidItem {
     id: root
@@ -46,16 +47,19 @@ PlasmoidItem {
     // fresh enough to recommend, so the line hides while `failure` is set.
     readonly property var best: failure === "" ? BestPick.pick(providers, now / 1000) : null
     // The line names the winning account by its position in the provider's section (emails stay
-    // blurred). Match the row by identity (its index in `providers`), not by account string:
-    // two rows can share an email or have none.
+    // blurred), or by its custom name when it has one. Match the row by identity (its index in
+    // `providers`), not by account string: two rows can share an email or have none.
     function bestPickText() {
         if (!best) return ""
         const g = groups.find(g => g.name === best.provider)
         const n = g ? g.accounts.length : 1
         const row = best.index < providers.length ? providers[best.index] : null
         const k = g && row ? g.accounts.indexOf(row) + 1 : 0
-        return `Best pick: ${best.provider}${n > 1 ? ` ${k}/${n}` : ""} · ${Math.round(Math.max(0, 100 - best.used))}% left on ${best.name}`
+        const who = Names.bestPickLabel(accountNames, best, k, n)
+        return `Best pick: ${who} · ${Math.round(Math.max(0, 100 - best.used))}% left on ${best.name}`
     }
+    // Custom account names (names.js): {"provider|account": "Name"}, local config only.
+    readonly property var accountNames: Names.parse(Plasmoid.configuration.accountNames)
     // One section per provider; extra accounts are flipped through with the arrows.
     readonly property var groups: {
         const out = []
@@ -179,7 +183,10 @@ PlasmoidItem {
 
     Plasmoid.backgroundHints: PlasmaCore.Types.NoBackground  // on the desktop the card itself is the background
     toolTipMainText: "Leftovers"
-    toolTipSubText: failure || all.map(l => `${l.provider}${root.reveal && l.account ? ` (${l.account})` : ""} ${l.name}: ${l.value || `${Math.round(Math.max(0, 100 - l.used))}% left`}`).join("\n")
+    toolTipSubText: failure || all.map(l => {
+        const nm = Names.lookup(accountNames, l.provider, l.account)
+        return `${l.provider}${nm ? ` ${nm}` : ""}${root.reveal && l.account ? ` (${l.account})` : ""} ${l.name}: ${l.value || `${Math.round(Math.max(0, 100 - l.used))}% left`}`
+    }).join("\n")
 
     P5Support.DataSource {
         id: exec
@@ -340,10 +347,20 @@ PlasmoidItem {
                     readonly property var account: group.accounts[pick]
                     readonly property color tint: root.tint(group.name, 4.5)  // heading text
                     readonly property color fill: root.tint(group.name, 3)  // dot and bar fill
+                    // Custom name of the shown account ("" when none); rows without an account string can't be named.
+                    readonly property string acctName: Names.lookup(root.accountNames, group.name, account.account)
+                    property bool editing: false  // the inline name field is open
+                    onAccountChanged: editing = false  // flipped to another account: close it
                     function flip(step) {
                         const p = Object.assign({}, root.picks)
                         p[group.name] = (pick + step + count) % count
                         root.picks = p
+                    }
+                    // Enter (or losing focus) saves, an empty text removes the name; Escape cancels.
+                    function commitName(t) {
+                        if (account.account)
+                            Plasmoid.configuration.accountNames = Names.set(Plasmoid.configuration.accountNames, group.name, account.account, t)
+                        editing = false
                     }
                     Layout.fillWidth: true
                     spacing: Kirigami.Units.smallSpacing
@@ -389,11 +406,30 @@ PlasmoidItem {
                             }
                         }
                         Item { Layout.fillWidth: true }
+                        // The account's custom name, or the "k/n" counter when it has none: click it to rename.
                         Text {
-                            visible: provider.count > 1
-                            text: `${provider.pick + 1}/${provider.count} ·`
+                            id: accountLabel
+                            readonly property string labelText: Names.headerLabel(root.accountNames, provider.group.name, provider.account.account, provider.pick + 1, provider.count)
+                            visible: !provider.editing && labelText !== ""
+                            text: labelText
                             color: root.dim
                             font: Kirigami.Theme.smallFont
+                            MouseArea {
+                                anchors.fill: parent
+                                enabled: !!provider.account.account  // no account string -> can't be named
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: provider.editing = true
+                            }
+                        }
+                        PlasmaComponents.TextField {
+                            visible: provider.editing
+                            placeholderText: "Account name (empty = remove)"
+                            Layout.preferredWidth: Kirigami.Units.gridUnit * 9
+                            onVisibleChanged: if (visible) { text = provider.acctName; forceActiveFocus(); selectAll() }
+                            onAccepted: provider.commitName(text)
+                            onActiveFocusChanged: if (!activeFocus && provider.editing) provider.commitName(text)
+                            // Cancel: the focus-loss commit above then sees editing already false.
+                            Keys.onEscapePressed: provider.editing = false
                         }
                         Text {
                             text: provider.account.account
@@ -409,6 +445,12 @@ PlasmoidItem {
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: root.reveal = !root.reveal
                             }
+                        }
+                        PlasmaComponents.ToolButton {
+                            visible: !!provider.account.account
+                            icon.name: "document-edit"
+                            Accessible.name: "Name this account"
+                            onClicked: provider.editing = true
                         }
                     }
                     Text {

@@ -26,6 +26,10 @@
             <label>Show the provider with the most room left at the top of the card</label>
             <default>true</default>
         </entry>
+        <entry name="accountNames" type="String">
+            <label>Custom account names as a JSON object of "provider|account" to name (local only)</label>
+            <default>{}</default>
+        </entry>
         <entry name="background" type="String">
             <label>Card background: system, black or custom</label>
             <default>system</default>
