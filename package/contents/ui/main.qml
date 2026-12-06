@@ -129,7 +129,8 @@ PlasmoidItem {
                 // (two dirs with the same email would otherwise flip the history between fresh and cached).
                 if (p.error && !reset) continue
                 const used = reset ? 0 : l.used
-                if (Plasmoid.configuration.notifyRefills && lastUsed[key] >= 95 && used <= 50)
+                // out, not lastUsed: a second row with the same key (same email in two dirs) sees the first one's reading
+                if (Plasmoid.configuration.notifyRefills && out[key] >= 95 && used <= 50)
                     refill.createObject(root, { title: `${p.name} is back!`, text: `${l.name} refilled` }).sendEvent()
                 out[key] = used
             }
