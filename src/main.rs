@@ -880,7 +880,7 @@ fn antigravity_api(d: &str) -> Fetch {
         }
     };
     let email = str_of(jwt(text(key(&login, "id_token")?)?)?.get("email"));
-    let limits = antigravity_merge(antigravity_limits(key(&models, "models")?)?, summary);
+    let limits = antigravity_merge(antigravity_limits(key(&models, "models")?, now())?, summary);
     if limits.is_empty() {
         // An Ok with [] would wipe the cache and say "no active plan"; empty means no quota numbers came back.
         return other("Antigravity sent no quota numbers");
@@ -892,6 +892,8 @@ fn antigravity_api(d: &str) -> Fetch {
 fn antigravity_merge(mut limits: Vec<Value>, summary: Vec<Value>) -> Vec<Value> {
     limits.retain(|m| !summary.iter().any(|l| str_of(l.get("name")).starts_with(&str_of(m.get("name")))));
     limits.extend(summary);
+    // A summary bucket with no fraction still replaced its group's model bar above: that quota is unknown.
+    limits.retain(|l| l.get("unknown").is_none());
     limits
 }
 
@@ -914,8 +916,8 @@ fn antigravity_used(fraction: Option<&Value>) -> Result<Option<(f64, Value)>, Er
 
 /// Gemini and the other vendors' models (Claude, GPT-OSS) have separate quotas: one bar each, from the
 /// model with the least left.
-fn antigravity_limits(models: &Value) -> Result<Vec<Value>, Err> {
-    let mut groups: Vec<(&str, Value)> = vec![];
+fn antigravity_limits(models: &Value, now: f64) -> Result<Vec<Value>, Err> {
+    let mut groups: Vec<(&str, f64, Value)> = vec![];
     for (k, m) in models.as_object().into_iter().flatten() {
         let Some(q) = m.get("quotaInfo").filter(|q| truthy(q)) else { continue };
         if !m.get("displayName").is_some_and(truthy) {
@@ -924,10 +926,12 @@ fn antigravity_limits(models: &Value) -> Result<Vec<Value>, Err> {
         let name = if k.starts_with("gemini") { "Gemini" } else { "Claude & GPT" };
         // A model without remainingFraction has no known quota: skip it, don't read it as used up.
         let Some((used, shown)) = antigravity_used(q.get("remainingFraction"))? else { continue };
+        let resets = ts(q.get("resetTime"))?;
+        // A model whose reset passed prints as refilled (refill_passed): compare what will be shown.
+        let used = if resets.is_some_and(|r| r <= now) { 0.0 } else { used };
         let slot = groups.iter().position(|g| g.0 == name);
-        // The comparison is against the stored (rounded) value, as in the Python.
-        if slot.is_none_or(|i| used > groups[i].1["used"].as_f64().unwrap_or(0.0)) {
-            let group = (name, json!({"name": name, "used": shown, "resets": ts(q.get("resetTime"))?}));
+        if slot.is_none_or(|i| used > groups[i].1) {
+            let group = (name, used, json!({"name": name, "used": shown, "resets": resets}));
             match slot {
                 Some(i) => groups[i] = group,
                 None => groups.push(group),
@@ -936,7 +940,7 @@ fn antigravity_limits(models: &Value) -> Result<Vec<Value>, Err> {
     }
     Ok(["Gemini", "Claude & GPT"]
         .iter()
-        .filter_map(|n| groups.iter().find(|g| g.0 == *n).map(|g| g.1.clone()))
+        .filter_map(|n| groups.iter().find(|g| g.0 == *n).map(|g| g.2.clone()))
         .collect())
 }
 
@@ -954,8 +958,12 @@ fn antigravity_summary(summary: &Value) -> Result<Vec<Value>, Err> {
                 "weekly" => base.to_string(),
                 w => format!("{base} {w}"),
             };
-            // A bucket without remainingFraction has no known quota: skip it, don't read it as used up.
-            let Some((_, shown)) = antigravity_used(b.get("remainingFraction"))? else { continue };
+            // A bucket without remainingFraction has no known quota: a marker, so antigravity_merge drops
+            // the group's model bar too instead of letting it stand in for the real quota.
+            let Some((_, shown)) = antigravity_used(b.get("remainingFraction"))? else {
+                limits.push(json!({"name": name, "unknown": true}));
+                continue;
+            };
             limits.push(json!({"name": name, "used": shown, "resets": ts(b.get("resetTime"))?}));
         }
     }
@@ -1681,7 +1689,7 @@ mod tests {
         });
         // gemini-3-flash has no remainingFraction: it is skipped, not read as 100% used
         assert_eq!(
-            antigravity_limits(&models).unwrap(),
+            antigravity_limits(&models, 0.0).unwrap(),
             vec![
                 json!({"name": "Gemini", "used": 50.0, "resets": null}),
                 json!({"name": "Claude & GPT", "used": 25.0, "resets": null}),
@@ -1698,7 +1706,7 @@ mod tests {
             "claude-opus-4-6": {"displayName": "Claude Opus", "quotaInfo": {"remainingFraction": 0.5}}
         });
         assert_eq!(
-            antigravity_limits(&models).unwrap(),
+            antigravity_limits(&models, 0.0).unwrap(),
             vec![json!({"name": "Claude & GPT", "used": 50.0, "resets": null})]
         );
         // a missing fraction (or JSON null) is unknown, not "nothing left"
@@ -1743,7 +1751,7 @@ mod tests {
         let summary = json!({"groups": [{"displayName": "Claude and GPT models", "buckets": [
             {"window": "weekly", "remainingFraction": 0}
         ]}]});
-        assert_eq!(antigravity_merge(antigravity_limits(&models).unwrap(), antigravity_summary(&summary).unwrap()), vec![
+        assert_eq!(antigravity_merge(antigravity_limits(&models, 0.0).unwrap(), antigravity_summary(&summary).unwrap()), vec![
             json!({"name": "Gemini", "used": 20.0, "resets": null}),
             json!({"name": "Claude & GPT", "used": 100, "resets": null})
         ]);
@@ -2092,16 +2100,16 @@ mod tests {
             "gemini-3-flash": {"displayName": "Gemini 3 Flash", "quotaInfo": {"remainingFraction": 0.5}}
         });
         assert_eq!(
-            antigravity_limits(&models).unwrap(),
+            antigravity_limits(&models, 0.0).unwrap(),
             vec![json!({"name": "Gemini", "used": 50.0, "resets": null})]
         );
     }
 
     #[test]
     fn antigravity_summary_edge_shapes() {
-        // a group without a display name counts as Claude & GPT; a bucket without a fraction is skipped
+        // a group without a display name counts as Claude & GPT; a bucket without a fraction is an "unknown" marker
         let summary = json!({"groups": [{"buckets": [{"window": "weekly"}]}]});
-        assert_eq!(antigravity_summary(&summary).unwrap(), Vec::<Value>::new());
+        assert_eq!(antigravity_summary(&summary).unwrap(), vec![json!({"name": "Claude & GPT", "unknown": true})]);
         assert_eq!(antigravity_summary(&json!({})).unwrap(), Vec::<Value>::new());
         // a "Claude & GPT 5h"-only summary replaces the fetchAvailableModels bar of the same group
         let merged = antigravity_merge(
@@ -2180,6 +2188,21 @@ mod tests {
         );
         assert_eq!(antigravity_cli_limits(&bucket("")), Err(Err::Missing("remaining_fraction".into())));
         assert_eq!(antigravity_cli_limits(&bucket(r#""remaining_fraction":null,"#)), Err(Err::Missing("remaining_fraction".into())));
+    }
+
+    #[test]
+    fn antigravity_unknown_or_refilled_models() {
+        // a summary bucket with no fraction hides its group: the model bar is not the weekly quota
+        let models = json!({"claude-opus": {"displayName": "Claude Opus", "quotaInfo": {"remainingFraction": 1}}});
+        let summary = json!({"groups": [{"displayName": "Claude and GPT models", "buckets": [{"window": "weekly"}]}]});
+        assert_eq!(antigravity_merge(antigravity_limits(&models, 0.0).unwrap(), antigravity_summary(&summary).unwrap()), Vec::<Value>::new());
+        // a model whose reset passed (it prints as refilled) loses to one still in use
+        let now = utc(2026, 12, 10, 0, 0);
+        let models = json!({
+            "gemini-a": {"displayName": "A", "quotaInfo": {"remainingFraction": 0, "resetTime": "2026-12-09T19:57:51Z"}},
+            "gemini-b": {"displayName": "B", "quotaInfo": {"remainingFraction": 0.4, "resetTime": "2026-12-12T23:46:03Z"}}
+        });
+        assert_eq!(antigravity_limits(&models, now).unwrap(), vec![json!({"name": "Gemini", "used": 60.0, "resets": t("2026-12-12T23:46:03Z")})]);
     }
 
     #[test]
