@@ -1208,11 +1208,13 @@ fn mistral(_: &str) -> Fetch {
         }
         Err(e) => return Err(http_err(e)),
     };
-    // `now` is read after the replies: a fetch that crosses midnight UTC on the 1st must not give
-    // the new period's measurement a fallback reset that has already passed (refill_passed compares
-    // against a later timestamp and would zero it).
+    // The fallback reset must be tied to the instant the usage was measured, so `now` is read right
+    // after the budget reply and before the subscription request: a fetch crossing midnight UTC on
+    // the 1st must neither give the new period's measurement an already-passed reset (refill_passed
+    // would zero it) nor the old period's usage a reset one month too late.
+    let now = now();
     let plan = mistral_plan(&headers);
-    Ok((String::new(), mistral_limits(&budget, plan.as_deref(), free_until.as_deref(), now())?, None))
+    Ok((String::new(), mistral_limits(&budget, plan.as_deref(), free_until.as_deref(), now)?, None))
 }
 
 fn mistral_dirs() -> Vec<String> {
@@ -2876,10 +2878,12 @@ mod tests {
         let chf = json!({"vibe_budget": {"usage_percentage": 50.0, "initial_budget": 10.0, "currency": "CHF", "reset_at": "2026-12-01T00:00:00Z"}, "api_budget": null});
         assert_eq!(mistral_limits(&chf, None, None, now).unwrap()[0]["value"], "CHF 5.00/CHF 10");
         assert_eq!(currency_symbol("JPY"), "¥");
-        // a reply that arrives at/after midnight UTC on the 1st covers the new period: with no
-        // reset_at the fallback reset is the FOLLOWING 1st, so refill_passed (later now) keeps the
+        // both sides of the 1st 00:00 UTC boundary (mistral() passes a `now` read right after the
+        // budget reply): just before midnight the fallback is the coming 1st (the no_reset case
+        // above), at/after midnight it is the FOLLOWING 1st, so refill_passed (later now) keeps the
         // fresh measurement instead of zeroing it
         let jan1 = json!({"vibe_budget": {"usage_percentage": 10.0, "initial_budget": 100.0, "currency": "EUR"}, "api_budget": null});
+        assert_eq!(mistral_limits(&jan1, None, None, utc(2026, 12, 31, 23, 59)).unwrap()[0]["resets"], utc(2027, 1, 1, 0, 0));
         assert_eq!(mistral_limits(&jan1, None, None, utc(2027, 1, 1, 0, 0)).unwrap()[0]["resets"], utc(2027, 2, 1, 0, 0));
     }
 
