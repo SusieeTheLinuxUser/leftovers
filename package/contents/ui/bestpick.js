@@ -1,15 +1,16 @@
 .pragma library
 
 // The "best pick": the provider with the most room right now, i.e. the lowest % used on its
-// tightest (highest-used) limit. A row with `error` shows cached numbers, an `extra` limit
-// leaves the rest of its provider usable, and a reset that already passed counts as unused —
-// the same rules main.qml's `all` applies. Ties go to the provider whose tightest limit resets
-// soonest (no reset at all = last). Returns {provider, account, name, used, resets} of the
-// winning limit, or null when nothing can be ranked.
+// tightest (highest-used) limit. A row with `error` shows cached numbers and one with `stale`
+// is Codex's session-log fallback (numbers from the last CLI run, not this fetch); an `extra`
+// limit leaves the rest of its provider usable, and a reset that already passed counts as
+// unused — the same rules main.qml's `all` applies. Ties go to the provider whose tightest
+// limit resets soonest (no reset at all = last). Returns {provider, account, name, used,
+// resets} of the winning limit, or null when nothing can be ranked.
 function pick(providers, nowSecs) {
     let best = null  // {provider, account, name, used, rn}: rn is the reset used for ranking, Infinity = none
     for (const p of providers) {
-        if (p.error) continue
+        if (p.error || p.stale) continue
         let tightest = null
         for (const l of p.limits) {
             if (l.extra) continue

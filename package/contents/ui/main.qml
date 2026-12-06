@@ -47,8 +47,18 @@ PlasmoidItem {
     // like a launch promo) leave the other models usable, so they don't count.
     readonly property var lowest: all.filter(l => !l.extra).reduce((a, b) => (!a || b.used > a.used ? b : a), null)
     readonly property real lowestLeft: lowest ? Math.max(0, 100 - lowest.used) : 0
-    // The provider with the most room right now (ranking rules in bestpick.js); null when nothing can be ranked.
-    readonly property var best: BestPick.pick(providers, now / 1000)
+    // The provider with the most room right now (ranking rules in bestpick.js); null when nothing can be
+    // ranked. A failed refresh keeps the last good rows on screen (with the ⚠ line), but they are not
+    // fresh enough to recommend, so the line hides while `failure` is set.
+    readonly property var best: failure === "" ? BestPick.pick(providers, now / 1000) : null
+    // The line names the winning account by its index in the provider's section (emails stay blurred).
+    function bestPickText() {
+        if (!best) return ""
+        const g = groups.find(g => g.name === best.provider)
+        const n = g ? g.accounts.length : 1
+        const k = g ? g.accounts.findIndex(a => a.account === best.account) + 1 : 0
+        return `Best pick: ${best.provider}${n > 1 ? ` ${k}/${n}` : ""} · ${Math.round(Math.max(0, 100 - best.used))}% left on ${best.name}`
+    }
     // One section per provider; extra accounts are flipped through with the arrows.
     readonly property var groups: {
         const out = []
@@ -306,9 +316,7 @@ PlasmoidItem {
                 Text {
                     Layout.fillWidth: true
                     elide: Text.ElideRight
-                    text: root.best
-                        ? `Best pick: ${root.best.provider} · ${Math.round(Math.max(0, 100 - root.best.used))}% left on ${root.best.name}`
-                        : ""
+                    text: root.bestPickText()
                     color: root.fg
                     font.weight: Font.DemiBold
                 }

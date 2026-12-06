@@ -33,6 +33,15 @@ QtObject {
             p("B", [l("Monthly", 60, now + 900)]),
         ], now), { provider: "B", account: "B@x", name: "Monthly", used: 60, resets: now + 900 }, "errored provider ignored")
 
+        // a stale row (Codex session-log fallback) is numbers from the last CLI run, not this fetch
+        eq(BestPick.pick([
+            p("Codex", [l("Weekly", 10, now - 10)], { stale: true }),
+            p("B", [l("Monthly", 60, now + 900)]),
+        ], now), { provider: "B", account: "B@x", name: "Monthly", used: 60, resets: now + 900 }, "stale provider ignored")
+        eq(BestPick.pick([
+            p("Codex", [l("Weekly", 10, now + 900)], { stale: true }),
+        ], now), null, "only a stale provider -> null")
+
         // extra limits don't count toward the tightest
         eq(BestPick.pick([
             p("A", [l("Weekly", 50, null), l("Fable", 99, null, { extra: true })]),

@@ -1558,6 +1558,13 @@ fn refill_passed(limits: &mut Value, now: f64) {
     }
 }
 
+/// Codex's session-log fallback reports as a success but carries no ticket count, unlike a live
+/// Codex fetch; every other provider returns None on a fresh fetch too, so name + no count marks
+/// exactly that stale row (printed JSON only — the cache keeps the real numbers).
+fn row_is_stale(name: &str, tickets: &Option<i64>) -> bool {
+    name == "Codex" && tickets.is_none()
+}
+
 fn main() {
     type Provider = (&'static str, fn(&str) -> Fetch, fn() -> Vec<String>);
     type Task = (&'static str, String, fn(&str) -> Fetch);
@@ -1613,6 +1620,7 @@ fn main() {
             match fetched {
                 Ok((account, limits, tickets)) => {
                     let fallback_tickets = tickets.is_none();
+                    let stale = row_is_stale(name, &tickets);
                     // The Codex session-log fallback has no count: keep the last one rather than hide it.
                     let tickets = tickets.map_or_else(
                         || {
@@ -1628,6 +1636,11 @@ fn main() {
                     // an old bar never comes back as "last known numbers".
                     if no_plan {
                         provider.insert("error".into(), "no active plan".into());
+                    }
+                    // Session-log numbers are from the last CLI run, not this fetch: say so, so
+                    // the widget can leave the row out of its "best pick" (fresh rows stay eligible).
+                    if stale {
+                        provider.insert("stale".into(), json!(true));
                     }
                     let mut update = entry.clone();
                     if fallback_tickets {
@@ -2495,6 +2508,16 @@ mod tests {
         fs::remove_dir_all(d.join("sessions")).unwrap();
         assert_eq!(super::codex(p), Err(Err::Missing("access_token".into())));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn codex_session_log_fallback_row_is_stale() {
+        // the fallback returns no ticket count; a live Codex fetch always does
+        assert!(row_is_stale("Codex", &None));
+        assert!(!row_is_stale("Codex", &Some(3)));
+        // every other provider returns no count on a fresh fetch too
+        assert!(!row_is_stale("fx", &None));
+        assert!(!row_is_stale("OpenCode", &None));
     }
 
     // ---- the new providers' parsers ----
