@@ -35,10 +35,11 @@ The panel shows the limit closest to running out (single-model extras like Weekl
 
 Hide the providers you don't use in the widget's **Configure…** dialog; hidden ones aren't fetched at all.
 The same dialog lists the providers A–Z by default; the ↑ ↓ buttons reorder them and **Reset to A–Z** undoes it.
-It has three more settings:
+It has four more settings:
 
 - **Warn below** (default 30% left, or "never"): a bar under that turns red and gets a "!" next to its number.
 - **Notifications** (default on): when a limit you had (nearly) used up, 95% or more, refills, Plasma shows "Codex is back!" once.
+- **Best pick** (default on): a line at the top of the card names the provider with the most room right now — the lowest % used on its tightest limit. The ranking itself excludes cached rows (a failed refresh, errored providers, Codex's session-log fallback) and single-model extra limits like Weekly Fable (the panel excludes those only for its own pick); ties go to the limit that resets soonest. With several accounts on one provider, the line says which one (e.g. "2/3").
 - **Background** (default system theme): pure black or a custom color instead; text switches light or dark to stay readable.
 
 Offers with an end date (today: Mistral's free period) count down "N days left", in orange for the last 7 days.

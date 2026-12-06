@@ -1545,17 +1545,27 @@ fn cache_write(path: &str, cache: &Map<String, Value>) -> io::Result<()> {
     fs::rename(tmp, path)
 }
 
-/// Printed JSON only: a limit whose reset has passed reads as refilled (used 0), like main.qml does
-/// for the panel. The cache keeps the real numbers, so the next fetch can compare against them.
+/// Printed JSON only: a limit with a numeric `used` whose reset has passed reads as refilled (used 0),
+/// like main.qml does for the panel. The cache keeps the real numbers, so the next fetch can compare
+/// against them. A null `used` (no measurement, e.g. OpenCode's percent null) stays null: writing 0
+/// would fabricate a reading.
 fn refill_passed(limits: &mut Value, now: f64) {
     for l in limits.as_array_mut().into_iter().flatten() {
-        if l.get("resets").and_then(Value::as_f64).is_some_and(|r| r <= now) {
+        let numeric = l.get("used").is_some_and(Value::is_number);
+        if numeric && l.get("resets").and_then(Value::as_f64).is_some_and(|r| r <= now) {
             if let Some(o) = l.as_object_mut() {
                 o.insert("used".into(), json!(0));
                 o.remove("value"); // a cached "$20.00/$20" value would contradict used 0
             }
         }
     }
+}
+
+/// Codex's session-log fallback reports as a success but carries no ticket count, unlike a live
+/// Codex fetch; every other provider returns None on a fresh fetch too, so name + no count marks
+/// exactly that stale row (printed JSON only — the cache keeps the real numbers).
+fn row_is_stale(name: &str, tickets: &Option<i64>) -> bool {
+    name == "Codex" && tickets.is_none()
 }
 
 fn main() {
@@ -1613,6 +1623,7 @@ fn main() {
             match fetched {
                 Ok((account, limits, tickets)) => {
                     let fallback_tickets = tickets.is_none();
+                    let stale = row_is_stale(name, &tickets);
                     // The Codex session-log fallback has no count: keep the last one rather than hide it.
                     let tickets = tickets.map_or_else(
                         || {
@@ -1628,6 +1639,11 @@ fn main() {
                     // an old bar never comes back as "last known numbers".
                     if no_plan {
                         provider.insert("error".into(), "no active plan".into());
+                    }
+                    // Session-log numbers are from the last CLI run, not this fetch: say so, so
+                    // the widget can leave the row out of its "best pick" (fresh rows stay eligible).
+                    if stale {
+                        provider.insert("stale".into(), json!(true));
                     }
                     let mut update = entry.clone();
                     if fallback_tickets {
@@ -2235,6 +2251,24 @@ mod tests {
     }
 
     #[test]
+    fn refill_passed_keeps_unknown_used() {
+        // OpenCode can report percent null: past a reset that is still "no measurement", not 0
+        let now = utc(2026, 12, 10, 0, 0);
+        let past = t("2026-12-09T19:57:51Z");
+        let mut limits = json!([
+            {"name": "5h", "used": null, "resets": past},
+            {"name": "Weekly", "used": 80, "resets": past},
+            {"name": "Monthly", "used": null, "resets": null}
+        ]);
+        refill_passed(&mut limits, now);
+        assert_eq!(limits, json!([
+            {"name": "5h", "used": null, "resets": past},
+            {"name": "Weekly", "used": 0, "resets": past},
+            {"name": "Monthly", "used": null, "resets": null}
+        ]));
+    }
+
+    #[test]
     fn openrouter_key_limit_without_reset() {
         // a limit with no (or an unknown) limit_reset has no next reset and keeps the plain name
         let credits = json!({"total_credits": 20, "total_usage": 4.9});
@@ -2495,6 +2529,16 @@ mod tests {
         fs::remove_dir_all(d.join("sessions")).unwrap();
         assert_eq!(super::codex(p), Err(Err::Missing("access_token".into())));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn codex_session_log_fallback_row_is_stale() {
+        // the fallback returns no ticket count; a live Codex fetch always does
+        assert!(row_is_stale("Codex", &None));
+        assert!(!row_is_stale("Codex", &Some(3)));
+        // every other provider returns no count on a fresh fetch too
+        assert!(!row_is_stale("fx", &None));
+        assert!(!row_is_stale("OpenCode", &None));
     }
 
     // ---- the new providers' parsers ----
