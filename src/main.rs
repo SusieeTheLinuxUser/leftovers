@@ -1043,18 +1043,67 @@ fn openrouter_limits(credits: &Value, info: &Value, now: f64) -> Result<Vec<Valu
 
 // ---------- Mistral ----------
 
-fn mistral(_: &str) -> Fetch {
-    let cache = read_json(&format!("{}/.vibe/whoami_cache.json", home()))?;
-    let free_until = fs::read_to_string(format!("{}/.config/leftovers/mistral_free_until", home())).ok();
-    Ok((String::new(), mistral_limits(&cache, free_until.as_deref(), now())?, None))
+/// One `KEY=VALUE` from dotenv text (Vibe's `~/.vibe/.env` loader): optional `export ` prefix,
+/// single/double quotes, an inline comment after an unquoted value.
+fn dotenv_value(content: &str, want: &str) -> Option<String> {
+    for line in content.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let Some((k, v)) = line.split_once('=') else { continue };
+        if k.trim() != want { continue }
+        let v = v.trim();
+        let q = v.chars().next();
+        let inner = if q.is_some_and(|c| c == '"' || c == '\'') {
+            v[1..].find(q.unwrap()).map(|i| &v[1..1 + i])
+        } else {
+            Some(v.split(" #").next().unwrap_or(v).trim_end())
+        };
+        return inner.filter(|s| !s.is_empty()).map(str::to_string);
+    }
+    None
 }
 
-fn mistral_dirs() -> Vec<String> {
-    vec!["mistral".into()]
+/// The La Plateforme API key, resolved in Vibe's own order: the shell env, `~/.vibe/.env`, then the
+/// OS keyring (service `ai.mistral.vibe`, legacy `vibe`, username `MISTRAL_API_KEY` — `secret-tool`
+/// reads the same Secret Service Vibe's keyring backend uses). None for an OIDC login.
+fn mistral_key() -> Option<String> {
+    if let Some(k) = env::var("MISTRAL_API_KEY").ok().filter(|k| !k.is_empty()) {
+        return Some(k);
+    }
+    if let Ok(content) = fs::read_to_string(format!("{}/.vibe/.env", home())) {
+        if let Some(k) = dotenv_value(&content, "MISTRAL_API_KEY") {
+            return Some(k);
+        }
+    }
+    // the same kill switch Vibe's own keyring module honours, so tests can run hermetically
+    if env::var("VIBE_TEST_DISABLE_KEYRING").ok().as_deref() == Some("1") {
+        return None;
+    }
+    for service in ["ai.mistral.vibe", "vibe"] {
+        // a locked or empty collection just exits non-zero; the cap keeps a hung D-Bus off the refresh
+        if let Ok((out, _)) = cmd_run("secret-tool", &["lookup", "service", service, "username", "MISTRAL_API_KEY"], Duration::from_secs(5)) {
+            let k = out.trim();
+            if !k.is_empty() {
+                return Some(k.to_string());
+            }
+        }
+    }
+    None
 }
 
-/// No usage API exists: the newest cached "chat" plan entry gives the plan name, nothing more.
-fn mistral_limits(cache: &Value, free_until: Option<&str>, now: f64) -> Result<Vec<Value>, Err> {
+/// FREE/INDIVIDUAL/EDU/TEAM (from /v1/billing/subscription or the whoami cache) -> display label.
+fn mistral_plan_name(raw: &str) -> String {
+    match raw.to_uppercase().as_str() {
+        "FREE" => "Free".to_string(),
+        "INDIVIDUAL" => "Pro".to_string(),
+        "EDU" => "Student".to_string(),
+        "TEAM" => "Team".to_string(),
+        _ => raw.to_string(),
+    }
+}
+
+/// The newest cached "chat" whoami entry's raw plan_name, when no API key is readable (OIDC login).
+fn mistral_whoami_plan(cache: &Value) -> Option<String> {
     let mut best: Option<(&Value, f64)> = None;
     for entry in cache.as_object().into_iter().flat_map(Map::values) {
         let Some(payload) = entry.get("payload") else { continue };
@@ -1066,16 +1115,12 @@ fn mistral_limits(cache: &Value, free_until: Option<&str>, now: f64) -> Result<V
             best = Some((payload, stored));
         }
     }
-    let Some((payload, _)) = best else { return Err(Err::NotFound) };
-    let raw = str_of(payload.get("plan_name"));
-    let upper = raw.to_uppercase();
-    let label = match upper.as_str() {
-        "FREE" => "Free",
-        "INDIVIDUAL" => "Pro",
-        "EDU" => "Student",
-        "TEAM" => "Team",
-        _ => raw.as_str(),
-    };
+    best.map(|(p, _)| str_of(p.get("plan_name")))
+}
+
+/// The plan line (extra): the plan name, plus the user-made free-offer end date when set.
+fn mistral_plan_row(plan: &str, free_until: Option<&str>, now: f64) -> Value {
+    let label = mistral_plan_name(plan);
     // `ends` (epoch secs, only while the offer still runs) lets the widget count the days down.
     let (value, ends) = match free_until.map(str::trim).and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()) {
         Some(date) => {
@@ -1085,7 +1130,72 @@ fn mistral_limits(cache: &Value, free_until: Option<&str>, now: f64) -> Result<V
         }
         None => ("active".to_string(), None),
     };
-    Ok(vec![json!({"name": format!("{label} plan"), "used": 0, "resets": null, "value": value, "ends": ends, "extra": true})])
+    json!({"name": format!("{label} plan"), "used": 0, "resets": null, "value": value, "ends": ends, "extra": true})
+}
+
+/// ISO 4217 -> the symbol the billing page shows; anything else keeps its code.
+fn currency_symbol(code: &str) -> String {
+    match code {
+        "EUR" => "€".to_string(),
+        "USD" => "$".to_string(),
+        "GBP" => "£".to_string(),
+        "JPY" => "¥".to_string(),
+        other => format!("{other} "),
+    }
+}
+
+/// The two monthly money budgets of `GET /v1/billing/budget` — the billing page's "Included Vibe
+/// usage" / "Included API usage" meters — plus the plan line. Each budget's `usage_percentage` is
+/// 0-100 of `initial_budget` in `currency`, resetting at `reset_at` (the 1st of the next month).
+fn mistral_limits(budget: &Value, plan: Option<&str>, free_until: Option<&str>, now: f64) -> Result<Vec<Value>, Err> {
+    let mut out = vec![];
+    for (k, name) in [("vibe_budget", "Vibe"), ("api_budget", "API")] {
+        let d = key(budget, k)?;
+        if d.is_null() {
+            continue; // no budget derived for this pool
+        }
+        let pct = num(key(d, "usage_percentage")?)?;
+        let total = num(key(d, "initial_budget")?)?;
+        let resets = reset_secs(d.get("reset_at")).or_else(|| next_reset(Some("month"), now));
+        match d.get("currency").and_then(Value::as_str).filter(|_| total > 0.0) {
+            Some(cur) => {
+                let spent = total * pct / 100.0;
+                let sym = currency_symbol(cur);
+                out.push(money_bar(name, total, spent, format!("{sym}{spent:.2}/{sym}{}", fmt_g(total)), resets));
+            }
+            // currency null / budget 0: no money could be derived — unknown, not 0% used
+            None => out.push(json!({"name": name, "used": null, "resets": resets, "value": "no budget"})),
+        }
+    }
+    out.push(mistral_plan_row(plan.unwrap_or("Mistral"), free_until, now));
+    Ok(out)
+}
+
+fn mistral(_: &str) -> Fetch {
+    let free_until = fs::read_to_string(format!("{}/.config/leftovers/mistral_free_until", home())).ok();
+    let now = now();
+    let Some(key) = mistral_key() else {
+        // OIDC login: no API key for the billing API, Vibe's whoami cache still names the plan
+        let cache = read_json(&format!("{}/.vibe/whoami_cache.json", home()))?;
+        return match mistral_whoami_plan(&cache) {
+            Some(label) => Ok((String::new(), vec![mistral_plan_row(&label, free_until.as_deref(), now)], None)),
+            None => Err(Err::NotFound),
+        };
+    };
+    let bearer = format!("Bearer {key}");
+    let headers = [("Authorization", bearer.as_str())];
+    // Documented in Mistral's public OpenAPI spec (tag beta.billing: billing_api_public_get_budget /
+    // billing_api_public_get_subscription): a standard API key is enough. The console's own
+    // admin.mistral.ai routes need a browser session; the Admin API is Enterprise-only.
+    let budget = get("https://api.mistral.ai/v1/billing/budget", &headers)?;
+    let plan = get("https://api.mistral.ai/v1/billing/subscription", &headers).ok()
+        .and_then(|s| s.get("plan_name").and_then(Value::as_str).map(str::to_string))
+        .or_else(|| read_json(&format!("{}/.vibe/whoami_cache.json", home())).ok().and_then(|c| mistral_whoami_plan(&c)));
+    Ok((String::new(), mistral_limits(&budget, plan.as_deref(), free_until.as_deref(), now)?, None))
+}
+
+fn mistral_dirs() -> Vec<String> {
+    vec!["mistral".into()]
 }
 
 // ---------- OpenCode ----------
@@ -2659,25 +2769,103 @@ mod tests {
     }
 
     #[test]
-    fn mistral_plan() {
-        let now = utc(2026, 12, 2, 12, 0);
+    fn mistral_whoami_plan_label() {
         let cache = json!({
             "h1": {"stored_at_timestamp": 100, "payload": {"plan_type": "chat", "plan_name": "FREE"}},
             "h2": {"stored_at_timestamp": 200, "payload": {"plan_type": "chat", "plan_name": "INDIVIDUAL"}},
             "h3": {"stored_at_timestamp": 999, "payload": {"plan_type": "api", "plan_name": "TEAM"}}
         });
-        let expect = |value: &str, ends: Option<f64>| vec![json!({"name": "Pro plan", "used": 0, "resets": null, "value": value, "ends": ends, "extra": true})];
+        assert_eq!(mistral_whoami_plan(&cache).as_deref(), Some("INDIVIDUAL"));
+        let api_only = json!({"h3": {"stored_at_timestamp": 999, "payload": {"plan_type": "api", "plan_name": "TEAM"}}});
+        assert_eq!(mistral_whoami_plan(&api_only), None);
+        assert_eq!(mistral_whoami_plan(&json!({})), None);
+        assert_eq!(mistral_plan_name("EDU"), "Student");
+        assert_eq!(mistral_plan_name("team"), "Team");
+        assert_eq!(mistral_plan_name("Custom"), "Custom");
+    }
+
+    #[test]
+    fn mistral_plan_row_free_until() {
+        let now = utc(2026, 12, 2, 12, 0);
+        let expect = |value: &str, ends: Option<f64>| json!({"name": "Pro plan", "used": 0, "resets": null, "value": value, "ends": ends, "extra": true});
         // ends at the start of the next day: Dec 24 00:00 UTC
         let dec24 = utc(2026, 12, 24, 0, 0);
-        assert_eq!(mistral_limits(&cache, Some("2026-12-23"), now).unwrap(), expect("free until Dec 23", Some(dec24)));
-        assert_eq!(mistral_limits(&cache, Some("2026-12-23\n"), utc(2026, 12, 23, 23, 59)).unwrap(), expect("free until Dec 23", Some(dec24)));
-        assert_eq!(mistral_limits(&cache, Some("2026-12-23"), dec24).unwrap(), expect("free period over", None));
-        assert_eq!(mistral_limits(&cache, Some("2026-12-01"), now).unwrap(), expect("free period over", None));
-        assert_eq!(mistral_limits(&cache, None, now).unwrap(), expect("active", None));
-        assert_eq!(mistral_limits(&cache, Some("garbage"), now).unwrap(), expect("active", None));
-        let api_only = json!({"h3": {"stored_at_timestamp": 999, "payload": {"plan_type": "api", "plan_name": "TEAM"}}});
-        assert_eq!(mistral_limits(&api_only, None, now), Err(Err::NotFound));
-        assert_eq!(mistral_limits(&json!({}), None, now), Err(Err::NotFound));
+        assert_eq!(mistral_plan_row("INDIVIDUAL", Some("2026-12-23"), now), expect("free until Dec 23", Some(dec24)));
+        assert_eq!(mistral_plan_row("INDIVIDUAL", Some("2026-12-23\n"), utc(2026, 12, 23, 23, 59)), expect("free until Dec 23", Some(dec24)));
+        assert_eq!(mistral_plan_row("INDIVIDUAL", Some("2026-12-23"), dec24), expect("free period over", None));
+        assert_eq!(mistral_plan_row("INDIVIDUAL", Some("2026-12-01"), now), expect("free period over", None));
+        assert_eq!(mistral_plan_row("INDIVIDUAL", None, now), expect("active", None));
+        assert_eq!(mistral_plan_row("INDIVIDUAL", Some("garbage"), now), expect("active", None));
+    }
+
+    #[test]
+    fn mistral_budget_limits() {
+        let now = utc(2026, 11, 15, 12, 0);
+        let dec1 = utc(2026, 12, 1, 0, 0);
+        // shape from Mistral's public OpenAPI spec (GetBudgetResponse / BudgetDetail); the numbers are
+        // the billing page's "Included Vibe usage €28.95 of €255" and "Included API usage €0.02 of €25.5"
+        let budget = json!({
+            "vibe_budget": {"usage_percentage": 11.3529411765, "initial_budget": 255.0, "currency": "EUR", "reset_at": "2026-12-01T00:00:00Z", "payg_enabled": false},
+            "api_budget": {"usage_percentage": 0.0784313725, "initial_budget": 25.5, "currency": "EUR", "reset_at": "2026-12-01T00:00:00Z", "payg_enabled": true}
+        });
+        assert_eq!(
+            mistral_limits(&budget, Some("INDIVIDUAL"), None, now).unwrap(),
+            vec![
+                json!({"name": "Vibe", "used": 11.4, "resets": dec1, "value": "€28.95/€255"}),
+                json!({"name": "API", "used": 0.1, "resets": dec1, "value": "€0.02/€25.5"}),
+                json!({"name": "Pro plan", "used": 0, "resets": null, "value": "active", "ends": null, "extra": true}),
+            ]
+        );
+        // no reset_at: the monthly period still resets on the next 1st (UTC), across a year boundary;
+        // an offset timestamp is read with its offset
+        let no_reset = json!({
+            "vibe_budget": {"usage_percentage": 50.0, "initial_budget": 10.0, "currency": "USD"},
+            "api_budget": {"usage_percentage": 25.0, "initial_budget": 20.0, "currency": "USD", "reset_at": "2027-01-01T00:00:00+01:00"}
+        });
+        assert_eq!(
+            mistral_limits(&no_reset, None, None, utc(2026, 12, 31, 23, 59)).unwrap(),
+            vec![
+                json!({"name": "Vibe", "used": 50.0, "resets": utc(2027, 1, 1, 0, 0), "value": "$5.00/$10"}),
+                json!({"name": "API", "used": 25.0, "resets": utc(2026, 12, 31, 23, 0), "value": "$5.00/$20"}),
+                json!({"name": "Mistral plan", "used": 0, "resets": null, "value": "active", "ends": null, "extra": true}),
+            ]
+        );
+        // currency null or budget 0: no money could be derived — unknown, never 0% used
+        let unknown = json!({
+            "vibe_budget": {"usage_percentage": 0.0, "initial_budget": 0.0, "currency": null, "reset_at": "2026-12-01T00:00:00Z"},
+            "api_budget": {"usage_percentage": 3.0, "initial_budget": 100.0, "currency": null}
+        });
+        assert_eq!(
+            mistral_limits(&unknown, Some("FREE"), None, now).unwrap()[..2],
+            vec![
+                json!({"name": "Vibe", "used": null, "resets": dec1, "value": "no budget"}),
+                json!({"name": "API", "used": null, "resets": dec1, "value": "no budget"}),
+            ]
+        );
+        // a null budget object is skipped; both null leaves just the plan line
+        assert_eq!(
+            mistral_limits(&json!({"vibe_budget": null, "api_budget": null}), None, None, now).unwrap(),
+            vec![json!({"name": "Mistral plan", "used": 0, "resets": null, "value": "active", "ends": null, "extra": true})]
+        );
+        // a missing budget key is a changed page, not an empty row
+        assert_eq!(mistral_limits(&json!({}), None, None, now), Err(Err::Missing("vibe_budget".into())));
+        let no_api = json!({"vibe_budget": {"usage_percentage": 1.0, "initial_budget": 5.0, "currency": "EUR", "reset_at": "2026-12-01T00:00:00Z"}});
+        assert_eq!(mistral_limits(&no_api, None, None, now), Err(Err::Missing("api_budget".into())));
+        // an unknown currency keeps its code
+        let chf = json!({"vibe_budget": {"usage_percentage": 50.0, "initial_budget": 10.0, "currency": "CHF", "reset_at": "2026-12-01T00:00:00Z"}, "api_budget": null});
+        assert_eq!(mistral_limits(&chf, None, None, now).unwrap()[0]["value"], "CHF 5.00/CHF 10");
+        assert_eq!(currency_symbol("JPY"), "¥");
+    }
+
+    #[test]
+    fn dotenv_value_parsing() {
+        let c = "# comment\n\nexport MISTRAL_API_KEY=abc123\nOTHER='x y' # note\nQUOTED=\"v # kept\"\nSPACED = spaced\nEMPTY=\nNOEQ\n";
+        assert_eq!(dotenv_value(c, "MISTRAL_API_KEY").as_deref(), Some("abc123"));
+        assert_eq!(dotenv_value(c, "OTHER").as_deref(), Some("x y"));
+        assert_eq!(dotenv_value(c, "QUOTED").as_deref(), Some("v # kept"));
+        assert_eq!(dotenv_value(c, "SPACED").as_deref(), Some("spaced"));
+        assert_eq!(dotenv_value(c, "EMPTY"), None);
+        assert_eq!(dotenv_value(c, "NOPE"), None);
     }
 
     #[test]
