@@ -3,9 +3,10 @@
 // The "best pick": the provider with the most room right now, i.e. the lowest % used on its
 // tightest (highest-used) limit. A row with `error` shows cached numbers and one with `stale`
 // is Codex's session-log fallback (numbers from the last CLI run, not this fetch); an `extra`
-// limit leaves the rest of its provider usable, a limit whose `used` is not a number has no
-// measurement to rank (e.g. OpenCode's percent null), and a reset that already passed counts as
-// unused — the same rules main.qml's `all` applies. Ties go to the provider whose tightest
+// limit leaves the rest of its provider usable, and a limit whose `used` is not a number has no
+// measurement to rank (e.g. OpenCode's percent null) — those are skipped first. For numeric
+// usage, a reset that already passed counts as unused (main.qml's `all` zeroes a passed reset
+// even when `used` is null; `pick` never gets there). Ties go to the provider whose tightest
 // limit resets soonest (no reset at all = last). Returns {provider, account, index, name,
 // used, resets} of the winning limit (index = its row in `providers`, so the account label can
 // match by identity even when two rows share an email), or null when nothing can be ranked.
