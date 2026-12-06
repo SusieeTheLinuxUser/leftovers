@@ -108,7 +108,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 
 ## Errors
 - A provider that returns no limits gets `error: "no active plan"` and its cache becomes [] (no stale bar).
-- Printed JSON only (`refill_passed()`): a limit whose `resets` has passed gets `used: 0`, fresh or cached, like main.qml does. The cache keeps the real numbers. Agents read this JSON directly, so it must not say "empty" past a reset.
+- Printed JSON only (`refill_passed()`): a limit whose `resets` has passed gets `used: 0` and loses its stale `value`, fresh or cached, like main.qml does. The cache keeps the real numbers. Agents read this JSON directly, so it must not say "empty" past a reset.
 - `why()` turns a missing JSON key (`Err::Missing`) into "<Provider> changed its usage page (no <key>)" for every provider. `Err::NotFound` (no login file) hides that account.
 
 ## Git

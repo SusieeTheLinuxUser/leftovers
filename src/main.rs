@@ -1535,6 +1535,7 @@ fn refill_passed(limits: &mut Value, now: f64) {
         if l.get("resets").and_then(Value::as_f64).is_some_and(|r| r <= now) {
             if let Some(o) = l.as_object_mut() {
                 o.insert("used".into(), json!(0));
+                o.remove("value"); // a cached "$20.00/$20" value would contradict used 0
             }
         }
     }
@@ -2181,12 +2182,14 @@ mod tests {
         let mut limits = json!([
             {"name": "Gemini", "used": 100, "resets": past},
             {"name": "Claude & GPT", "used": 80, "resets": future},
+            {"name": "Daily", "used": 100, "resets": past, "value": "$0.00 left"},
             {"name": "Credits", "used": 42, "resets": null, "value": "$3.00 left"}
         ]);
         refill_passed(&mut limits, now);
         assert_eq!(limits, json!([
             {"name": "Gemini", "used": 0, "resets": past},
             {"name": "Claude & GPT", "used": 80, "resets": future},
+            {"name": "Daily", "used": 0, "resets": past},
             {"name": "Credits", "used": 42, "resets": null, "value": "$3.00 left"}
         ]));
     }
