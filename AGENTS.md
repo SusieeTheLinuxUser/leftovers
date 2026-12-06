@@ -2,6 +2,10 @@
 
 Handoff notes for coding agents. User-facing docs are in README.md.
 
+## Status
+
+- 0.11 (new since 0.10): "Best pick" line at the top of the card with a setting to hide it (#51); the Gemini/Antigravity stale-status fix (#50); the helper marks Codex session-log rows `stale` and keeps a null `used` null past a reset.
+
 ## Branches (since 2026-11-28)
 
 - `dev` is the default branch. Branch from `origin/dev` and open PRs into `dev` (`gh pr create --base dev`).
