@@ -2,6 +2,10 @@
 
 Handoff notes for coding agents. User-facing docs are in README.md.
 
+## Status
+
+- 0.11 (new since 0.10): "Best pick" line at the top of the card with a setting to hide it (#51); the Gemini/Antigravity stale-status fix (#50); the helper marks Codex session-log rows `stale` and keeps a null `used` null past a reset.
+
 ## Branches (since 2026-11-28)
 
 - `dev` is the default branch. Branch from `origin/dev` and open PRs into `dev` (`gh pr create --base dev`).
@@ -15,23 +19,24 @@ Handoff notes for coding agents. User-facing docs are in README.md.
   (`{"providers": [{name, account, limits: [{name, used, resets, value?, ends?, extra?}], tickets?, error?}]}`).
   Never rotates saved logins (Antigravity only mints a short-lived Google access token). `fx` runs its CLI (`fx credits`) instead of calling an API, and Antigravity prefers its own CLI (`antigravity usage --json`) with the API as a fallback.
   Providers (since 2026-12-02): Claude, Codex, Grok Build, Antigravity, OpenRouter, Mistral, OpenCode, fx, Kiro, Nous. A new one needs: fetch + parser fn, entry in `main()`, a name in `configGeneral.qml`, a tint in `main.qml`, a README row.
-  `--skip Name,Name` skips providers entirely (main.qml passes the ones hidden in Configure…; `"Grok"` is aliased to `"Grok Build"` in `skipped()` and migrated in `main.qml` / `configGeneral.qml` for pre-rename configs). Expired logins stay read-only; the widget shows cached numbers and says they update after the next CLI use.
+  `--skip Name,Name` skips providers entirely (main.qml passes the ones hidden in Configure…; `"Grok"` is aliased to `"Grok Build"` in `skipped()` and migrated in `main.qml` / `configGeneral.qml` for pre-rename configs). Expired logins stay read-only; the widget shows cached numbers and says they update after the next CLI use. A Codex session-log fallback row (live fetch failed, numbers from the last CLI run) prints with `stale: true` so the widget can rank it out of the best pick; the cache does not store `stale` — its limits are written like any successful fetch, keeping the same account's ticket count.
   Ported from `limits.py` on 2026-11-08 (same JSON, same cache; compared provider by provider on real accounts).
 - `package/contents/bin/leftovers`: where main.qml runs the helper from. Not in git: CI or the `install` step in README puts it there.
 - `.github/workflows/build.yml`: clippy, tests, static musl build, then `leftovers-<version>.plasmoid` as the
   `plasmoid` artifact of every run (and a GitHub release asset on `v*` tags). That file is what goes to the KDE Store.
 - `package/contents/config/main.xml` + `package/contents/config/config.qml`: the settings (KConfigXT:
-  `hiddenProviders`, `providerOrder` (StringList, empty = A–Z), `warnLeft` Int default 30, `notifyRefills` Bool default true, `background` String system/black/custom, `customBackground` Color) and the Configure… page list.
+  `hiddenProviders`, `providerOrder` (StringList, empty = A–Z), `warnLeft` Int default 30, `notifyRefills` Bool default true, `showBestPick` Bool default true, `background` String system/black/custom, `customBackground` Color) and the Configure… page list.
 - `package/contents/ui/configGeneral.qml`: one checkbox per provider (unticked ones are not fetched or shown) with ↑ ↓ buttons and "Reset to A–Z" that write `providerOrder`,
-  the "Warn below" spin box (0 = "never"), the refill-notification checkbox and the Background combo + color button. main.qml derives `bg`/`fg`/`dim` from them (card only; the panel label keeps the theme).
+  the "Warn below" spin box (0 = "never"), the refill-notification and best-pick checkboxes and the Background combo + color button. main.qml derives `bg`/`fg`/`dim` from them (card only; the panel label keeps the theme).
 - `package/contents/ui/main.qml`: runs `bin/leftovers` every 5 min (shows a clear message if it can't run, or a "⚠ last refresh failed · last good one at HH:MM" line above the old bars), picks the lowest limit for the panel,
-  draws the card with one section per provider and ‹ › to flip accounts.
+  draws the card with one section per provider and ‹ › to flip accounts. At the top of the card (when `showBestPick` is on) a "Best pick: …" line names the provider with the most room right now, ranked by `bestpick.js`.
   The panel shows … until the first refresh finishes, then – when there is nothing to count (no account, or only `extra` limits).
   `notifyRefills()` runs after each good parse: a limit key `provider|account|name` that was ≥95% used and is now
   ≤50% (or its `resets` passed) sends one KNotification (`org.kde.notification`, Plasma's generic
   `plasma_workspace`/`notification` event, so no notifyrc ships). `lastUsed` lives in memory and starts empty,
   so the first load (and a plasmashell restart) never notifies; keys survive a fetch where the provider is missing. A row with `error` (cached numbers) only counts when its `resets` passed. Notifications use `autoDelete`.
 - `package/contents/ui/order.js`: `sorted(names, saved)` (saved names first, rest A–Z); main.qml sorts `groups` with it, the config page orders its rows. Test: `QT_QPA_PLATFORM=offscreen qml tests/order.qml` (add the logging vars from **Test**).
+- `package/contents/ui/bestpick.js`: `pick(providers, nowSecs)` ranks the "best pick" — per provider the tightest (highest-used) non-`extra` limit; `error`/`stale` rows (cached numbers / Codex's session-log fallback) and limits whose `used` is not a number (no measurement — the helper keeps null null even past a reset) are skipped first, and only then does a passed `resets` count as 0 used for numeric usage. The lowest tightest used wins, ties go to the soonest reset. It returns the winning row's index in `providers`, so main.qml's top line can name the account by position even when two rows share an email (hidden while a refresh failed). Test: `qml tests/bestpick.qml` (same offscreen vars).
 - `package/contents/ui/Bar.qml`: one limit row (label, reset countdown, "N days left" for `ends`, % or `value`, bar).
   `low` (remaining < `warnLeft`) turns the bar and number `negativeTextColor` and adds " !".
   `daysLeft` = ceil((ends − now) / 1 day), shown in `neutralTextColor` (orange) when ≤ 7.
@@ -48,7 +53,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 - QML: `qmllint package/contents/ui/*.qml` must print nothing. To check QML logic without opening a window
   (the panel is the user's live one; never reload plasmashell), put it in a small `QtObject` file and run
   `QT_QPA_PLATFORM=offscreen QT_FORCE_STDERR_LOGGING=1 QT_LOGGING_RULES="*.debug=true;qt.*.debug=false" /usr/lib/qt6/bin/qml t.qml`
-  (without the logging vars, `console.log` prints nothing).
+  (without the logging vars, `console.log` prints nothing). The checked-in ones are `tests/order.qml` and `tests/bestpick.qml`.
 - A plain `target/release/leftovers` hits the real accounts. Only the main agent may run it,
   never a subagent, and only with the emails stripped:
   `... | jq -c '.providers[] |= del(.account)'`
@@ -77,7 +82,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 - `migrate_cache()` moves legacy `"Grok:<dir>"` entries to `"Grok Build:<dir>"` on startup (without overwriting a newer `"Grok Build:<dir>"` entry).
 
 ## Data shapes (checked 2026-11-07)
-- Antigravity (checked 2026-12-02): the helper first runs Antigravity's own CLI — `antigravity usage --json` (a standalone `agy` on PATH, else the newest `~/.t3/tools/antigravity-acp/<arch>/versions/<hash>/antigravity` by mtime; no env needed, ~1 s). It prints `command.data.groups[].buckets[]` with snake_case `remaining_fraction`/`reset_time`; `disabled` buckets are skipped and group names lose a trailing " Models" ("Gemini Models" → "Gemini", "Claude & GPT Models" → "Claude & GPT"). The account label is `id_token_email` in the account dir's `antigravity-oauth-token`. The CLI has its own login (system keyring, not T3's file) and its JSON names no account, so the helper runs `antigravity --log-file <$XDG_RUNTIME_DIR/leftovers-antigravity-<pid>-<n>.log> usage --json`, reads the last "authenticated successfully as <email>" line (checked 2026-12-04), deletes the log, and uses the CLI numbers only when that email matches. A group whose `buckets` is missing or not an array is an error. The API below stays as the fallback when no binary is found, it times out, exits non-zero, `status != "SUCCESS"`, or the account doesn't match. (API details checked 2026-11-26): use `daily-cloudcode-pa.googleapis.com` for `v1internal:` calls. `retrieveUserQuotaSummary` returns groups of buckets with `window`, `resetTime`, `remainingFraction`, and optional `disabled`; the main `cloudcode-pa.googleapis.com` host's Claude/GPT numbers can be fake (`remainingFraction: 1` with a rolling now+7d reset).
+- Antigravity (checked 2026-12-02): the helper first runs Antigravity's own CLI — `antigravity usage --json` (a standalone `agy` on PATH, else the newest `~/.t3/tools/antigravity-acp/<arch>/versions/<hash>/antigravity` by mtime; no env needed, ~1 s). It prints `command.data.groups[].buckets[]` with snake_case `remaining_fraction`/`reset_time`; `disabled` buckets are skipped and group names lose a trailing " Models" ("Gemini Models" → "Gemini", "Claude & GPT Models" → "Claude & GPT"). The account label is `id_token_email` in the account dir's `antigravity-oauth-token`. The CLI has its own login (system keyring, not T3's file) and its JSON names no account, so the helper runs `antigravity --log-file <$XDG_RUNTIME_DIR/leftovers-antigravity-<pid>-<n>.log> usage --json`, reads the last "authenticated successfully as <email>" line (checked 2026-12-04), deletes the log, and uses the CLI numbers only when that email matches. A group whose `buckets` is missing or not an array is an error. The API below stays as the fallback when no binary is found, it times out, exits non-zero, `status != "SUCCESS"`, or the account doesn't match. (API details checked 2026-11-26): use `daily-cloudcode-pa.googleapis.com` for `v1internal:` calls. `retrieveUserQuotaSummary` returns groups of buckets with `window`, `resetTime`, `remainingFraction`, and optional `disabled`; the main `cloudcode-pa.googleapis.com` host's Claude/GPT numbers can be fake (`remainingFraction: 1` with a rolling now+7d reset). A missing `remainingFraction` (fetchAvailableModels drops it, e.g. when used up) is unknown, not empty: that model is skipped, a summary bucket without it hides only that group's model bar, while its known sibling summary bars (e.g. 5h) stay (the model bar is not the weekly quota), a model whose reset passed counts as 0 when picking the group's bar, and an API reply with no numbers left is an error (cache kept). The CLI JSON always sends `remaining_fraction`; a bucket without it falls back to the API. Each CLI fallback reason and a failed quota summary go to stderr through `diag()` (error kind, key name or HTTP status only; never reply values, emails or tokens).
 - Claude `api/oauth/usage` (checked 2026-11-10): the fixed keys `five_hour`, `seven_day`, `seven_day_opus`,
   `seven_day_sonnet` hold `utilization` + `resets_at`; ~20 more codenamed keys (`omelette_promotional`,
   `promo_credits`, …) were all null. A `limits` list carries every window with a display name:
@@ -108,6 +113,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 
 ## Errors
 - A provider that returns no limits gets `error: "no active plan"` and its cache becomes [] (no stale bar).
+- Printed JSON only (`refill_passed()`): a limit with a numeric `used` whose `resets` has passed gets `used: 0` and loses its stale `value`, fresh or cached, like main.qml does. A null `used` (no measurement, e.g. OpenCode's percent null) stays null even past a reset — 0 would fabricate a reading. The cache keeps the real numbers. Agents read this JSON directly, so it must not say "empty" past a reset.
 - `why()` turns a missing JSON key (`Err::Missing`) into "<Provider> changed its usage page (no <key>)" for every provider. `Err::NotFound` (no login file) hides that account.
 
 ## Git

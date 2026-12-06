@@ -17,6 +17,8 @@ KCM.SimpleKCM {
     property int cfg_warnLeftDefault: 30
     property alias cfg_notifyRefills: notifyRefills.checked
     property bool cfg_notifyRefillsDefault: true
+    property alias cfg_showBestPick: showBestPick.checked
+    property bool cfg_showBestPickDefault: true
     property string cfg_background: "system"
     property string cfg_backgroundDefault: "system"
     property alias cfg_customBackground: customColor.color
@@ -107,6 +109,11 @@ KCM.SimpleKCM {
             id: notifyRefills
             Kirigami.FormData.label: "Notifications:"
             text: "When a used-up limit refills"
+        }
+        QQC2.CheckBox {
+            id: showBestPick
+            Kirigami.FormData.label: "Best pick:"
+            text: "Provider with the most room left, on top of the card"
         }
         QQC2.ComboBox {
             id: bgMode
