@@ -44,8 +44,9 @@ PlasmoidItem {
         return out
     }
     // The panel shows whichever limit is closest to running out. `extra` ones (a single model's bucket,
-    // like a launch promo) leave the other models usable, so they don't count.
-    readonly property var lowest: all.filter(l => !l.extra).reduce((a, b) => (!a || b.used > a.used ? b : a), null)
+    // like a launch promo) leave the other models usable, so they don't count; neither does a limit whose
+    // `used` is not a number (no measurement, e.g. an unknown budget: 100 - null would read as 100%).
+    readonly property var lowest: all.filter(l => !l.extra && typeof l.used === "number").reduce((a, b) => (!a || b.used > a.used ? b : a), null)
     readonly property real lowestLeft: lowest ? Math.max(0, 100 - lowest.used) : 0
     // The provider with the most room right now (ranking rules in bestpick.js); null when nothing can be
     // ranked. A failed refresh keeps the last good rows on screen (with the ⚠ line), but they are not

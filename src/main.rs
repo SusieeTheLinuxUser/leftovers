@@ -1055,8 +1055,12 @@ fn dotenv_value(content: &str, want: &str) -> Option<String> {
         let q = v.chars().next();
         let inner = if q.is_some_and(|c| c == '"' || c == '\'') {
             v[1..].find(q.unwrap()).map(|i| &v[1..1 + i])
+        } else if v.starts_with('#') {
+            None // the value is only a comment
         } else {
-            Some(v.split(" #").next().unwrap_or(v).trim_end())
+            // python-dotenv ends an unquoted value at a comment introduced by whitespace (space or tab)
+            let cut = v.match_indices('#').find(|(i, _)| v[..*i].ends_with(|c: char| c.is_whitespace()));
+            Some(cut.map_or(v, |(i, _)| v[..i].trim_end()))
         };
         return inner.filter(|s| !s.is_empty()).map(str::to_string);
     }
@@ -1171,14 +1175,20 @@ fn mistral_limits(budget: &Value, plan: Option<&str>, free_until: Option<&str>, 
     Ok(out)
 }
 
+/// The plan name from /v1/billing/subscription, else Vibe's whoami cache.
+fn mistral_plan(headers: &[(&str, &str)]) -> Option<String> {
+    get("https://api.mistral.ai/v1/billing/subscription", headers).ok()
+        .and_then(|s| s.get("plan_name").and_then(Value::as_str).map(str::to_string))
+        .or_else(|| read_json(&format!("{}/.vibe/whoami_cache.json", home())).ok().and_then(|c| mistral_whoami_plan(&c)))
+}
+
 fn mistral(_: &str) -> Fetch {
     let free_until = fs::read_to_string(format!("{}/.config/leftovers/mistral_free_until", home())).ok();
-    let now = now();
     let Some(key) = mistral_key() else {
         // OIDC login: no API key for the billing API, Vibe's whoami cache still names the plan
         let cache = read_json(&format!("{}/.vibe/whoami_cache.json", home()))?;
         return match mistral_whoami_plan(&cache) {
-            Some(label) => Ok((String::new(), vec![mistral_plan_row(&label, free_until.as_deref(), now)], None)),
+            Some(label) => Ok((String::new(), vec![mistral_plan_row(&label, free_until.as_deref(), now())], None)),
             None => Err(Err::NotFound),
         };
     };
@@ -1187,11 +1197,22 @@ fn mistral(_: &str) -> Fetch {
     // Documented in Mistral's public OpenAPI spec (tag beta.billing: billing_api_public_get_budget /
     // billing_api_public_get_subscription): a standard API key is enough. The console's own
     // admin.mistral.ai routes need a browser session; the Admin API is Enterprise-only.
-    let budget = get("https://api.mistral.ai/v1/billing/budget", &headers)?;
-    let plan = get("https://api.mistral.ai/v1/billing/subscription", &headers).ok()
-        .and_then(|s| s.get("plan_name").and_then(Value::as_str).map(str::to_string))
-        .or_else(|| read_json(&format!("{}/.vibe/whoami_cache.json", home())).ok().and_then(|c| mistral_whoami_plan(&c)));
-    Ok((String::new(), mistral_limits(&budget, plan.as_deref(), free_until.as_deref(), now)?, None))
+    let budget = match request("https://api.mistral.ai/v1/billing/budget", &headers, None) {
+        Ok(body) => serde_json::from_str::<Value>(&body)?,
+        Err(ureq::Error::StatusCode(403)) => {
+            // the key lacks see_org_inference_usage: no meters, but the plan line can still show
+            return match mistral_plan(&headers) {
+                Some(p) => Ok((String::new(), vec![mistral_plan_row(&p, free_until.as_deref(), now())], None)),
+                None => Err(http_err(ureq::Error::StatusCode(403))),
+            };
+        }
+        Err(e) => return Err(http_err(e)),
+    };
+    // `now` is read after the replies: a fetch that crosses midnight UTC on the 1st must not give
+    // the new period's measurement a fallback reset that has already passed (refill_passed compares
+    // against a later timestamp and would zero it).
+    let plan = mistral_plan(&headers);
+    Ok((String::new(), mistral_limits(&budget, plan.as_deref(), free_until.as_deref(), now())?, None))
 }
 
 fn mistral_dirs() -> Vec<String> {
@@ -2855,6 +2876,11 @@ mod tests {
         let chf = json!({"vibe_budget": {"usage_percentage": 50.0, "initial_budget": 10.0, "currency": "CHF", "reset_at": "2026-12-01T00:00:00Z"}, "api_budget": null});
         assert_eq!(mistral_limits(&chf, None, None, now).unwrap()[0]["value"], "CHF 5.00/CHF 10");
         assert_eq!(currency_symbol("JPY"), "¥");
+        // a reply that arrives at/after midnight UTC on the 1st covers the new period: with no
+        // reset_at the fallback reset is the FOLLOWING 1st, so refill_passed (later now) keeps the
+        // fresh measurement instead of zeroing it
+        let jan1 = json!({"vibe_budget": {"usage_percentage": 10.0, "initial_budget": 100.0, "currency": "EUR"}, "api_budget": null});
+        assert_eq!(mistral_limits(&jan1, None, None, utc(2027, 1, 1, 0, 0)).unwrap()[0]["resets"], utc(2027, 2, 1, 0, 0));
     }
 
     #[test]
@@ -2866,6 +2892,11 @@ mod tests {
         assert_eq!(dotenv_value(c, "SPACED").as_deref(), Some("spaced"));
         assert_eq!(dotenv_value(c, "EMPTY"), None);
         assert_eq!(dotenv_value(c, "NOPE"), None);
+        // a comment starts at any whitespace before '#', not only a space; a '#' inside a value stays
+        let c2 = "TABBED=abc123\t# note\nHASH=abc#def\nONLYCOMMENT=# note\n";
+        assert_eq!(dotenv_value(c2, "TABBED").as_deref(), Some("abc123"));
+        assert_eq!(dotenv_value(c2, "HASH").as_deref(), Some("abc#def"));
+        assert_eq!(dotenv_value(c2, "ONLYCOMMENT"), None);
     }
 
     #[test]
