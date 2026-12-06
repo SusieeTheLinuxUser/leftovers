@@ -51,12 +51,15 @@ PlasmoidItem {
     // ranked. A failed refresh keeps the last good rows on screen (with the ⚠ line), but they are not
     // fresh enough to recommend, so the line hides while `failure` is set.
     readonly property var best: failure === "" ? BestPick.pick(providers, now / 1000) : null
-    // The line names the winning account by its index in the provider's section (emails stay blurred).
+    // The line names the winning account by its position in the provider's section (emails stay
+    // blurred). Match the row by identity (its index in `providers`), not by account string:
+    // two rows can share an email or have none.
     function bestPickText() {
         if (!best) return ""
         const g = groups.find(g => g.name === best.provider)
         const n = g ? g.accounts.length : 1
-        const k = g ? g.accounts.findIndex(a => a.account === best.account) + 1 : 0
+        const row = best.index < providers.length ? providers[best.index] : null
+        const k = g && row ? g.accounts.indexOf(row) + 1 : 0
         return `Best pick: ${best.provider}${n > 1 ? ` ${k}/${n}` : ""} · ${Math.round(Math.max(0, 100 - best.used))}% left on ${best.name}`
     }
     // One section per provider; extra accounts are flipped through with the arrows.
