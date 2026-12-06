@@ -8,5 +8,27 @@
             <label>Providers not to fetch or show</label>
             <default/>
         </entry>
+        <entry name="providerOrder" type="StringList">
+            <label>Order of the provider rows (empty = A-Z)</label>
+            <default/>
+        </entry>
+        <entry name="warnLeft" type="Int">
+            <label>Turn a bar red below this % left (0 = never)</label>
+            <default>30</default>
+            <min>0</min>
+            <max>100</max>
+        </entry>
+        <entry name="notifyRefills" type="Bool">
+            <label>Notify when a used-up limit refills</label>
+            <default>true</default>
+        </entry>
+        <entry name="background" type="String">
+            <label>Card background: system, black or custom</label>
+            <default>system</default>
+        </entry>
+        <entry name="customBackground" type="Color">
+            <label>Card background color when set to custom</label>
+            <default>#1b1e20</default>
+        </entry>
     </group>
 </kcfg>

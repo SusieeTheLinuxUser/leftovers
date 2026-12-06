@@ -31,9 +31,17 @@ show up without any extra config.
 Account emails are blurred until you click one. On the desktop, push the card into a screen corner or
 against an edge and it fills the gap and squares off those corners.
 
-The panel shows the limit closest to running out (single-model extras like Weekly Fable don't count there). Logins are only read, never refreshed: if one expires, the widget keeps the last known numbers and updates them after you next use that CLI.
+The panel shows the limit closest to running out (single-model extras like Weekly Fable don't count there). It reads … until the first refresh finishes, and – when that refresh has nothing to count. Logins are only read, never refreshed: if one expires, the widget keeps the last known numbers and updates them after you next use that CLI.
 
 Hide the providers you don't use in the widget's **Configure…** dialog; hidden ones aren't fetched at all.
+The same dialog lists the providers A–Z by default; the ↑ ↓ buttons reorder them and **Reset to A–Z** undoes it.
+It has three more settings:
+
+- **Warn below** (default 30% left, or "never"): a bar under that turns red and gets a "!" next to its number.
+- **Notifications** (default on): when a limit you had (nearly) used up, 95% or more, refills, Plasma shows "Codex is back!" once.
+- **Background** (default system theme): pure black or a custom color instead; text switches light or dark to stay readable.
+
+Offers with an end date (today: Mistral's free period) count down "N days left", in orange for the last 7 days.
 
 ## Install
 
@@ -54,4 +62,4 @@ Debug the data side with `target/release/leftovers` (it prints the JSON the widg
 
 ## License
 
-MIT
+MIT, see [LICENSE](LICENSE).
