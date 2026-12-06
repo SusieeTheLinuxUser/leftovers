@@ -32,7 +32,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
   `plasma_workspace`/`notification` event, so no notifyrc ships). `lastUsed` lives in memory and starts empty,
   so the first load (and a plasmashell restart) never notifies; keys survive a fetch where the provider is missing. A row with `error` (cached numbers) only counts when its `resets` passed. Notifications use `autoDelete`.
 - `package/contents/ui/order.js`: `sorted(names, saved)` (saved names first, rest A–Z); main.qml sorts `groups` with it, the config page orders its rows. Test: `QT_QPA_PLATFORM=offscreen qml tests/order.qml` (add the logging vars from **Test**).
-- `package/contents/ui/bestpick.js`: `pick(providers, nowSecs)` ranks the "best pick" — per provider the tightest (highest-used) non-`extra` limit; `error`/`stale` rows (cached numbers / Codex's session-log fallback) and limits whose `used` is not a number (no measurement) are skipped first, and only then does a passed `resets` count as 0 used — unlike main.qml's `all`, which zeroes a passed reset even when `used` is null. The lowest tightest used wins, ties go to the soonest reset. It returns the winning row's index in `providers`, so main.qml's top line can name the account by position even when two rows share an email (hidden while a refresh failed). Test: `qml tests/bestpick.qml` (same offscreen vars).
+- `package/contents/ui/bestpick.js`: `pick(providers, nowSecs)` ranks the "best pick" — per provider the tightest (highest-used) non-`extra` limit; `error`/`stale` rows (cached numbers / Codex's session-log fallback) and limits whose `used` is not a number (no measurement — the helper keeps null null even past a reset) are skipped first, and only then does a passed `resets` count as 0 used for numeric usage. The lowest tightest used wins, ties go to the soonest reset. It returns the winning row's index in `providers`, so main.qml's top line can name the account by position even when two rows share an email (hidden while a refresh failed). Test: `qml tests/bestpick.qml` (same offscreen vars).
 - `package/contents/ui/Bar.qml`: one limit row (label, reset countdown, "N days left" for `ends`, % or `value`, bar).
   `low` (remaining < `warnLeft`) turns the bar and number `negativeTextColor` and adds " !".
   `daysLeft` = ceil((ends − now) / 1 day), shown in `neutralTextColor` (orange) when ≤ 7.
@@ -109,7 +109,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 
 ## Errors
 - A provider that returns no limits gets `error: "no active plan"` and its cache becomes [] (no stale bar).
-- Printed JSON only (`refill_passed()`): a limit whose `resets` has passed gets `used: 0` and loses its stale `value`, fresh or cached, like main.qml does. The cache keeps the real numbers. Agents read this JSON directly, so it must not say "empty" past a reset.
+- Printed JSON only (`refill_passed()`): a limit with a numeric `used` whose `resets` has passed gets `used: 0` and loses its stale `value`, fresh or cached, like main.qml does. A null `used` (no measurement, e.g. OpenCode's percent null) stays null even past a reset — 0 would fabricate a reading. The cache keeps the real numbers. Agents read this JSON directly, so it must not say "empty" past a reset.
 - `why()` turns a missing JSON key (`Err::Missing`) into "<Provider> changed its usage page (no <key>)" for every provider. `Err::NotFound` (no login file) hides that account.
 
 ## Git

@@ -1545,11 +1545,14 @@ fn cache_write(path: &str, cache: &Map<String, Value>) -> io::Result<()> {
     fs::rename(tmp, path)
 }
 
-/// Printed JSON only: a limit whose reset has passed reads as refilled (used 0), like main.qml does
-/// for the panel. The cache keeps the real numbers, so the next fetch can compare against them.
+/// Printed JSON only: a limit with a numeric `used` whose reset has passed reads as refilled (used 0),
+/// like main.qml does for the panel. The cache keeps the real numbers, so the next fetch can compare
+/// against them. A null `used` (no measurement, e.g. OpenCode's percent null) stays null: writing 0
+/// would fabricate a reading.
 fn refill_passed(limits: &mut Value, now: f64) {
     for l in limits.as_array_mut().into_iter().flatten() {
-        if l.get("resets").and_then(Value::as_f64).is_some_and(|r| r <= now) {
+        let numeric = l.get("used").is_some_and(Value::is_number);
+        if numeric && l.get("resets").and_then(Value::as_f64).is_some_and(|r| r <= now) {
             if let Some(o) = l.as_object_mut() {
                 o.insert("used".into(), json!(0));
                 o.remove("value"); // a cached "$20.00/$20" value would contradict used 0
@@ -2244,6 +2247,24 @@ mod tests {
             {"name": "Claude & GPT", "used": 80, "resets": future},
             {"name": "Daily", "used": 0, "resets": past},
             {"name": "Credits", "used": 42, "resets": null, "value": "$3.00 left"}
+        ]));
+    }
+
+    #[test]
+    fn refill_passed_keeps_unknown_used() {
+        // OpenCode can report percent null: past a reset that is still "no measurement", not 0
+        let now = utc(2026, 12, 10, 0, 0);
+        let past = t("2026-12-09T19:57:51Z");
+        let mut limits = json!([
+            {"name": "5h", "used": null, "resets": past},
+            {"name": "Weekly", "used": 80, "resets": past},
+            {"name": "Monthly", "used": null, "resets": null}
+        ]);
+        refill_passed(&mut limits, now);
+        assert_eq!(limits, json!([
+            {"name": "5h", "used": null, "resets": past},
+            {"name": "Weekly", "used": 0, "resets": past},
+            {"name": "Monthly", "used": null, "resets": null}
         ]));
     }
 

@@ -48,6 +48,11 @@ QtObject {
             p("B", [l("Monthly", 60, now + 900)]),
         ], now), { provider: "B", account: "B@x", index: 1, name: "Monthly", used: 60, resets: now + 900 }, "null used ignored")
         eq(BestPick.pick([p("A", [l("Weekly", null, null)])], now), null, "only a null-used limit -> null")
+        // the helper keeps a null used null even past its reset, so pick still skips it
+        eq(BestPick.pick([
+            p("A", [l("5h", null, now - 10)]),
+            p("B", [l("Monthly", 60, null)]),
+        ], now), { provider: "B", account: "B@x", index: 1, name: "Monthly", used: 60, resets: null }, "null used with passed reset still skipped")
         eq(BestPick.pick([
             p("A", [l("Weekly", null, null), l("5h", 0, null)]),
             p("B", [l("Monthly", 60, null)]),
