@@ -1,0 +1,65 @@
+import QtQuick
+import "../package/contents/ui/bestpick.js" as BestPick
+
+// QT_QPA_PLATFORM=offscreen QT_FORCE_STDERR_LOGGING=1 QT_LOGGING_RULES="*.debug=true;qt.*.debug=false" qml tests/bestpick.qml  (prints PASS or FAIL lines)
+QtObject {
+    Component.onCompleted: {
+        const now = 1000000
+        const eq = (got, want, what) => {
+            const g = JSON.stringify(got), w = JSON.stringify(want)
+            console.log(g === w ? "PASS" : "FAIL", what, g)
+        }
+        const p = (name, limits, extra) => Object.assign({ name: name, account: name + "@x", limits: limits }, extra || {})
+        const l = (name, used, resets, extra) => Object.assign({ name: name, used: used, resets: resets }, extra || {})
+
+        eq(BestPick.pick([], now), null, "no providers -> null")
+        eq(BestPick.pick([p("A", [])], now), null, "no limits -> null")
+        eq(BestPick.pick([p("A", [l("X", 100, null, { extra: true })])], now), null, "only extra limits -> null")
+
+        // tightest limit wins within a provider, lowest tightest wins across providers
+        eq(BestPick.pick([
+            p("A", [l("Weekly", 80, now + 500), l("5h", 40, now + 100)]),
+            p("B", [l("Monthly", 60, now + 900)]),
+        ], now), { provider: "B", account: "B@x", name: "Monthly", used: 60, resets: now + 900 }, "lowest tightest wins, account carried")
+
+        eq(BestPick.pick([
+            p("A", [l("Weekly", 80, now + 500), l("5h", 90, now + 100)]),
+            p("B", [l("Monthly", 95, now + 900)]),
+        ], now), { provider: "A", account: "A@x", name: "5h", used: 90, resets: now + 100 }, "tightest limit of A is 5h")
+
+        // errored rows show cached numbers: ignored even when they would win
+        eq(BestPick.pick([
+            p("A", [l("Weekly", 10, null)], { error: "rate limited" }),
+            p("B", [l("Monthly", 60, now + 900)]),
+        ], now), { provider: "B", account: "B@x", name: "Monthly", used: 60, resets: now + 900 }, "errored provider ignored")
+
+        // extra limits don't count toward the tightest
+        eq(BestPick.pick([
+            p("A", [l("Weekly", 50, null), l("Fable", 99, null, { extra: true })]),
+            p("B", [l("Monthly", 60, null)]),
+        ], now), { provider: "A", account: "A@x", name: "Weekly", used: 50, resets: null }, "extra limit ignored")
+
+        // a reset that already passed counts as unused, like main.qml's `all`
+        eq(BestPick.pick([
+            p("A", [l("Weekly", 95, now - 10)]),
+            p("B", [l("Monthly", 60, now + 900)]),
+        ], now), { provider: "A", account: "A@x", name: "Weekly", used: 0, resets: now - 10 }, "passed reset counts as 0 used")
+
+        // tie on used -> the one resetting soonest wins; no reset loses to any reset
+        eq(BestPick.pick([
+            p("A", [l("Weekly", 60, now + 800)]),
+            p("B", [l("Monthly", 60, now + 200)]),
+        ], now), { provider: "B", account: "B@x", name: "Monthly", used: 60, resets: now + 200 }, "tie -> soonest reset")
+        eq(BestPick.pick([
+            p("A", [l("Weekly", 60, null)]),
+            p("B", [l("Monthly", 60, now + 200)]),
+        ], now), { provider: "B", account: "B@x", name: "Monthly", used: 60, resets: now + 200 }, "tie -> reset beats no reset")
+
+        // among a provider's own tied limits the soonest reset is the tightest's
+        eq(BestPick.pick([
+            p("A", [l("Weekly", 60, now + 800), l("5h", 60, now + 100)]),
+        ], now), { provider: "A", account: "A@x", name: "5h", used: 60, resets: now + 100 }, "tied limits -> soonest reset")
+
+        Qt.quit()
+    }
+}
