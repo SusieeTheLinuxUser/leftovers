@@ -90,6 +90,16 @@ QtObject {
         eq(BestPick.pick([dup(80), dup(20)], now),
            { provider: "Claude", account: "", index: 1, name: "Weekly", used: 20, resets: null }, "duplicate account strings -> second row's index")
 
+        // the panel's flat list (allLimits) and pick (lowest): a passed reset counts as unused for a
+        // numeric used, but a nonnumeric used (an unknown budget) stays null and is never picked
+        const allM = BestPick.allLimits([p("M", [l("Vibe", null, now - 10), l("API", 30, now - 10), l("Plan", 0, null, { extra: true })])], now * 1000)
+        eq(allM.map(x => x.used), [null, 0, 0], "passed reset: null used stays null, numeric counts as 0")
+        eq(BestPick.lowest(allM), allM[1], "panel pick skips null-used and extra rows")
+        eq(BestPick.lowest(BestPick.allLimits([p("M", [l("Vibe", null, now - 10)])], now * 1000)), null, "unknown budget after its reset -> no panel row")
+        eq(BestPick.lowest(BestPick.allLimits([p("M", [l("Vibe", null, now + 900)])], now * 1000)), null, "unknown budget before its reset -> no panel row")
+        const allZ = BestPick.allLimits([p("M", [l("API", 0, now - 10)])], now * 1000)
+        eq(BestPick.lowest(allZ), allZ[0], "numeric zero after a reset stays eligible")
+
         Qt.quit()
     }
 }

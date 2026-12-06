@@ -33,19 +33,13 @@ PlasmoidItem {
     readonly property var tints: ({ Claude: "#d97757", Antigravity: "#4c8bf5", OpenRouter: "#8b8ff8", Mistral: "#ff7000", OpenCode: "#34d399", fx: "#f472b6", Kiro: "#a855f7", Nous: "#facc15" })
     // Light themes: the pale tints, darkened by hand so a part-filled bar stands out from its grey track.
     readonly property var lightTints: ({ Nous: "#a16207", OpenCode: "#047857" })
-    // QML hands JSON arrays back as list types without flatMap, hence the plain loop.
+    // QML hands JSON arrays back as list types without flatMap, hence allLimits() in bestpick.js.
     // A reset that already passed means the numbers are stale until the next fetch: count it as unused, like Bar.
-    readonly property var all: {
-        const out = []
-        for (const p of providers)
-            for (const l of p.limits)
-                out.push(Object.assign({ provider: p.name, account: p.account }, l,
-                                       l.resets && l.resets * 1000 <= now ? { used: 0 } : {}))
-        return out
-    }
+    readonly property var all: BestPick.allLimits(providers, now)
     // The panel shows whichever limit is closest to running out. `extra` ones (a single model's bucket,
-    // like a launch promo) leave the other models usable, so they don't count.
-    readonly property var lowest: all.filter(l => !l.extra).reduce((a, b) => (!a || b.used > a.used ? b : a), null)
+    // like a launch promo) leave the other models usable, so they don't count; neither does a limit whose
+    // `used` is not a number (no measurement, e.g. an unknown budget: 100 - null would read as 100%).
+    readonly property var lowest: BestPick.lowest(all)
     readonly property real lowestLeft: lowest ? Math.max(0, 100 - lowest.used) : 0
     // The provider with the most room right now (ranking rules in bestpick.js); null when nothing can be
     // ranked. A failed refresh keeps the last good rows on screen (with the ⚠ line), but they are not

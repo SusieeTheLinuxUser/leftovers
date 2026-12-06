@@ -32,3 +32,22 @@ function pick(providers, nowSecs) {
     return { provider: best.provider, account: best.account, index: best.index, name: best.name, used: best.used,
              resets: best.rn === Infinity ? null : best.rn }
 }
+
+// The panel's flat row list: every limit of every provider, with provider/account attached. A reset
+// that already passed counts as unused, like the helper's refill_passed — but only for a numeric
+// `used`; a nonnumeric one (no measurement, e.g. an unknown budget) stays null so lowest() skips it
+// instead of reading 100 - null as 100%.
+function allLimits(providers, nowMs) {
+    const out = []
+    for (const p of providers)
+        for (const l of p.limits)
+            out.push(Object.assign({ provider: p.name, account: p.account }, l,
+                l.resets && l.resets * 1000 <= nowMs && typeof l.used === "number" ? { used: 0 } : {}))
+    return out
+}
+
+// The panel shows whichever limit is closest to running out; `extra` limits and nonnumeric `used`
+// rows can't be ranked.
+function lowest(all) {
+    return all.filter(l => !l.extra && typeof l.used === "number").reduce((a, b) => (!a || b.used > a.used ? b : a), null)
+}
