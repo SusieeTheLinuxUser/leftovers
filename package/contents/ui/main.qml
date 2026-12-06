@@ -120,7 +120,7 @@ PlasmoidItem {
     property var lastUsed: ({})
     // A limit that was (nearly) used up and is now at most half used refilled: say so once.
     function notifyRefills() {
-        const out = Object.assign({}, lastUsed), told = {}, nowSecs = Date.now() / 1000
+        const out = Object.assign({}, lastUsed), told = {}, seen = {}, nowSecs = Date.now() / 1000
         for (const p of providers) {
             for (const l of p.limits) {
                 const key = `${p.name}|${p.account}|${l.name}`
@@ -134,7 +134,9 @@ PlasmoidItem {
                     told[key] = true
                     refill.createObject(root, { title: `${p.name} is back!`, text: `${l.name} refilled` }).sendEvent()
                 }
-                out[key] = used
+                // Duplicates keep their lowest reading, so 20 then 98 doesn't store 98 and re-notify every fetch.
+                out[key] = seen[key] ? Math.min(out[key], used) : used
+                seen[key] = true
             }
         }
         lastUsed = out
