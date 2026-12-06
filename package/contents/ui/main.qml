@@ -406,17 +406,32 @@ PlasmoidItem {
                             }
                         }
                         Item { Layout.fillWidth: true }
-                        // The account's custom name, or the "k/n" counter when it has none: click it to rename.
+                        // The account's custom name: bounded so a long one elides instead of
+                        // overflowing the card (the "k/n" counter below stays visible).
                         Text {
-                            id: accountLabel
-                            readonly property string labelText: Names.headerLabel(root.accountNames, provider.group.name, provider.account.account, provider.pick + 1, provider.count)
-                            visible: !provider.editing && labelText !== ""
-                            text: labelText
+                            id: accountNameLabel
+                            readonly property string nm: Names.lookup(root.accountNames, provider.group.name, provider.account.account)
+                            visible: !provider.editing && nm !== ""
+                            text: provider.count > 1 ? `${nm} ·` : nm
+                            color: root.dim
+                            font: Kirigami.Theme.smallFont
+                            elide: Text.ElideRight
+                            Layout.maximumWidth: Kirigami.Units.gridUnit * 6
+                            MouseArea {
+                                anchors.fill: parent
+                                enabled: !!provider.account.account  // no account string -> can't be named
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: provider.editing = true
+                            }
+                        }
+                        Text {  // the "k/n" counter of a multi-account provider; click it to rename too
+                            visible: !provider.editing && provider.count > 1
+                            text: `${provider.pick + 1}/${provider.count} ·`
                             color: root.dim
                             font: Kirigami.Theme.smallFont
                             MouseArea {
                                 anchors.fill: parent
-                                enabled: !!provider.account.account  // no account string -> can't be named
+                                enabled: !!provider.account.account
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: provider.editing = true
                             }

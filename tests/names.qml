@@ -57,12 +57,8 @@ QtObject {
         eq(Names.bestPickLabel(two, { provider: "Claude", account: "", index: 0, name: "Weekly", used: 5, resets: null }, 1, 2), "Claude 1/2",
             "row without account string falls back to k/n even with names stored")
 
-        // header label: name with a small k/n when multi-account, "k/n ·" as before when unnamed
-        eq(Names.headerLabel(two, "Claude", "uni@x", 1, 2), "Uni · 1/2", "named multi-account header")
-        eq(Names.headerLabel({}, "Claude", "uni@x", 1, 2), "1/2 ·", "unnamed multi-account header unchanged")
-        eq(Names.headerLabel(two, "Claude", "uni@x", 1, 1), "Uni", "named single account header")
-        eq(Names.headerLabel({}, "Claude", "uni@x", 1, 1), "", "unnamed single account header empty")
-        eq(Names.headerLabel(two, "Claude", "", 2, 2), "2/2 ·", "no account string -> counter as today")
+        // section header: the name part is Names.lookup (covered above); the "k/n" counter is
+        // rendered as its own label in main.qml so a long elided name can't hide it
 
         // end to end with the picker: two Claude rows, the winner is the named one
         const now = 1000000

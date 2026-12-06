@@ -44,12 +44,3 @@ function bestPickLabel(names, best, k, n) {
     const nm = lookup(names, best.provider, best.account)
     return nm || `${best.provider}${n > 1 ? ` ${k}/${n}` : ""}`
 }
-
-// The section header's account label: the name when set (keeping a small "k/n" for multi-account
-// providers), else the "k/n ·" counter as before; "" for a single unnamed account, which shows
-// nothing extra (just the email, as today).
-function headerLabel(names, provider, account, k, n) {
-    const nm = lookup(names, provider, account)
-    if (nm) return n > 1 ? `${nm} · ${k}/${n}` : nm
-    return n > 1 ? `${k}/${n} ·` : ""
-}
