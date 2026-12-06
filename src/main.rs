@@ -753,7 +753,10 @@ fn antigravity_cli() -> Option<PathBuf> {
 /// a status other than SUCCESS, or isn't signed in to `email` — the caller then falls back to the
 /// API. The usage JSON names no account, so the signed-in one is read from the CLI's own log.
 fn antigravity_cli_usage(email: &str) -> Option<Vec<Value>> {
-    let cli = antigravity_cli()?;
+    let Some(cli) = antigravity_cli() else {
+        eprintln!("leftovers: Antigravity CLI usage skipped: no CLI binary found");
+        return None;
+    };
     let dir = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(env::temp_dir);
     // Accounts are fetched in parallel threads: one log per call, not just per process.
     static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -763,11 +766,36 @@ fn antigravity_cli_usage(email: &str) -> Option<Vec<Value>> {
     let run = cmd_stdout_status(&cli.to_string_lossy(), &["--log-file", &log_arg, "usage", "--json"]);
     let signed_in = fs::read_to_string(&log).ok().and_then(|l| antigravity_cli_email(&l).map(str::to_owned));
     let _ = fs::remove_file(&log);
-    let (out, ok) = run.ok()?;
-    if !ok || email.is_empty() || !signed_in?.eq_ignore_ascii_case(email) {
+    let (out, ok) = match run {
+        Ok(r) => r,
+        Err(_) => {
+            eprintln!("leftovers: Antigravity CLI usage skipped: the CLI run failed or timed out");
+            return None;
+        }
+    };
+    if !ok {
+        eprintln!("leftovers: Antigravity CLI usage skipped: the CLI exited non-zero");
         return None;
     }
-    antigravity_cli_limits(&out).ok()
+    let Some(signed_in) = signed_in else {
+        eprintln!("leftovers: Antigravity CLI usage skipped: no \"authenticated successfully\" line in the CLI log");
+        return None;
+    };
+    if email.is_empty() {
+        eprintln!("leftovers: Antigravity CLI usage skipped: empty account email");
+        return None;
+    }
+    if !signed_in.eq_ignore_ascii_case(email) {
+        eprintln!("leftovers: Antigravity CLI usage skipped: the CLI is signed in to a different account");
+        return None;
+    }
+    match antigravity_cli_limits(&out) {
+        Ok(limits) => Some(limits),
+        Err(e) => {
+            eprintln!("leftovers: Antigravity CLI usage skipped: {}", diag(&e));
+            None
+        }
+    }
 }
 
 /// The account in the CLI log's last "OAuth: authenticated successfully as <email>" line.
@@ -802,7 +830,9 @@ fn antigravity_cli_limits(out: &str) -> Result<Vec<Value>, Err> {
                 "weekly" => base.clone(),
                 w => format!("{base} {w}"),
             };
-            let (_, shown) = antigravity_used(b.get("remaining_fraction"))?;
+            // A bucket without remaining_fraction is a changed format: error so the API is tried.
+            let (_, shown) = antigravity_used(b.get("remaining_fraction"))?
+                .ok_or_else(|| Err::Missing("remaining_fraction".into()))?;
             limits.push(json!({"name": name, "used": shown, "resets": ts(b.get("reset_time"))?}));
         }
     }
@@ -840,51 +870,68 @@ fn antigravity_api(d: &str) -> Fetch {
     let project = loaded.get("cloudaicompanionProject").filter(|p| truthy(p)).or(creds.get("project_id"));
     let models = call("fetchAvailableModels", json!({"project": project}))?;
     // The real Claude & GPT numbers (weekly + 5h) are only in the summary; it's optional.
-    let summary = call("retrieveUserQuotaSummary", json!({"project": project})).ok();
+    let summary = call("retrieveUserQuotaSummary", json!({"project": project}))
+        .and_then(|s| antigravity_summary(&s));
+    let summary = match summary {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("leftovers: Antigravity quota summary failed: {}", diag(&e));
+            vec![]
+        }
+    };
     let email = str_of(jwt(text(key(&login, "id_token")?)?)?.get("email"));
-    let limits = antigravity_limits(key(&models, "models")?)?;
-    let summary = summary.and_then(|s| antigravity_summary(&s).ok()).unwrap_or_default();
-    Ok((email, antigravity_merge(limits, summary), None))
+    let limits = antigravity_merge(antigravity_limits(key(&models, "models")?, now())?, summary);
+    if limits.is_empty() {
+        // An Ok with [] would wipe the cache and say "no active plan"; empty means no quota numbers came back.
+        return other("Antigravity sent no quota numbers");
+    }
+    Ok((email, limits, None))
 }
 
 /// A summary bar ("Claude & GPT", "Claude & GPT 5h") replaces the fetchAvailableModels bar of its group.
 fn antigravity_merge(mut limits: Vec<Value>, summary: Vec<Value>) -> Vec<Value> {
     limits.retain(|m| !summary.iter().any(|l| str_of(l.get("name")).starts_with(&str_of(m.get("name")))));
     limits.extend(summary);
+    // A summary bucket with no fraction still replaced its group's model bar above: that quota is unknown.
+    limits.retain(|l| l.get("unknown").is_none());
     limits
 }
 
-/// Like Python: an int fraction (or none, meaning none left) gives an int, a float one a rounded float.
-fn antigravity_used(fraction: Option<&Value>) -> Result<(f64, Value), Err> {
+/// Like Python: an int fraction gives an int used, a float one a rounded float. A missing fraction
+/// (or JSON null) is None: the quota is unknown, not "nothing left".
+fn antigravity_used(fraction: Option<&Value>) -> Result<Option<(f64, Value)>, Err> {
     Ok(match fraction {
-        None => (100.0, json!(100)),
+        None | Some(Value::Null) => None,
         Some(r) if r.is_i64() || r.is_u64() => {
             // saturate: a fraction outside 0..1 must not overflow i64 (the release build wraps)
             let u = 100i64.saturating_mul(1i64.saturating_sub(to_i64(r)));
-            (u as f64, json!(u))
+            Some((u as f64, json!(u)))
         }
         Some(r) => {
             let u = 100.0 * (1.0 - num(r)?);
-            (u, json!(round1(u)))
+            Some((u, json!(round1(u))))
         }
     })
 }
 
 /// Gemini and the other vendors' models (Claude, GPT-OSS) have separate quotas: one bar each, from the
 /// model with the least left.
-fn antigravity_limits(models: &Value) -> Result<Vec<Value>, Err> {
-    let mut groups: Vec<(&str, Value)> = vec![];
+fn antigravity_limits(models: &Value, now: f64) -> Result<Vec<Value>, Err> {
+    let mut groups: Vec<(&str, f64, Value)> = vec![];
     for (k, m) in models.as_object().into_iter().flatten() {
         let Some(q) = m.get("quotaInfo").filter(|q| truthy(q)) else { continue };
         if !m.get("displayName").is_some_and(truthy) {
             continue; // tab_*/chat_* are completion internals, not models you pick
         }
         let name = if k.starts_with("gemini") { "Gemini" } else { "Claude & GPT" };
-        let (used, shown) = antigravity_used(q.get("remainingFraction"))?;
+        // A model without remainingFraction has no known quota: skip it, don't read it as used up.
+        let Some((used, shown)) = antigravity_used(q.get("remainingFraction"))? else { continue };
+        let resets = ts(q.get("resetTime"))?;
+        // A model whose reset passed prints as refilled (refill_passed): compare what will be shown.
+        let used = if resets.is_some_and(|r| r <= now) { 0.0 } else { used };
         let slot = groups.iter().position(|g| g.0 == name);
-        // The comparison is against the stored (rounded) value, as in the Python.
-        if slot.is_none_or(|i| used > groups[i].1["used"].as_f64().unwrap_or(0.0)) {
-            let group = (name, json!({"name": name, "used": shown, "resets": ts(q.get("resetTime"))?}));
+        if slot.is_none_or(|i| used > groups[i].1) {
+            let group = (name, used, json!({"name": name, "used": shown, "resets": resets}));
             match slot {
                 Some(i) => groups[i] = group,
                 None => groups.push(group),
@@ -893,7 +940,7 @@ fn antigravity_limits(models: &Value) -> Result<Vec<Value>, Err> {
     }
     Ok(["Gemini", "Claude & GPT"]
         .iter()
-        .filter_map(|n| groups.iter().find(|g| g.0 == *n).map(|g| g.1.clone()))
+        .filter_map(|n| groups.iter().find(|g| g.0 == *n).map(|g| g.2.clone()))
         .collect())
 }
 
@@ -911,7 +958,12 @@ fn antigravity_summary(summary: &Value) -> Result<Vec<Value>, Err> {
                 "weekly" => base.to_string(),
                 w => format!("{base} {w}"),
             };
-            let (_, shown) = antigravity_used(b.get("remainingFraction"))?;
+            // A bucket without remainingFraction has no known quota: a marker, so antigravity_merge drops
+            // the group's model bar too instead of letting it stand in for the real quota.
+            let Some((_, shown)) = antigravity_used(b.get("remainingFraction"))? else {
+                limits.push(json!({"name": name, "unknown": true}));
+                continue;
+            };
             limits.push(json!({"name": name, "used": shown, "resets": ts(b.get("resetTime"))?}));
         }
     }
@@ -1390,6 +1442,17 @@ fn why(name: &str, e: &Err) -> String {
     }
 }
 
+/// For stderr diagnostics: the error kind only. Parser messages (num(), ts_str()) quote the reply's
+/// values, which can hold an email or token, so only key names and HTTP statuses get through.
+fn diag(e: &Err) -> String {
+    match e {
+        Err::Missing(k) => format!("no {k}"),
+        Err::Other(m) if m.starts_with("HTTP Error ") => m.clone(),
+        Err::Other(_) => "unexpected value in the reply".into(),
+        Err::NotFound => "not found".into(),
+    }
+}
+
 /// Migrate pre-rename cache keys ("Grok:<dir>" -> "Grok Build:<dir>").
 fn migrate_cache(cache: &mut Map<String, Value>) {
     let old_keys: Vec<String> = cache.keys().filter(|k| k.starts_with("Grok:")).cloned().collect();
@@ -1480,6 +1543,19 @@ fn cache_write(path: &str, cache: &Map<String, Value>) -> io::Result<()> {
     fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?
         .write_all(serde_json::to_string(cache)?.as_bytes())?;
     fs::rename(tmp, path)
+}
+
+/// Printed JSON only: a limit whose reset has passed reads as refilled (used 0), like main.qml does
+/// for the panel. The cache keeps the real numbers, so the next fetch can compare against them.
+fn refill_passed(limits: &mut Value, now: f64) {
+    for l in limits.as_array_mut().into_iter().flatten() {
+        if l.get("resets").and_then(Value::as_f64).is_some_and(|r| r <= now) {
+            if let Some(o) = l.as_object_mut() {
+                o.insert("used".into(), json!(0));
+                o.remove("value"); // a cached "$20.00/$20" value would contradict used 0
+            }
+        }
+    }
 }
 
 fn main() {
@@ -1573,6 +1649,9 @@ fn main() {
                     provider.insert("error".into(), why(name, &e).into());
                 }
             }
+            if let Some(limits) = provider.get_mut("limits") {
+                refill_passed(limits, now());
+            }
             result.push(Value::Object(provider));
         }
     }
@@ -1608,24 +1687,41 @@ mod tests {
             "claude-opus-4-6-thinking": {"displayName": "Claude Opus", "quotaInfo": {"remainingFraction": 0.75}},
             "tab_flash_lite_preview": {"quotaInfo": {"remainingFraction": 0}}
         });
-        // Python compares 100 == 100.0; here a missing fraction stays an int like in Python's JSON output.
+        // gemini-3-flash has no remainingFraction: it is skipped, not read as 100% used
         assert_eq!(
-            antigravity_limits(&models).unwrap(),
+            antigravity_limits(&models, 0.0).unwrap(),
             vec![
-                json!({"name": "Gemini", "used": 100, "resets": t("2026-11-09T22:29:34Z")}),
+                json!({"name": "Gemini", "used": 50.0, "resets": null}),
                 json!({"name": "Claude & GPT", "used": 25.0, "resets": null}),
             ]
         );
     }
 
     #[test]
+    fn antigravity_limits_missing_fraction_is_not_100() {
+        // regression: a quotaInfo with a resetTime but no remainingFraction produced a Gemini bar at
+        // used 100; now that model is skipped and only the Claude bar remains
+        let models = json!({
+            "gemini-3-flash": {"displayName": "Gemini 3 Flash", "quotaInfo": {"resetTime": "2026-12-09T19:57:51Z"}},
+            "claude-opus-4-6": {"displayName": "Claude Opus", "quotaInfo": {"remainingFraction": 0.5}}
+        });
+        assert_eq!(
+            antigravity_limits(&models, 0.0).unwrap(),
+            vec![json!({"name": "Claude & GPT", "used": 50.0, "resets": null})]
+        );
+        // a missing fraction (or JSON null) is unknown, not "nothing left"
+        assert_eq!(antigravity_used(None).unwrap(), None);
+        assert_eq!(antigravity_used(Some(&json!(null))).unwrap(), None);
+    }
+
+    #[test]
     fn antigravity_used_extreme_fractions() {
         // fractions outside 0..1 must saturate instead of overflowing i64 (Python's ints can't)
-        assert_eq!(antigravity_used(Some(&json!(0))).unwrap(), (100.0, json!(100)));
-        assert_eq!(antigravity_used(Some(&json!(1))).unwrap(), (0.0, json!(0)));
-        assert_eq!(antigravity_used(Some(&json!(9223372036854775807i64))).unwrap().1, json!(-9223372036854775808i64));
-        assert_eq!(antigravity_used(Some(&json!(-9223372036854775808i64))).unwrap().1, json!(9223372036854775807i64));
-        assert_eq!(antigravity_used(Some(&json!(18446744073709551615u64))).unwrap().1, json!(-9223372036854775808i64));
+        assert_eq!(antigravity_used(Some(&json!(0))).unwrap().unwrap(), (100.0, json!(100)));
+        assert_eq!(antigravity_used(Some(&json!(1))).unwrap().unwrap(), (0.0, json!(0)));
+        assert_eq!(antigravity_used(Some(&json!(9223372036854775807i64))).unwrap().unwrap().1, json!(-9223372036854775808i64));
+        assert_eq!(antigravity_used(Some(&json!(-9223372036854775808i64))).unwrap().unwrap().1, json!(9223372036854775807i64));
+        assert_eq!(antigravity_used(Some(&json!(18446744073709551615u64))).unwrap().unwrap().1, json!(-9223372036854775808i64));
     }
 
     #[test]
@@ -1655,7 +1751,7 @@ mod tests {
         let summary = json!({"groups": [{"displayName": "Claude and GPT models", "buckets": [
             {"window": "weekly", "remainingFraction": 0}
         ]}]});
-        assert_eq!(antigravity_merge(antigravity_limits(&models).unwrap(), antigravity_summary(&summary).unwrap()), vec![
+        assert_eq!(antigravity_merge(antigravity_limits(&models, 0.0).unwrap(), antigravity_summary(&summary).unwrap()), vec![
             json!({"name": "Gemini", "used": 20.0, "resets": null}),
             json!({"name": "Claude & GPT", "used": 100, "resets": null})
         ]);
@@ -2004,16 +2100,16 @@ mod tests {
             "gemini-3-flash": {"displayName": "Gemini 3 Flash", "quotaInfo": {"remainingFraction": 0.5}}
         });
         assert_eq!(
-            antigravity_limits(&models).unwrap(),
+            antigravity_limits(&models, 0.0).unwrap(),
             vec![json!({"name": "Gemini", "used": 50.0, "resets": null})]
         );
     }
 
     #[test]
     fn antigravity_summary_edge_shapes() {
-        // a group without a display name counts as Claude & GPT; a bucket without a fraction is used up
+        // a group without a display name counts as Claude & GPT; a bucket without a fraction is an "unknown" marker
         let summary = json!({"groups": [{"buckets": [{"window": "weekly"}]}]});
-        assert_eq!(antigravity_summary(&summary).unwrap(), vec![json!({"name": "Claude & GPT", "used": 100, "resets": null})]);
+        assert_eq!(antigravity_summary(&summary).unwrap(), vec![json!({"name": "Claude & GPT", "unknown": true})]);
         assert_eq!(antigravity_summary(&json!({})).unwrap(), Vec::<Value>::new());
         // a "Claude & GPT 5h"-only summary replaces the fetchAvailableModels bar of the same group
         let merged = antigravity_merge(
@@ -2077,6 +2173,65 @@ mod tests {
         assert_eq!(antigravity_group_name("Claude & GPT Models"), "Claude & GPT");
         assert_eq!(antigravity_group_name("Gemini"), "Gemini");
         assert_eq!(antigravity_group_name(""), "");
+    }
+
+    #[test]
+    fn antigravity_cli_limits_missing_fraction() {
+        // a bucket without remaining_fraction (or with null) is a changed format: error, so the
+        // caller falls back to the API instead of showing a wrong bar
+        let bucket = |f: &str| format!(
+            r#"{{"status":"SUCCESS","command":{{"data":{{"groups":[{{"name":"Gemini Models","buckets":[{{"window":"weekly",{f}"reset_time":"2026-12-09T19:57:51Z"}}]}}]}}}}}}"#
+        );
+        assert_eq!(
+            antigravity_cli_limits(&bucket(r#""remaining_fraction":0.5,"#)),
+            Ok(vec![json!({"name": "Gemini", "used": 50.0, "resets": t("2026-12-09T19:57:51Z")})])
+        );
+        assert_eq!(antigravity_cli_limits(&bucket("")), Err(Err::Missing("remaining_fraction".into())));
+        assert_eq!(antigravity_cli_limits(&bucket(r#""remaining_fraction":null,"#)), Err(Err::Missing("remaining_fraction".into())));
+    }
+
+    #[test]
+    fn antigravity_unknown_or_refilled_models() {
+        // a summary bucket with no fraction hides its group: the model bar is not the weekly quota
+        let models = json!({"claude-opus": {"displayName": "Claude Opus", "quotaInfo": {"remainingFraction": 1}}});
+        let summary = json!({"groups": [{"displayName": "Claude and GPT models", "buckets": [{"window": "weekly"}]}]});
+        assert_eq!(antigravity_merge(antigravity_limits(&models, 0.0).unwrap(), antigravity_summary(&summary).unwrap()), Vec::<Value>::new());
+        // a model whose reset passed (it prints as refilled) loses to one still in use
+        let now = utc(2026, 12, 10, 0, 0);
+        let models = json!({
+            "gemini-a": {"displayName": "A", "quotaInfo": {"remainingFraction": 0, "resetTime": "2026-12-09T19:57:51Z"}},
+            "gemini-b": {"displayName": "B", "quotaInfo": {"remainingFraction": 0.4, "resetTime": "2026-12-12T23:46:03Z"}}
+        });
+        assert_eq!(antigravity_limits(&models, now).unwrap(), vec![json!({"name": "Gemini", "used": 60.0, "resets": t("2026-12-12T23:46:03Z")})]);
+    }
+
+    #[test]
+    fn diag_hides_reply_values() {
+        // parser messages quote reply values (maybe an email): only the kind reaches stderr
+        assert_eq!(diag(&num(&json!({"email": "a@b.c"})).unwrap_err()), "unexpected value in the reply");
+        assert_eq!(diag(&Err::Other("HTTP Error 403: Forbidden".into())), "HTTP Error 403: Forbidden");
+        assert_eq!(diag(&Err::Missing("remaining_fraction".into())), "no remaining_fraction");
+    }
+
+    #[test]
+    fn refill_passed_zeroes_used_after_reset() {
+        // printed JSON only: a reset in the past reads as refilled; future and null resets stay
+        let now = utc(2026, 12, 10, 0, 0);
+        let past = t("2026-12-09T19:57:51Z");
+        let future = t("2026-12-17T19:57:51Z");
+        let mut limits = json!([
+            {"name": "Gemini", "used": 100, "resets": past},
+            {"name": "Claude & GPT", "used": 80, "resets": future},
+            {"name": "Daily", "used": 100, "resets": past, "value": "$0.00 left"},
+            {"name": "Credits", "used": 42, "resets": null, "value": "$3.00 left"}
+        ]);
+        refill_passed(&mut limits, now);
+        assert_eq!(limits, json!([
+            {"name": "Gemini", "used": 0, "resets": past},
+            {"name": "Claude & GPT", "used": 80, "resets": future},
+            {"name": "Daily", "used": 0, "resets": past},
+            {"name": "Credits", "used": 42, "resets": null, "value": "$3.00 left"}
+        ]));
     }
 
     #[test]
@@ -2260,8 +2415,8 @@ mod tests {
         // serde_json refuses to PARSE 1e999 ("number out of range"), so num() never sees an infinite
         // value; but finite extremes can still overflow the maths below. json!() maps non-finite
         // floats to null: no panic, and the printed JSON stays valid.
-        assert_eq!(antigravity_used(Some(&json!(1e308))).unwrap().1, json!(null)); // 100*(1-1e308) -> -inf
-        assert_eq!(antigravity_used(Some(&json!(-1e308))).unwrap().1, json!(null)); // 100*(1+1e308) -> inf
+        assert_eq!(antigravity_used(Some(&json!(1e308))).unwrap().unwrap().1, json!(null)); // 100*(1-1e308) -> -inf
+        assert_eq!(antigravity_used(Some(&json!(-1e308))).unwrap().unwrap().1, json!(null)); // 100*(1+1e308) -> inf
         assert!(round1(f64::NAN).is_nan()); // round1 passes NaN through; json!() turns it into null
         // openrouter: 100*spent/total overflows to inf -> null used, and "left" clamps to $0.00
         let limits = openrouter_limits(
