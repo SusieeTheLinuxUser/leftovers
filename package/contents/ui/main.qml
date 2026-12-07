@@ -10,6 +10,7 @@ import org.kde.notification
 import "order.js" as Order
 import "bestpick.js" as BestPick
 import "names.js" as Names
+import "pace.js" as Pace
 
 PlasmoidItem {
     id: root
@@ -42,6 +43,8 @@ PlasmoidItem {
     // `used` is not a number (no measurement, e.g. an unknown budget: 100 - null would read as 100%).
     readonly property var lowest: BestPick.lowest(all)
     readonly property real lowestLeft: lowest ? Math.max(0, 100 - lowest.used) : 0
+    // The pace marker on the panel's own bar (pace.js); null when the picked limit has no window.
+    readonly property var panelMarker: lowest ? Pace.marker(lowest.resets, lowest.window, now / 1000) : null
     // The provider with the most room right now (ranking rules in bestpick.js); null when nothing can be
     // ranked. A failed refresh keeps the last good rows on screen (with the ⚠ line), but they are not
     // fresh enough to recommend, so the line hides while `failure` is set.
@@ -185,7 +188,9 @@ PlasmoidItem {
     toolTipMainText: "Leftovers"
     toolTipSubText: failure || all.map(l => {
         const nm = Names.lookup(accountNames, l.provider, l.account)
-        return `${l.provider}${nm ? ` ${nm}` : ""}${root.reveal && l.account ? ` (${l.account})` : ""} ${l.name}: ${l.value || `${Math.round(Math.max(0, 100 - l.used))}% left`}`
+        const pc = Plasmoid.configuration.showPaceMarker ? Pace.state(l.used, l.resets, l.window, now / 1000) : null
+        const hint = pc === "under" ? " (under pace)" : pc === "over" ? " (over pace)" : ""
+        return `${l.provider}${nm ? ` ${nm}` : ""}${root.reveal && l.account ? ` (${l.account})` : ""} ${l.name}: ${l.value || `${Math.round(Math.max(0, 100 - l.used))}% left`}${hint}`
     }).join("\n")
 
     P5Support.DataSource {
@@ -245,6 +250,15 @@ PlasmoidItem {
                 height: parent.height
                 radius: parent.radius
                 color: root.lowest ? root.tint(root.lowest.provider) : Kirigami.Theme.highlightColor
+            }
+            // the pace marker on the panel bar, same scale as the fill (pace.js)
+            Rectangle {
+                visible: Plasmoid.configuration.showPaceMarker && root.panelMarker !== null
+                x: Math.max(0, Math.min(parent.width - width, parent.width * root.panelMarker - width / 2))
+                width: 2
+                height: parent.height
+                radius: 1
+                color: Kirigami.ColorUtils.brightnessForColor(Kirigami.Theme.textColor) === Kirigami.ColorUtils.Light ? "#ffffff" : "#000000"
             }
         }
     }
@@ -496,6 +510,9 @@ PlasmoidItem {
                             negativeFill: root.negativeFill
                             neutral: root.neutral
                             now: root.now
+                            showMarker: Plasmoid.configuration.showPaceMarker
+                            marker: Pace.marker(modelData.resets, modelData.window, root.now / 1000)
+                            pace: Pace.state(modelData.used, modelData.resets, modelData.window, root.now / 1000) || ""
                         }
                     }
                 }

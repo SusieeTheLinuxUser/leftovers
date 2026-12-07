@@ -40,14 +40,17 @@ widget's own config — **Clear all account names** in Configure… removes them
 
 The panel shows the limit closest to running out (single-model extras like Weekly Fable don't count there). It reads … until the first refresh finishes, and – when that refresh has nothing to count. Logins are only read, never refreshed: if one expires, the widget keeps the last known numbers and updates them after you next use that CLI.
 
+**Pace marker:** every bar that has a reset time also shows a thin line at the point where usage would sit if you spent it evenly across the window (the helper reports the window length as `window` where it knows it: Codex's windows, Claude Session/Weekly, Grok's Weekly, Antigravity's weekly quota, and "this month" money bars like Mistral's). If the fill has shrunk past the line you're going too fast — an ↑ hint (tooltip: "at this rate you run out before the reset"); if it hasn't reached the line yet you have spare room — a ↓ hint ("room left for the rest of the window"). The panel tooltip appends "(under pace)"/"(over pace)" per limit.
+
 Hide the providers you don't use in the widget's **Configure…** dialog; hidden ones aren't fetched at all.
 The same dialog lists the providers A–Z by default; the ↑ ↓ buttons reorder them and **Reset to A–Z** undoes it.
-It has four more settings:
+It has five more settings:
 
 - **Warn below** (default 30% left, or "never"): a bar under that turns red and gets a "!" next to its number.
 - **Notifications** (default on): when a limit you had (nearly) used up, 95% or more, refills, Plasma shows "Codex is back!" once.
 - **Best pick** (default on): a line at the top of the card names the provider with the most room right now — the lowest % used on its tightest limit. The ranking itself excludes cached rows (a failed refresh, errored providers, Codex's session-log fallback) and single-model extra limits like Weekly Fable (the panel excludes those only for its own pick); ties go to the limit that resets soonest. With several accounts on one provider, the line says which one (e.g. "2/3", or the account's
 custom name).
+- **Pace marker** (default on): the thin line and the ↑/↓ hint described above, on the card's bars and the panel's bar. Off = just the plain bars.
 - **Background** (default system theme): pure black or a custom color instead; text switches light or dark to stay readable.
 
 Offers with an end date (today: Mistral's free period) count down "N days left", in orange for the last 7 days.
