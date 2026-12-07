@@ -5,6 +5,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 ## Status
 
 - 0.11 (new since 0.10): "Best pick" line at the top of the card with a setting to hide it (#51); the Gemini/Antigravity stale-status fix (#50); the helper marks Codex session-log rows `stale` and keeps a null `used` null past a reset.
+- On dev after 0.11: custom account names — the `accountNames` config entry (a JSON object `{"provider|account": "Name"}`, keyed by the account string the helper returns), set on the card itself, shown in the best-pick line, the section header and the tooltip.
 
 ## Branches (since 2026-11-28)
 
@@ -25,11 +26,11 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 - `.github/workflows/build.yml`: clippy, tests, static musl build, then `leftovers-<version>.plasmoid` as the
   `plasmoid` artifact of every run (and a GitHub release asset on `v*` tags). That file is what goes to the KDE Store.
 - `package/contents/config/main.xml` + `package/contents/config/config.qml`: the settings (KConfigXT:
-  `hiddenProviders`, `providerOrder` (StringList, empty = A–Z), `warnLeft` Int default 30, `notifyRefills` Bool default true, `showBestPick` Bool default true, `background` String system/black/custom, `customBackground` Color) and the Configure… page list.
+  `hiddenProviders`, `providerOrder` (StringList, empty = A–Z), `warnLeft` Int default 30, `notifyRefills` Bool default true, `showBestPick` Bool default true, `accountNames` String default `{}` — a JSON object of `"provider|account"` to a custom name, local only, never sent to the helper, `background` String system/black/custom, `customBackground` Color) and the Configure… page list.
 - `package/contents/ui/configGeneral.qml`: one checkbox per provider (unticked ones are not fetched or shown) with ↑ ↓ buttons and "Reset to A–Z" that write `providerOrder`,
-  the "Warn below" spin box (0 = "never"), the refill-notification and best-pick checkboxes and the Background combo + color button. main.qml derives `bg`/`fg`/`dim` from them (card only; the panel label keeps the theme).
+  the "Warn below" spin box (0 = "never"), the refill-notification and best-pick checkboxes, the "Clear all account names" button (writes `accountNames` back to `{}`) and the Background combo + color button. main.qml derives `bg`/`fg`/`dim` from them (card only; the panel label keeps the theme).
 - `package/contents/ui/main.qml`: runs `bin/leftovers` every 5 min (shows a clear message if it can't run, or a "⚠ last refresh failed · last good one at HH:MM" line above the old bars), picks the lowest limit for the panel,
-  draws the card with one section per provider and ‹ › to flip accounts. At the top of the card (when `showBestPick` is on) a "Best pick: …" line names the provider with the most room right now, ranked by `bestpick.js`.
+  draws the card with one section per provider and ‹ › to flip accounts. At the top of the card (when `showBestPick` is on) a "Best pick: …" line names the provider with the most room right now, ranked by `bestpick.js`. A custom account name (names.js) replaces the "Provider k/n" part of that line, the section header's counter and is prefixed in the tooltip; click the account label or the pencil in a section header for an inline name field (Enter saves, empty removes, Escape cancels).
   The panel shows … until the first refresh finishes, then – when there is nothing to count (no account, or only `extra` limits or limits whose `used` is not a number — the panel's list/pick in `bestpick.js` skips both, and a passed reset never turns a null `used` into 0).
   `notifyRefills()` runs after each good parse: a limit key `provider|account|name` that was ≥95% used and is now
   ≤50% (or its `resets` passed) sends one KNotification (`org.kde.notification`, Plasma's generic
@@ -37,6 +38,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
   so the first load (and a plasmashell restart) never notifies; keys survive a fetch where the provider is missing. A row with `error` (cached numbers) only counts when its `resets` passed. Notifications use `autoDelete`.
 - `package/contents/ui/order.js`: `sorted(names, saved)` (saved names first, rest A–Z); main.qml sorts `groups` with it, the config page orders its rows. Test: `QT_QPA_PLATFORM=offscreen qml tests/order.qml` (add the logging vars from **Test**).
 - `package/contents/ui/bestpick.js`: `pick(providers, nowSecs)` ranks the "best pick" — per provider the tightest (highest-used) non-`extra` limit; `error`/`stale` rows (cached numbers / Codex's session-log fallback) and limits whose `used` is not a number (no measurement — the helper keeps null null even past a reset) are skipped first, and only then does a passed `resets` count as 0 used for numeric usage. The lowest tightest used wins, ties go to the soonest reset. It returns the winning row's index in `providers`, so main.qml's top line can name the account by position even when two rows share an email (hidden while a refresh failed). `allLimits(providers, nowMs)` builds the panel's flat row list (a passed reset counts as 0 used only for a numeric `used`; null stays null) and `lowest(all)` picks the panel's row, skipping `extra` and nonnumeric rows. Test: `qml tests/bestpick.qml` (same offscreen vars).
+- `package/contents/ui/names.js`: the custom account names — `parse`/`lookup`/`set` for the `accountNames` JSON string (key `provider|account`, the helper's `.account`; rows without one can't be named, an empty name removes) plus `bestPickLabel` (the best-pick line's name in place of "Provider k/n"). main.qml renders the section-header name via `lookup` as its own elided, width-bounded label with the "k/n" counter next to it; configGeneral.qml uses `parse` for the clear button, which writes `Plasmoid.configuration.accountNames` directly (the page deliberately declares no `cfg_accountNames`, so Apply can't write a stale value over a name saved on the card while the dialog was open). Test: `qml tests/names.qml` (same offscreen vars).
 - `package/contents/ui/Bar.qml`: one limit row (label, reset countdown, "N days left" for `ends`, % or `value`, bar).
   `low` (remaining < `warnLeft`) turns the bar and number `negativeTextColor` and adds " !".
   `daysLeft` = ceil((ends − now) / 1 day), shown in `neutralTextColor` (orange) when ≤ 7.
@@ -54,7 +56,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 - QML: `qmllint package/contents/ui/*.qml` must print nothing. To check QML logic without opening a window
   (the panel is the user's live one; never reload plasmashell), put it in a small `QtObject` file and run
   `QT_QPA_PLATFORM=offscreen QT_FORCE_STDERR_LOGGING=1 QT_LOGGING_RULES="*.debug=true;qt.*.debug=false" /usr/lib/qt6/bin/qml t.qml`
-  (without the logging vars, `console.log` prints nothing). The checked-in ones are `tests/order.qml` and `tests/bestpick.qml`.
+  (without the logging vars, `console.log` prints nothing). The checked-in ones are `tests/order.qml`, `tests/bestpick.qml` and `tests/names.qml`.
 - A plain `target/release/leftovers` hits the real accounts. Only the main agent may run it,
   never a subagent, and only with the emails stripped:
   `... | jq -c '.providers[] |= del(.account)'`

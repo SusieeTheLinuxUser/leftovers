@@ -31,6 +31,13 @@ show up without any extra config.
 Account emails are blurred until you click one. On the desktop, push the card into a screen corner or
 against an edge and it fills the gap and squares off those corners.
 
+**Naming accounts:** click the account label next to a provider's ‹ › arrows on the card (or the small
+pencil button) and type a name — "Claude Uni" instead of "1/2". Enter saves, an empty field removes the
+name again. A named account shows its name in the section header and in the "Best pick" line (e.g.
+"Best pick: Claude Uni · 84% left on Weekly") and in the tooltip; the email stays blurred. Single-account
+providers can be named too, and accounts without an account string can't be. Names live only in the
+widget's own config — **Clear all account names** in Configure… removes them all.
+
 The panel shows the limit closest to running out (single-model extras like Weekly Fable don't count there). It reads … until the first refresh finishes, and – when that refresh has nothing to count. Logins are only read, never refreshed: if one expires, the widget keeps the last known numbers and updates them after you next use that CLI.
 
 Hide the providers you don't use in the widget's **Configure…** dialog; hidden ones aren't fetched at all.
@@ -39,7 +46,8 @@ It has four more settings:
 
 - **Warn below** (default 30% left, or "never"): a bar under that turns red and gets a "!" next to its number.
 - **Notifications** (default on): when a limit you had (nearly) used up, 95% or more, refills, Plasma shows "Codex is back!" once.
-- **Best pick** (default on): a line at the top of the card names the provider with the most room right now — the lowest % used on its tightest limit. The ranking itself excludes cached rows (a failed refresh, errored providers, Codex's session-log fallback) and single-model extra limits like Weekly Fable (the panel excludes those only for its own pick); ties go to the limit that resets soonest. With several accounts on one provider, the line says which one (e.g. "2/3").
+- **Best pick** (default on): a line at the top of the card names the provider with the most room right now — the lowest % used on its tightest limit. The ranking itself excludes cached rows (a failed refresh, errored providers, Codex's session-log fallback) and single-model extra limits like Weekly Fable (the panel excludes those only for its own pick); ties go to the limit that resets soonest. With several accounts on one provider, the line says which one (e.g. "2/3", or the account's
+custom name).
 - **Background** (default system theme): pure black or a custom color instead; text switches light or dark to stay readable.
 
 Offers with an end date (today: Mistral's free period) count down "N days left", in orange for the last 7 days.
