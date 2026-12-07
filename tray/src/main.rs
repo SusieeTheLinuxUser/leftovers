@@ -454,10 +454,12 @@ fn panel(
     now: f64,
 ) {
     if failed {
-        ui.colored_label(
-            ui.visuals().error_fg_color,
-            "⚠ last refresh failed · showing the one before",
-        );
+        let text = if providers.is_empty() {
+            "⚠ last refresh failed" // nothing earlier to show either
+        } else {
+            "⚠ last refresh failed · showing the one before"
+        };
+        ui.colored_label(ui.visuals().error_fg_color, text);
     }
     let best = (!failed)
         .then(|| logic::best_pick_line(providers, &cfg.names, &cfg.order, now))
@@ -466,7 +468,7 @@ fn panel(
         ui.label(RichText::new(line).strong());
         ui.separator();
     }
-    if providers.is_empty() {
+    if providers.is_empty() && !failed {
         ui.label(if loaded {
             "No logins found. Sign in to a supported CLI first."
         } else {
@@ -812,8 +814,24 @@ impl eframe::App for App {
         let now = now();
         let ctx = ui.ctx().clone();
         let monitor = ctx.input(|i| i.viewport().monitor_size);
-        let max_h = monitor.map_or(800.0, |m| m.y * 0.8);
         let is_panel = matches!(self.view, View::Panel);
+        let cur_ppp = ctx.pixels_per_point();
+        // Where the popup goes. The anchor is in physical pixels: convert it with the scale of the
+        // monitor that holds the icon, not the one the hidden window last sat on. No click (a
+        // second launch, the demo): the primary monitor, whose origin is (0, 0).
+        let p = self.anchor.unwrap_or(egui::Pos2::ZERO);
+        let (target_scale, mrect) = monitor_at(app_frame, p, monitor, f64::from(cur_ppp));
+        let s = target_scale as f32;
+        // the work area (monitor minus taskbar), physical too: same scale
+        #[cfg(windows)]
+        let work = leftovers_tray::win::work_area(p.x as i32, p.y as i32)
+            .map(|(x, y, w, h)| (x as f32 / s, y as f32 / s, w as f32 / s, h as f32 / s));
+        #[cfg(not(windows))]
+        let work: Option<config::Rect> = None;
+        let mut max_h = monitor.map_or(800.0, |m| m.y * 0.8);
+        if let (true, Some((_, _, _, h))) = (is_panel, work.or(mrect)) {
+            max_h = max_h.min(h - 16.0); // place() keeps 8 points inside the work area
+        }
         let frame = if is_panel {
             egui::Frame::window(ui.style()).corner_radius(0.0)
         } else {
@@ -857,19 +875,6 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         }
         if is_panel {
-            let cur_ppp = ctx.pixels_per_point();
-            // the anchor is in physical pixels: convert it with the scale of the monitor that
-            // holds the icon, not the one the hidden window last sat on. No click (a second
-            // launch, the demo): the primary monitor, whose origin is (0, 0)
-            let p = self.anchor.unwrap_or(egui::Pos2::ZERO);
-            let (target_scale, mrect) = monitor_at(app_frame, p, monitor, f64::from(cur_ppp));
-            let s = target_scale as f32;
-            // the work area (monitor minus taskbar), physical too: same scale
-            #[cfg(windows)]
-            let work = leftovers_tray::win::work_area(p.x as i32, p.y as i32)
-                .map(|(x, y, w, h)| (x as f32 / s, y as f32 / s, w as f32 / s, h as f32 / s));
-            #[cfg(not(windows))]
-            let work: Option<config::Rect> = None;
             let click = match self.anchor {
                 Some(p) => egui::pos2(p.x / s, p.y / s),
                 // its bottom-right corner, inside the work area so the taskbar stays clear
