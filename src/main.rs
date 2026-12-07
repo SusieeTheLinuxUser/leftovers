@@ -547,7 +547,7 @@ fn claude(d: &str) -> Fetch {
     let file = read_json(&format!("{d}/.credentials.json"))?;
     let creds = key(&file, "claudeAiOauth")?;
     // The default dir keeps its account info next to it, CLAUDE_CONFIG_DIR ones keep it inside.
-    let info = if d == format!("{}/.claude", home()) { format!("{}/.claude.json", home()) } else { format!("{d}/.claude.json") };
+    let info = if d == normpath(&format!("{}/.claude", home())) { format!("{}/.claude.json", home()) } else { format!("{d}/.claude.json") };
     let email = read_json(&info)
         .ok()
         .and_then(|j| j.get("oauthAccount")?.get("emailAddress")?.as_str().map(String::from))
@@ -3181,6 +3181,16 @@ mod tests {
         let err = cmd_run("cmd", &["/C", "ping", "-n", "30", "127.0.0.1"], Duration::from_millis(400)).unwrap_err();
         assert_eq!(err, Err::Other("cmd timed out".into()));
         assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        // ...and the tree really died: no `ping` left holding the pipe (the reader thread is detached)
+        let ping_alive = || {
+            let (out, _) = cmd_stdout_status("tasklist", &["/FI", "IMAGENAME eq PING.EXE", "/NH"]).unwrap();
+            out.to_ascii_lowercase().contains("ping.exe")
+        };
+        let gone = Instant::now() + Duration::from_secs(3);
+        while ping_alive() && Instant::now() < gone {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!ping_alive(), "the grandchild survived the timeout");
     }
 
     #[test]
