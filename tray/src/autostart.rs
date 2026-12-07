@@ -92,11 +92,11 @@ mod tests {
     fn run_key_round_trip() {
         let name = format!("LeftoversTest{}", std::process::id()); // not the app's real value
         let exe = r"C:\Program Files\leftovers\leftovers-tray.exe";
-        let reg = reg_exe().expect("SystemRoot is set");
+        let reg_exe_path = reg_exe().expect("SystemRoot is set");
         assert!(!enabled(&name));
         assert!(set(&name, exe, true));
         assert!(enabled(&name));
-        let out = Command::new(&reg)
+        let out = Command::new(&reg_exe_path)
             .args(["query", RUN, "/v", &name])
             .output()
             .unwrap();

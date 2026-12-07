@@ -289,25 +289,25 @@ impl App {
         }
     }
 
-    /// Hide the window. Closing the pin tip in any way counts as "Got it".
+    /// Hide the window. Closing the pin tip in any way counts as "Got it" — unless saving the
+    /// dismissal fails (e.g. tray.json exists but can't be read): then the window stays on the
+    /// pin tip and shows the error, and the file is never overwritten with defaults.
     fn close(&mut self, ctx: &egui::Context) {
         if matches!(self.view, View::PinTip) {
-            // A tray.json that exists but can't be read/parsed must not be overwritten with
-            // defaults: stop before writing and record the error instead of discarding it.
-            match config::load_checked() {
-                Ok(mut cfg) => {
-                    cfg.pin_tip_dismissed = true;
-                    match config::save(&cfg) {
-                        Ok(()) => self.cfg = cfg,
-                        Err(e) => {
-                            self.save_error =
-                                Some(format!("Couldn't save {}: {e}", config::path().display()))
-                        }
-                    }
-                }
+            let dismissal = config::load_checked().and_then(|mut cfg| {
+                cfg.pin_tip_dismissed = true;
+                config::save(&cfg)
+                    .map(|()| cfg)
+                    .map_err(config::LoadError::Io)
+            });
+            match dismissal {
+                Ok(cfg) => self.cfg = cfg,
                 Err(e) => {
-                    self.save_error =
-                        Some(format!("Couldn't read {}: {e}", config::path().display()))
+                    self.save_error = Some(format!(
+                        "Couldn't save the pin-tip dismissal to {}: {e}",
+                        config::path().display()
+                    ));
+                    return; // keep the pin tip open so the error is visible
                 }
             }
         }
@@ -514,8 +514,12 @@ fn about(ui: &mut Ui) -> Option<Act> {
     act
 }
 
-fn pin_tip(ui: &mut Ui) -> Option<Act> {
+fn pin_tip(ui: &mut Ui, error: Option<&str>) -> Option<Act> {
     let mut act = None;
+    if let Some(e) = error {
+        ui.label(RichText::new(e).small().color(ui.visuals().error_fg_color));
+        ui.add_space(4.0);
+    }
     ui.label("Windows hides new tray icons under the ^ arrow.");
     ui.label(
         RichText::new("Drag the leftovers icon from ^ onto the taskbar to keep it visible.")
@@ -730,7 +734,7 @@ impl eframe::App for App {
                         }
                         View::Settings(d) => settings(ui, d, self.save_error.as_deref()),
                         View::About => about(ui),
-                        View::PinTip => pin_tip(ui),
+                        View::PinTip => pin_tip(ui, self.save_error.as_deref()),
                     }
                 });
         });

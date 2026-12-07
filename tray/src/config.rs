@@ -136,15 +136,19 @@ pub fn save(cfg: &Config) -> std::io::Result<()> {
     save_to(&path(), cfg)
 }
 
-/// Write the config to `path` via a unique sibling temp file (own pid, created exclusively, so
-/// two instances saving at once can't clobber each other's), renamed over `path` only on
-/// success; the temp file is removed when anything fails.
+/// Per-save sequence, so even two overlapping saves in one process get distinct temp files.
+static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Write the config to `path` via a unique sibling temp file (pid + sequence, created
+/// exclusively, so concurrent saves can't clobber each other's), renamed over `path` only on
+/// success; only the temp file this call created is removed when anything fails.
 pub fn save_to(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp_name = path.as_os_str().to_os_string();
-    tmp_name.push(format!(".tmp{}", std::process::id()));
+    tmp_name.push(format!(".tmp{}-{seq}", std::process::id()));
     let tmp = PathBuf::from(tmp_name);
     let written = std::fs::OpenOptions::new()
         .write(true)
