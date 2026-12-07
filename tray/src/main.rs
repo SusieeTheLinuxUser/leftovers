@@ -22,6 +22,9 @@ const RUN_NAME: &str = "Leftovers";
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))] // the menu items are tray-only
 enum Msg {
     Data(Vec<Value>),
+    /// 30 s timer: recompute the tooltip from the stored rows (its countdown moves on), even
+    /// while the popup is hidden. No provider request.
+    Tick,
     /// Show or hide the popup; the click position in physical pixels, when there is one.
     Toggle(Option<(f64, f64)>),
     Settings,
@@ -139,9 +142,22 @@ fn refresher(tx: Sender<Msg>, wake: Receiver<()>, ctx: egui::Context) {
             });
         }
         ctx.request_repaint();
-        let every = Duration::from_secs(cfg.refresh_minutes * 60);
-        if let Err(mpsc::RecvTimeoutError::Disconnected) = wake.recv_timeout(every) {
-            return;
+        let deadline = Instant::now() + Duration::from_secs(cfg.refresh_minutes * 60);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break; // time for the next fetch
+            }
+            match wake.recv_timeout(remaining.min(Duration::from_secs(30))) {
+                Ok(()) => break, // Refresh now / settings saved: fetch at once
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if tx.send(Msg::Tick).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
         }
     }
 }
@@ -249,13 +265,41 @@ impl App {
         self.set_visible(ctx, true);
     }
 
+    /// The tray tooltip from the stored rows, recomputed with the current time. Called on new
+    /// data and on the 30 s tick, so its "resets in …" countdown moves on even while hidden.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn refresh_tooltip(&self) {
+        if let Some(t) = &self.tray {
+            t.set_tooltip(&config::tooltip(logic::best_pick_line(
+                &self.providers,
+                &self.cfg.names,
+                &self.cfg.order,
+                now(),
+            )));
+        }
+    }
+
     /// Hide the window. Closing the pin tip in any way counts as "Got it".
     fn close(&mut self, ctx: &egui::Context) {
         if matches!(self.view, View::PinTip) {
-            let mut cfg = config::load();
-            cfg.pin_tip_dismissed = true;
-            let _ = config::save(&cfg);
-            self.cfg = cfg;
+            // A tray.json that exists but can't be read/parsed must not be overwritten with
+            // defaults: stop before writing and record the error instead of discarding it.
+            match config::load_checked() {
+                Ok(mut cfg) => {
+                    cfg.pin_tip_dismissed = true;
+                    match config::save(&cfg) {
+                        Ok(()) => self.cfg = cfg,
+                        Err(e) => {
+                            self.save_error =
+                                Some(format!("Couldn't save {}: {e}", config::path().display()))
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.save_error =
+                        Some(format!("Couldn't read {}: {e}", config::path().display()))
+                }
+            }
         }
         self.set_visible(ctx, false);
     }
@@ -266,11 +310,24 @@ impl App {
         let View::Settings(d) = &self.view else {
             return;
         };
-        let cfg = d.apply(&config::load());
+        let cfg = match config::load_checked() {
+            Ok(base) => d.apply(&base),
+            Err(e) => {
+                // the file exists but is broken: refuse to replace it with defaults
+                self.save_error = Some(format!("Couldn't read {}: {e}", config::path().display()));
+                return;
+            }
+        };
         match config::save(&cfg) {
             Ok(()) => {
                 self.cfg = cfg;
-                let _ = self.wake.send(());
+                // a fetch that was in flight with the old hidden list must not restore
+                // hidden providers to the popup or the tooltip
+                self.providers =
+                    logic::shown(&std::mem::take(&mut self.providers), &self.cfg.hidden);
+                #[cfg(any(windows, target_os = "macos"))]
+                self.refresh_tooltip();
+                let _ = self.wake.send(()); // newly shown providers get fetched at once
                 self.close(ctx);
             }
             Err(e) => {
@@ -483,10 +540,13 @@ fn bar(ui: &mut Ui, l: &Value, tickets: i64, tint: Color32, now: f64) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(l["name"].as_str().unwrap_or("")).color(v.weak_text_color()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // A numeric bar whose reset has passed is full again: drop the stale saved value
+            // (e.g. "$0.00 left") and show the percentage, same decision as the fill above.
+            let reset_passed = resets.is_some() && secs <= 0.0;
             let value = match l["value"].as_str().filter(|s| !s.is_empty()) {
-                Some(s) => s.to_string(),
-                None if remaining <= 0.0 => "empty".into(),
-                None => format!("{}%", (remaining + 0.5).floor()),
+                Some(s) if !(l["used"].as_f64().is_some() && reset_passed) => s.to_string(),
+                _ if remaining <= 0.0 => "empty".into(),
+                _ => format!("{}%", (remaining + 0.5).floor()),
             };
             let value = if low { format!("{value} !") } else { value };
             ui.label(RichText::new(value).strong().color(if low {
@@ -572,18 +632,17 @@ impl eframe::App for App {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Data(providers) => {
-                    self.providers = providers;
-                    self.loaded = true;
                     self.cfg = config::load();
+                    // filter against the current hidden list: a fetch started before a
+                    // settings change must not bring hidden providers back
+                    self.providers = logic::shown(&providers, &self.cfg.hidden);
+                    self.loaded = true;
                     #[cfg(any(windows, target_os = "macos"))]
-                    if let Some(t) = &self.tray {
-                        t.set_tooltip(&config::tooltip(logic::best_pick_line(
-                            &self.providers,
-                            &self.cfg.names,
-                            &self.cfg.order,
-                            now(),
-                        )));
-                    }
+                    self.refresh_tooltip();
+                }
+                Msg::Tick => {
+                    #[cfg(any(windows, target_os = "macos"))]
+                    self.refresh_tooltip();
                 }
                 // A tray click while a dialog is open just brings the dialog back to the front.
                 Msg::Toggle(_) if self.visible && !matches!(self.view, View::Panel) => {

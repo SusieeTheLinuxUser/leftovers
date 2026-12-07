@@ -2,7 +2,7 @@
 name = "leftovers-tray"
 version = "0.1.0-alpha.1"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.95"  # eframe 0.38's minimum; the helper alone still builds on 1.89
 description = "Tray app for leftovers on Windows: the Plasma widget's bars, pace marker and best pick"
 license = "MIT"
 

@@ -95,20 +95,72 @@ pub fn load_from(path: &std::path::Path) -> Config {
     }
 }
 
+/// Why `load_checked_from` failed: the file exists but can't be used. A missing file is not an
+/// error (it loads as defaults) — but an existing one must never be replaced by defaults, so
+/// the write paths check with this first.
+#[derive(Debug)]
+pub enum LoadError {
+    Io(std::io::Error),
+    NotJson(serde_json::Error),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Io(e) => write!(f, "can't read it: {e}"),
+            LoadError::NotJson(e) => write!(f, "not JSON: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+/// Like `load`, but reports an existing file that can't be read or isn't JSON at all. Only a
+/// missing file yields `Ok(Config::default())`; field-level quirks still parse tolerantly.
+pub fn load_checked() -> Result<Config, LoadError> {
+    load_checked_from(&path())
+}
+
+pub fn load_checked_from(path: &std::path::Path) -> Result<Config, LoadError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(_) => Ok(parse(&text)),
+            Err(e) => Err(LoadError::NotJson(e)),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e) => Err(LoadError::Io(e)),
+    }
+}
+
 pub fn save(cfg: &Config) -> std::io::Result<()> {
     save_to(&path(), cfg)
 }
 
-/// Write the config to `path` via a sibling `.tmp` file, creating parent directories as needed.
+/// Write the config to `path` via a unique sibling temp file (own pid, created exclusively, so
+/// two instances saving at once can't clobber each other's), renamed over `path` only on
+/// success; the temp file is removed when anything fails.
 pub fn save_to(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let mut tmp_name = path.as_os_str().to_os_string();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(".tmp{}", std::process::id()));
     let tmp = PathBuf::from(tmp_name);
-    std::fs::write(&tmp, to_json(cfg))?;
-    std::fs::rename(tmp, path)
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(to_json(cfg).as_bytes())
+        });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// The tray tooltip: the best-pick line, cut to the 127 UTF-16 code units a Windows tooltip
@@ -133,10 +185,11 @@ pub fn tooltip(line: Option<String>) -> String {
     out
 }
 
-/// Top-left corner for the popup, in points: centred on the click and above it (taskbar at the
-/// bottom), or below it when there's no room above. `monitor` is the clicked monitor's rect
-/// (x, y, w, h) in screen points — monitors left of the primary sit at negative x — and the
-/// popup is kept 8 points inside it; a click outside every monitor is left unclamped.
+/// Top-left corner for the popup, in points: centred on the click, above it when there's room on
+/// its monitor (taskbar at the bottom), below it otherwise. `monitor` is the clicked monitor's
+/// rect (x, y, w, h) in screen points — monitors left of or above the primary sit at negative
+/// coordinates — and the popup is kept 8 points inside that rect; a click outside every monitor
+/// is left unclamped.
 pub fn place(
     click: (f32, f32),
     size: (f32, f32),
@@ -144,16 +197,16 @@ pub fn place(
 ) -> (f32, f32) {
     let (w, h) = size;
     let mut x = click.0 - w / 2.0;
-    if let Some((mx, _, mw, _)) =
-        monitor.filter(|(mx, _, mw, _)| click.0 >= *mx && click.0 <= mx + mw)
-    {
+    let mut y = click.1 - h - 12.0; // above the click
+    if let Some((mx, my, mw, mh)) = monitor.filter(|(mx, my, mw, mh)| {
+        click.0 >= *mx && click.0 <= mx + mw && click.1 >= *my && click.1 <= my + mh
+    }) {
+        if click.1 - my <= h + 20.0 {
+            y = click.1 + 12.0; // no room above on this monitor: below the click
+        }
         x = x.clamp(mx + 8.0, (mx + mw - w - 8.0).max(mx + 8.0));
+        y = y.clamp(my + 8.0, (my + mh - h - 8.0).max(my + 8.0));
     }
-    let y = if click.1 > h + 20.0 {
-        click.1 - h - 12.0
-    } else {
-        click.1 + 12.0
-    };
     (x, y)
 }
 
@@ -242,9 +295,42 @@ mod tests {
         assert_eq!(load_from(&file), c);
         let saved = std::fs::read_to_string(&file).expect("file written");
         assert_eq!(saved, to_json(&c));
-        assert!(!dir.join("a/b/tray.json.tmp").exists(), "no .tmp left");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.join("a/b"))
+            .expect("dir readable")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no .tmp* left: {leftovers:?}");
         let missing = dir.join("a/b/missing.json");
         assert_eq!(load_from(&missing), Config::default());
+        std::fs::remove_dir_all(&dir).expect("temp dir removed");
+    }
+
+    #[test]
+    fn load_checked_distinguishes_missing_from_broken() {
+        let dir = std::env::temp_dir().join(format!("leftovers-tray-check-{}", std::process::id()));
+        let file = dir.join("tray.json");
+        // missing: defaults, no error
+        assert_eq!(
+            load_checked_from(&file).expect("missing is ok"),
+            Config::default()
+        );
+        // valid JSON with a wrong-typed field: still fine, parsed tolerantly
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, r#"{"hidden": [1, "Kiro"]}"#).unwrap();
+        assert_eq!(
+            load_checked_from(&file).expect("json is ok").hidden,
+            vec!["Kiro"]
+        );
+        // exists but not JSON: an error, so a save must not overwrite it with defaults
+        std::fs::write(&file, "not json").unwrap();
+        assert!(matches!(
+            load_checked_from(&file),
+            Err(LoadError::NotJson(_))
+        ));
+        // exists but not UTF-8: also an error
+        std::fs::write(&file, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(matches!(load_checked_from(&file), Err(LoadError::Io(_))));
         std::fs::remove_dir_all(&dir).expect("temp dir removed");
     }
 
@@ -323,6 +409,25 @@ mod tests {
                 Some((-1920.0, 0.0, 1920.0, 1080.0))
             ),
             (-1912.0, 748.0)
+        );
+        // a monitor above the primary (y from -1080): the bottom-taskbar click is measured
+        // against its y-origin, so the popup opens above the click and stays on that monitor
+        assert_eq!(
+            place(
+                (500.0, -20.0),
+                (360.0, 300.0),
+                Some((0.0, -1080.0, 1920.0, 1080.0))
+            ),
+            (320.0, -332.0)
+        );
+        // top taskbar on that upper monitor: no room above there, so below the click
+        assert_eq!(
+            place(
+                (500.0, -1070.0),
+                (360.0, 300.0),
+                Some((0.0, -1080.0, 1920.0, 1080.0))
+            ),
+            (320.0, -1058.0)
         );
     }
 }
