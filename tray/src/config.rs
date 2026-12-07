@@ -141,29 +141,35 @@ static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// Write the config to `path` via a unique sibling temp file (pid + sequence, created
 /// exclusively, so concurrent saves can't clobber each other's), renamed over `path` only on
-/// success; only the temp file this call created is removed when anything fails.
+/// success. Only a temp file this call created is ever removed: when `create_new` fails because
+/// the file already exists (e.g. a crashed run whose pid got reused), that foreign file is left
+/// alone and the save just fails.
 pub fn save_to(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
+    let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    save_to_seq(path, cfg, seq)
+}
+
+/// The save with an explicit sequence number (tests pass one that can't collide with the counter).
+fn save_to_seq(path: &std::path::Path, cfg: &Config, seq: u64) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp_name = path.as_os_str().to_os_string();
     tmp_name.push(format!(".tmp{}-{seq}", std::process::id()));
     let tmp = PathBuf::from(tmp_name);
-    let written = std::fs::OpenOptions::new()
+    let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&tmp)
-        .and_then(|mut f| {
-            use std::io::Write;
-            f.write_all(to_json(cfg).as_bytes())
-        });
+        .open(&tmp)?; // Err here: the file is not ours, so don't remove it
+    use std::io::Write;
+    let written = f.write_all(to_json(cfg).as_bytes());
+    drop(f);
     if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&tmp); // we created it: clean up
         return Err(e);
     }
     std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&tmp); // we created it: clean up
     })
 }
 
@@ -328,6 +334,30 @@ mod tests {
         let missing = dir.join("a/b/missing.json");
         assert_eq!(load_from(&missing), Config::default());
         std::fs::remove_dir_all(&dir).expect("temp dir removed");
+    }
+
+    #[test]
+    fn save_to_leaves_a_foreign_tmp_file_alone() {
+        let dir =
+            std::env::temp_dir().join(format!("leftovers-tray-foreign-{}", std::process::id()));
+        let file = dir.join("tray.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        let seq = u64::MAX; // the per-process counter never reaches this in a test run
+        let mut tmp_name = file.as_os_str().to_os_string();
+        tmp_name.push(format!(".tmp{}-{seq}", std::process::id()));
+        let tmp = PathBuf::from(tmp_name);
+        std::fs::write(&tmp, "not ours").unwrap();
+        assert!(
+            save_to_seq(&file, &Config::default(), seq).is_err(),
+            "the save fails when its tmp file already exists"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&tmp).unwrap(),
+            "not ours",
+            "a temp file this call didn't create is not removed"
+        );
+        assert!(!file.exists(), "the config file is untouched");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
