@@ -55,3 +55,38 @@ jobs:
             HOME="$d" USERPROFILE="$d" VIBE_TEST_DISABLE_KEYRING=1 target/release/leftovers.exe)
           echo "$out"
           test "$out" = '{"providers":[]}'
+      # The tray app on made-up numbers (no logins on CI): it must start, open its popup and stay up.
+      # The screenshot is the run's `tray-popup` artifact, the only look at the UI on real Windows.
+      - name: Tray popup screenshot
+        shell: pwsh
+        run: |
+          $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          $demo = @{ providers = @(
+            @{ name = "Claude"; account = "a@example.com"; tickets = 1; limits = @(
+              @{ name = "Session"; used = 35; resets = $now + 3 * 3600; window = 18000 },
+              @{ name = "Weekly"; used = 20; resets = $now + 2 * 86400; window = 604800 }) },
+            @{ name = "Claude"; account = "b@example.com"; limits = @(
+              @{ name = "Weekly"; used = 80; resets = $now + 5 * 86400; window = 604800 }) },
+            @{ name = "Codex"; account = "c@example.com"; error = "429 Too Many Requests"; limits = @(
+              @{ name = "Weekly"; used = 90; resets = $now + 86400; window = 604800 }) },
+            @{ name = "Mistral"; account = "d@example.com"; limits = @(
+              @{ name = "Vibe"; used = 11; value = "€28.95/€255"; resets = $now + 20 * 86400; window = 2592000 },
+              @{ name = "Le Chat Pro"; used = 0; value = "free until Dec 23"; ends = $now + 16 * 86400; extra = $true }) },
+            @{ name = "OpenRouter"; account = ""; limits = @(@{ name = "Credits left"; used = 40; value = "`$12.00" }) }
+          ) } | ConvertTo-Json -Depth 6
+          Set-Content demo.json $demo -Encoding utf8NoBOM
+          $env:LEFTOVERS_TRAY_DEMO = "$PWD\demo.json"
+          $p = Start-Process target\release\leftovers-tray.exe -PassThru
+          Start-Sleep 20
+          if ($p.HasExited) { throw "leftovers-tray exited early with code $($p.ExitCode)" }
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("$PWD\popup.png")
+          Stop-Process $p
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: tray-popup
+          path: popup.png
