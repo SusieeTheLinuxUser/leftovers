@@ -59,7 +59,8 @@ PlasmoidItem {
         const row = best.index < providers.length ? providers[best.index] : null
         const k = g && row ? g.accounts.indexOf(row) + 1 : 0
         const who = Names.bestPickLabel(accountNames, best, k, n)
-        return `Best pick: ${who} · ${Math.round(Math.max(0, 100 - best.used))}% left on ${best.name}`
+        const when = best.resets && best.resets > now / 1000 ? ` · resets in ${BestPick.fmt(best.resets - now / 1000)}` : ""
+        return `Best pick: ${who} · ${Math.round(Math.max(0, 100 - best.used))}% left on ${best.name}${when}`
     }
     // Custom account names (names.js): {"provider|account": "Name"}, local config only.
     readonly property var accountNames: Names.parse(Plasmoid.configuration.accountNames)

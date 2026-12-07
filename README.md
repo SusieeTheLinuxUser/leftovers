@@ -48,8 +48,7 @@ It has five more settings:
 
 - **Warn below** (default 30% left, or "never"): a bar under that turns red and gets a "!" next to its number.
 - **Notifications** (default on): when a limit you had (nearly) used up, 95% or more, refills, Plasma shows "Codex is back!" once.
-- **Best pick** (default on): a line at the top of the card names the provider with the most room right now — the lowest % used on its tightest limit. The ranking itself excludes cached rows (a failed refresh, errored providers, Codex's session-log fallback) and single-model extra limits like Weekly Fable (the panel excludes those only for its own pick); ties go to the limit that resets soonest. With several accounts on one provider, the line says which one (e.g. "2/3", or the account's
-custom name).
+- **Best pick** (default on): a line at the top of the card names the provider to spend right now, "use it or lose it" style — among providers with at least 10% left on their tightest limit, the one whose spare room runs out soonest wins (% left ÷ hours until the reset, highest first). Credits (no reset) score 0 and only win when nothing resetting qualifies; if nothing has 10% left, the lowest % used wins as before. The ranking excludes cached rows (a failed refresh, errored providers, Codex's session-log fallback) and single-model extra limits like Weekly Fable (the panel excludes those only for its own pick). The line shows when the room resets, e.g. "Best pick: Claude Uni · 84% left on Weekly · resets in 2d 3h"; with several accounts on one provider it says which one (e.g. "2/3", or the account's custom name).
 - **Pace marker** (default on): the thin line and the ↑/↓ hint described above, on the card's bars and the panel's bar. Off = just the plain bars.
 - **Background** (default system theme): pure black or a custom color instead; text switches light or dark to stay readable.
 
