@@ -664,12 +664,15 @@ fn codex_log_line(line: &str) -> Result<Option<Vec<Value>>, Err> {
         // A null (or other non-number) used_percent must not become a bar (the widget would show
         // 100% left), nor drop that window's bar: skip the whole line so the scan reaches an older one.
         let Some(used) = obj.get("used_percent").filter(|u| u.is_number()) else { return Ok(None) };
+        // window_minutes x 60 can overflow on a corrupt entry: skip the whole line (like a
+        // malformed one) instead of wrapping into a bogus window, so the scan reaches an older one.
+        let Some(window) = to_i64(minutes).checked_mul(60) else { return Ok(None) };
         let mut l = json!({
             "name": window_name(to_i64(minutes)),
             "used": used,
             "resets": obj.get("resets_at").unwrap_or(&Value::Null),
         });
-        l["window"] = json!(to_i64(minutes) * 60); // window_minutes is the window length in minutes
+        l["window"] = json!(window); // window_minutes is the window length in minutes
         out.push(l);
     }
     Ok(Some(out).filter(|o| !o.is_empty()))
@@ -2250,6 +2253,22 @@ mod tests {
         assert_eq!(codex_log_line("not json with \"rate_limits\""), Ok(None));
         assert_eq!(codex_logs("/nonexistent-leftovers-test").unwrap(), None);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn codex_log_line_window_overflow() {
+        // a corrupt window_minutes must not overflow (wrap in a release build) into a bogus window:
+        // the line is skipped like any malformed one, so the scan reaches an older line
+        let huge = r#"{"payload":{"rate_limits":{"primary":{"window_minutes":9223372036854775807,"used_percent":10,"resets_at":1}}}}"#;
+        assert_eq!(codex_log_line(huge), Ok(None));
+        let min = r#"{"payload":{"rate_limits":{"primary":{"window_minutes":-9223372036854775808,"used_percent":10}}}}"#;
+        assert_eq!(codex_log_line(min), Ok(None));
+        // a sane window still parses, with window = minutes x 60
+        let ok = r#"{"payload":{"rate_limits":{"primary":{"window_minutes":300,"used_percent":10,"resets_at":1}}}}"#;
+        assert_eq!(
+            codex_log_line(ok).unwrap().unwrap(),
+            vec![json!({"name": "Session", "used": 10, "resets": 1, "window": 18000})]
+        );
     }
 
     #[test]

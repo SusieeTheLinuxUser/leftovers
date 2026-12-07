@@ -31,6 +31,10 @@ ColumnLayout {
     readonly property int daysLeft: ends ? Math.ceil((ends - now / 1000) / 86400) : 0
     // White on a dark card, dark on a light one: the line follows the text color's brightness.
     readonly property color markerColor: Kirigami.ColorUtils.brightnessForColor(fg) === Kirigami.ColorUtils.Light ? "#ffffff" : "#000000"
+    // The 1px outline around it, in the opposite tone: on a pure black card Codex's fill is white
+    // too, so the core alone would vanish inside the fill — the outline keeps the line visible
+    // over both the fill and the track.
+    readonly property color markerOutline: Kirigami.ColorUtils.brightnessForColor(fg) === Kirigami.ColorUtils.Light ? "#000000" : "#ffffff"
 
     spacing: 2
 
@@ -103,15 +107,23 @@ ColumnLayout {
             Behavior on width { NumberAnimation { duration: 400; easing.type: Easing.OutCubic } }
         }
 
-        // The pace marker: a thin line at the even-pace point. It lives inside the bar, below the
-        // label row, so it never covers the text. Clamped so it stays inside at the edges.
+        // The pace marker: a 2px line at the even-pace point with a 1px contrasting outline, so it
+        // reads over both the fill and the track. It lives inside the bar, below the label row,
+        // so it never covers the text. Clamped so it stays inside at the edges.
         Rectangle {
             visible: bar.showMarker && bar.marker !== null
             x: Math.max(0, Math.min(parent.width - width, parent.width * bar.marker - width / 2))
-            width: 2
+            width: 4
             height: parent.height
             radius: 1
-            color: bar.markerColor
+            color: bar.markerOutline
+            Rectangle {
+                anchors.centerIn: parent
+                width: 2
+                height: parent.height
+                radius: 1
+                color: bar.markerColor
+            }
         }
     }
 }

@@ -23,15 +23,20 @@ QtObject {
         eq(Pace.state(53, 1100, 100, 1050), "on", "middle: margin edge 53 is on pace")
         eq(Pace.state(46, 1100, 100, 1050), "under", "middle: 46 used under pace")
         eq(Pace.state(54, 1100, 100, 1050), "over", "middle: 54 used over pace")
-        // end of the window: now = 1100 -> elapsed 1
-        eq(Pace.elapsed(1100, 100, 1100), 1, "end: elapsed 1")
-        eq(Pace.marker(1100, 100, 1100), 0, "end: marker at the left edge (an empty bar is 0% left)")
-        eq(Pace.state(100, 1100, 100, 1100), "on", "end: 100 used on pace")
-        eq(Pace.state(96, 1100, 100, 1100), "under", "end: 96 used under pace")
-        // past the reset: clamped to elapsed 1 (the fresh window reads as all room left)
-        eq(Pace.elapsed(1100, 100, 1200), 1, "past reset: elapsed clamped to 1")
-        eq(Pace.marker(1100, 100, 1200), 0, "past reset: marker at the left edge")
-        eq(Pace.state(0, 1100, 100, 1200), "under", "past reset: 0 used is under pace (room for the new window)")
+        // near the end of the window: now = 1075 -> elapsed 0.75
+        eq(Pace.elapsed(1100, 100, 1075), 0.75, "near end: elapsed 0.75")
+        eq(Pace.marker(1100, 100, 1075), 0.25, "near end: marker at a quarter width")
+        eq(Pace.state(75, 1100, 100, 1075), "on", "near end: 75 used on pace")
+        eq(Pace.state(71, 1100, 100, 1075), "under", "near end: 71 used under pace")
+        eq(Pace.state(79, 1100, 100, 1075), "over", "near end: 79 used over pace")
+        // at or past the reset the window is over (stale numbers until the next fetch, the bar
+        // shows a full fresh window): no marker and no hint are drawn for the finished one
+        eq(Pace.elapsed(1100, 100, 1100), null, "at the reset: elapsed null")
+        eq(Pace.marker(1100, 100, 1100), null, "at the reset: no marker")
+        eq(Pace.state(100, 1100, 100, 1100), null, "at the reset: no state")
+        eq(Pace.elapsed(1100, 100, 1200), null, "past reset: elapsed null")
+        eq(Pace.marker(1100, 100, 1200), null, "past reset: no marker")
+        eq(Pace.state(0, 1100, 100, 1200), null, "past reset: no state")
         // a reset further out than the window (clock skew): clamped to elapsed 0
         eq(Pace.elapsed(1100, 100, 900), 0, "reset beyond the window: elapsed clamped to 0")
         eq(Pace.marker(1100, 100, 900), 1, "reset beyond the window: marker at the right edge")

@@ -45,6 +45,10 @@ PlasmoidItem {
     readonly property real lowestLeft: lowest ? Math.max(0, 100 - lowest.used) : 0
     // The pace marker on the panel's own bar (pace.js); null when the picked limit has no window.
     readonly property var panelMarker: lowest ? Pace.marker(lowest.resets, lowest.window, now / 1000) : null
+    // Two-tone like Bar.qml's: the core follows the theme's text color, the outline is the opposite
+    // tone, so the line stays visible over both the fill and the track.
+    readonly property color panelMarkerColor: Kirigami.ColorUtils.brightnessForColor(Kirigami.Theme.textColor) === Kirigami.ColorUtils.Light ? "#ffffff" : "#000000"
+    readonly property color panelMarkerOutline: Kirigami.ColorUtils.brightnessForColor(Kirigami.Theme.textColor) === Kirigami.ColorUtils.Light ? "#000000" : "#ffffff"
     // The provider with the most room right now (ranking rules in bestpick.js); null when nothing can be
     // ranked. A failed refresh keeps the last good rows on screen (with the ⚠ line), but they are not
     // fresh enough to recommend, so the line hides while `failure` is set.
@@ -252,14 +256,21 @@ PlasmoidItem {
                 radius: parent.radius
                 color: root.lowest ? root.tint(root.lowest.provider) : Kirigami.Theme.highlightColor
             }
-            // the pace marker on the panel bar, same scale as the fill (pace.js)
+            // the pace marker on the panel bar, same scale as the fill (pace.js): 2px core + 1px outline
             Rectangle {
                 visible: Plasmoid.configuration.showPaceMarker && root.panelMarker !== null
                 x: Math.max(0, Math.min(parent.width - width, parent.width * root.panelMarker - width / 2))
-                width: 2
+                width: 4
                 height: parent.height
                 radius: 1
-                color: Kirigami.ColorUtils.brightnessForColor(Kirigami.Theme.textColor) === Kirigami.ColorUtils.Light ? "#ffffff" : "#000000"
+                color: root.panelMarkerOutline
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 2
+                    height: parent.height
+                    radius: 1
+                    color: root.panelMarkerColor
+                }
             }
         }
     }
