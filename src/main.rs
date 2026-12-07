@@ -3181,21 +3181,30 @@ mod tests {
         assert_eq!(out.trim(), "hi");
         let (_, ok) = cmd_stdout_status("cmd", &["/C", "exit", "1"]).unwrap();
         assert!(!ok);
-        // `ping` is a grandchild holding the pipe: the timeout must kill the tree, not wait ~30 s
-        let start = Instant::now();
-        let err = cmd_run("cmd", &["/C", "ping", "-n", "30", "127.0.0.1"], Duration::from_millis(400)).unwrap_err();
-        assert_eq!(err, Err::Other("cmd timed out".into()));
-        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
-        // ...and the tree really died: no `ping` left holding the pipe (the reader thread is detached)
-        let ping_alive = || {
-            let (out, _) = cmd_stdout_status("tasklist", &["/FI", "IMAGENAME eq PING.EXE", "/NH"]).unwrap();
-            out.to_ascii_lowercase().contains("ping.exe")
+        // `ping` is a grandchild holding the pipe: the timeout must kill the tree, not wait ~30 s.
+        // 127.0.0.7 marks this test's ping, so another ping on the machine can't fool the probe.
+        let pings = || -> usize {
+            let script = "@(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'PING.EXE' -and $_.CommandLine -like '*127.0.0.7*' }).Count";
+            let (out, ok) = cmd_stdout_status("powershell", &["-NoProfile", "-Command", script]).unwrap();
+            assert!(ok, "process query failed");
+            out.trim().parse().expect("process query printed no count")
         };
-        let gone = Instant::now() + Duration::from_secs(3);
-        while ping_alive() && Instant::now() < gone {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        assert!(!ping_alive(), "the grandchild survived the timeout");
+        let until = |want: usize, secs: u64| {
+            let end = Instant::now() + Duration::from_secs(secs);
+            while pings() != want && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            pings() == want
+        };
+        let run = std::thread::spawn(|| {
+            let start = Instant::now();
+            (cmd_run("cmd", &["/C", "ping", "-n", "30", "127.0.0.7"], Duration::from_secs(10)), start.elapsed())
+        });
+        assert!(until(1, 8), "the grandchild never started");
+        let (res, elapsed) = run.join().unwrap();
+        assert_eq!(res.unwrap_err(), Err::Other("cmd timed out".into()));
+        assert!(elapsed < Duration::from_secs(13), "{elapsed:?}");
+        assert!(until(0, 3), "the grandchild survived the timeout");
     }
 
     #[test]
