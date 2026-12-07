@@ -64,11 +64,51 @@ QtObject {
             p("B", [l("Monthly", 60, null)]),
         ], now), { provider: "A", account: "A@x", index: 0, name: "Weekly", used: 50, resets: null }, "extra limit ignored")
 
-        // a reset that already passed counts as unused, like main.qml's `all`
+        // a reset that already passed counts as unused (0 used) for the tightest-limit pick, but it
+        // scores 0 (there is no future reset to divide by), so a resetting limit with room wins
         eq(BestPick.pick([
             p("A", [l("Weekly", 95, now - 10)]),
             p("B", [l("Monthly", 60, now + 900)]),
-        ], now), { provider: "A", account: "A@x", index: 0, name: "Weekly", used: 0, resets: now - 10 }, "passed reset counts as 0 used")
+        ], now), { provider: "B", account: "B@x", index: 1, name: "Monthly", used: 60, resets: now + 900 }, "passed reset scores 0: resetting limit with room wins")
+        eq(BestPick.pick([p("A", [l("Weekly", 95, now - 10)])], now),
+           { provider: "A", account: "A@x", index: 0, name: "Weekly", used: 0, resets: now - 10 }, "passed reset alone still wins as 0 used")
+
+        // "use it or lose it": with at least 10% left, the highest burn rate (% left ÷ hours to
+        // reset) wins — even against a provider with more room resetting much later
+        eq(BestPick.pick([
+            p("A", [l("Weekly", 50, now + 3600)]),        // 50 left, resets in 1h -> score 50
+            p("B", [l("Monthly", 20, now + 10 * 86400)]), // 80 left, resets in 240h -> score ~0.33
+        ], now), { provider: "A", account: "A@x", index: 0, name: "Weekly", used: 50, resets: now + 3600 }, "soon reset with room beats later reset with more room")
+        // exactly 10% left still counts as room
+        eq(BestPick.pick([
+            p("A", [l("Weekly", 90, now + 3600)]),   // 10 left in 1h -> score 10
+            p("B", [l("Monthly", 50, now + 86400)]), // 50 left in 24h -> score ~2.08
+        ], now), { provider: "A", account: "A@x", index: 0, name: "Weekly", used: 90, resets: now + 3600 }, "exactly 10% left is room")
+        // under 10% left is no real room: skipped even with a huge burn rate
+        eq(BestPick.pick([
+            p("A", [l("Weekly", 91, now + 60)]),     // 9 left in 1 min -> score 540, but no room
+            p("B", [l("Monthly", 50, now + 86400)]), // 50 left in 24h -> score ~2.08
+        ], now), { provider: "B", account: "B@x", index: 1, name: "Monthly", used: 50, resets: now + 86400 }, "under 10% left is skipped")
+        // credits (no reset) score 0: a resetting limit with room beats them, and between credits
+        // only, today's rule picks (lowest used)
+        eq(BestPick.pick([
+            p("A", [l("Credits", 60, null)]),
+            p("B", [l("Monthly", 50, now + 86400)]),
+        ], now), { provider: "B", account: "B@x", index: 1, name: "Monthly", used: 50, resets: now + 86400 }, "resetting limit with room beats credits")
+        eq(BestPick.pick([
+            p("A", [l("Credits", 60, null)]),
+            p("B", [l("Credits", 80, null)]),
+        ], now), { provider: "A", account: "A@x", index: 0, name: "Credits", used: 60, resets: null }, "credits only: lowest used wins")
+        // score ties go to the sooner reset
+        eq(BestPick.pick([
+            p("A", [l("Weekly", 60, now + 7200)]),  // 40 left in 2h -> score 20
+            p("B", [l("Monthly", 80, now + 3600)]), // 20 left in 1h -> score 20
+        ], now), { provider: "B", account: "B@x", index: 1, name: "Monthly", used: 80, resets: now + 3600 }, "score tie -> sooner reset")
+        // the duration label for the best-pick line
+        eq(BestPick.fmt(2 * 86400 + 3 * 3600), "2d 3h", "fmt days+hours")
+        eq(BestPick.fmt(5 * 3600 + 12 * 60), "5h 12m", "fmt hours+minutes")
+        eq(BestPick.fmt(12 * 60), "12m", "fmt minutes")
+        eq(BestPick.fmt(30), "1m", "fmt under a minute rounds up to 1m")
 
         // tie on used -> the one resetting soonest wins; no reset loses to any reset
         eq(BestPick.pick([
@@ -89,6 +129,16 @@ QtObject {
         const dup = (used) => ({ name: "Claude", account: "", limits: [l("Weekly", used, null)] })
         eq(BestPick.pick([dup(80), dup(20)], now),
            { provider: "Claude", account: "", index: 1, name: "Weekly", used: 20, resets: null }, "duplicate account strings -> second row's index")
+
+        // the panel's flat list (allLimits) and pick (lowest): a passed reset counts as unused for a
+        // numeric used, but a nonnumeric used (an unknown budget) stays null and is never picked
+        const allM = BestPick.allLimits([p("M", [l("Vibe", null, now - 10), l("API", 30, now - 10), l("Plan", 0, null, { extra: true })])], now * 1000)
+        eq(allM.map(x => x.used), [null, 0, 0], "passed reset: null used stays null, numeric counts as 0")
+        eq(BestPick.lowest(allM), allM[1], "panel pick skips null-used and extra rows")
+        eq(BestPick.lowest(BestPick.allLimits([p("M", [l("Vibe", null, now - 10)])], now * 1000)), null, "unknown budget after its reset -> no panel row")
+        eq(BestPick.lowest(BestPick.allLimits([p("M", [l("Vibe", null, now + 900)])], now * 1000)), null, "unknown budget before its reset -> no panel row")
+        const allZ = BestPick.allLimits([p("M", [l("API", 0, now - 10)])], now * 1000)
+        eq(BestPick.lowest(allZ), allZ[0], "numeric zero after a reset stays eligible")
 
         Qt.quit()
     }

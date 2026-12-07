@@ -1,17 +1,24 @@
 .pragma library
 
-// The "best pick": the provider with the most room right now, i.e. the lowest % used on its
-// tightest (highest-used) limit. A row with `error` shows cached numbers and one with `stale`
-// is Codex's session-log fallback (numbers from the last CLI run, not this fetch); an `extra`
-// limit leaves the rest of its provider usable. A limit whose `used` is not a number has no
-// measurement to rank (e.g. OpenCode's percent null — the helper keeps it null even past its
-// reset) and is skipped; for numeric usage, a reset that already passed counts as unused.
-// Ties go to the provider whose tightest limit resets soonest (no reset at all = last).
+// The "best pick": which provider to spend right now, "use it or lose it" style — among providers
+// with real room, prefer the one whose spare room runs out soonest.
+// Per provider the tightest (highest-used) limit is picked first. A row with `error` shows cached
+// numbers and one with `stale` is Codex's session-log fallback (numbers from the last CLI run,
+// not this fetch); an `extra` limit leaves the rest of its provider usable. A limit whose `used`
+// is not a number has no measurement to rank (e.g. OpenCode's percent null — the helper keeps it
+// null even past its reset) and is skipped; for numeric usage, a reset that already passed counts
+// as unused (0 used), like the helper's refill_passed.
+// A candidate needs at least 10% left on its tightest limit. Its score is % left ÷ hours until
+// that limit resets — the burn rate (%/hour) that would use the room up exactly by the reset —
+// so the highest score is the room that runs out soonest; ties go to the sooner reset. Limits
+// with no reset (credits) or an already-passed reset score 0: they win only when no resetting
+// candidate qualifies. When nothing has 10% left (or only score-0 candidates do), the old rule
+// decides instead: lowest % used wins, ties to the soonest reset (no reset at all = last).
 // Returns {provider, account, index, name, used, resets} of the winning limit (index = its
 // row in `providers`, so the account label can match by identity even when two rows share an
 // email), or null when nothing can be ranked.
 function pick(providers, nowSecs) {
-    let best = null  // {provider, account, index, name, used, rn}: rn is the reset used for ranking, Infinity = none
+    const rows = []  // {provider, account, index, name, used, rn}: rn is the reset used for ranking, Infinity = none
     for (let i = 0; i < providers.length; i++) {
         const p = providers[i]
         if (p.error || p.stale) continue
@@ -24,11 +31,57 @@ function pick(providers, nowSecs) {
             if (!tightest || used > tightest.used || (used === tightest.used && rn < tightest.rn))
                 tightest = { name: l.name, used: used, rn: rn }
         }
-        if (!tightest) continue
-        if (!best || tightest.used < best.used || (tightest.used === best.used && tightest.rn < best.rn))
-            best = { provider: p.name, account: p.account, index: i, name: tightest.name, used: tightest.used, rn: tightest.rn }
+        if (tightest)
+            rows.push({ provider: p.name, account: p.account, index: i, name: tightest.name, used: tightest.used, rn: tightest.rn })
     }
-    if (!best) return null
-    return { provider: best.provider, account: best.account, index: best.index, name: best.name, used: best.used,
-             resets: best.rn === Infinity ? null : best.rn }
+    if (!rows.length) return null
+    // "use it or lose it": among limits with at least 10% left, the highest burn rate wins.
+    let best = null
+    for (const r of rows) {
+        if (r.used > 90) continue  // under 10% left: no real room
+        const hours = r.rn === Infinity || r.rn <= nowSecs ? 0 : (r.rn - nowSecs) / 3600
+        const score = hours > 0 ? (100 - r.used) / hours : 0
+        if (!best || score > best.score || (score === best.score && r.rn < best.rn)
+            || (score === best.score && r.rn === best.rn && r.used < best.used))
+            best = Object.assign({}, r, { score: score })
+    }
+    if (best && best.score > 0) return finish(best)
+    // Fallback (no 10% room anywhere, or only credits / just-refilled limits qualify): the old
+    // rule — lowest % used wins, ties to the soonest reset.
+    let old = null
+    for (const r of rows) {
+        if (!old || r.used < old.used || (r.used === old.used && r.rn < old.rn))
+            old = r
+    }
+    return finish(old)
+}
+
+function finish(r) {
+    return { provider: r.provider, account: r.account, index: r.index, name: r.name, used: r.used,
+             resets: r.rn === Infinity ? null : r.rn }
+}
+
+// A compact duration like Bar.qml's reset labels: "2d 3h", "5h 12m", "12m" ("1m" at least).
+function fmt(secs) {
+    const d = Math.floor(secs / 86400), h = Math.floor(secs % 86400 / 3600), m = Math.floor(secs % 3600 / 60)
+    return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${Math.max(1, m)}m`
+}
+
+// The panel's flat row list: every limit of every provider, with provider/account attached. A reset
+// that already passed counts as unused, like the helper's refill_passed — but only for a numeric
+// `used`; a nonnumeric one (no measurement, e.g. an unknown budget) stays null so lowest() skips it
+// instead of reading 100 - null as 100%.
+function allLimits(providers, nowMs) {
+    const out = []
+    for (const p of providers)
+        for (const l of p.limits)
+            out.push(Object.assign({ provider: p.name, account: p.account }, l,
+                l.resets && l.resets * 1000 <= nowMs && typeof l.used === "number" ? { used: 0 } : {}))
+    return out
+}
+
+// The panel shows whichever limit is closest to running out; `extra` limits and nonnumeric `used`
+// rows can't be ranked.
+function lowest(all) {
+    return all.filter(l => !l.extra && typeof l.used === "number").reduce((a, b) => (!a || b.used > a.used ? b : a), null)
 }

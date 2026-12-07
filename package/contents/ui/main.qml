@@ -9,6 +9,8 @@ import org.kde.kirigami as Kirigami
 import org.kde.notification
 import "order.js" as Order
 import "bestpick.js" as BestPick
+import "names.js" as Names
+import "pace.js" as Pace
 
 PlasmoidItem {
     id: root
@@ -33,35 +35,39 @@ PlasmoidItem {
     readonly property var tints: ({ Claude: "#d97757", Antigravity: "#4c8bf5", OpenRouter: "#8b8ff8", Mistral: "#ff7000", OpenCode: "#34d399", fx: "#f472b6", Kiro: "#a855f7", Nous: "#facc15" })
     // Light themes: the pale tints, darkened by hand so a part-filled bar stands out from its grey track.
     readonly property var lightTints: ({ Nous: "#a16207", OpenCode: "#047857" })
-    // QML hands JSON arrays back as list types without flatMap, hence the plain loop.
+    // QML hands JSON arrays back as list types without flatMap, hence allLimits() in bestpick.js.
     // A reset that already passed means the numbers are stale until the next fetch: count it as unused, like Bar.
-    readonly property var all: {
-        const out = []
-        for (const p of providers)
-            for (const l of p.limits)
-                out.push(Object.assign({ provider: p.name, account: p.account }, l,
-                                       l.resets && l.resets * 1000 <= now ? { used: 0 } : {}))
-        return out
-    }
+    readonly property var all: BestPick.allLimits(providers, now)
     // The panel shows whichever limit is closest to running out. `extra` ones (a single model's bucket,
-    // like a launch promo) leave the other models usable, so they don't count.
-    readonly property var lowest: all.filter(l => !l.extra).reduce((a, b) => (!a || b.used > a.used ? b : a), null)
+    // like a launch promo) leave the other models usable, so they don't count; neither does a limit whose
+    // `used` is not a number (no measurement, e.g. an unknown budget: 100 - null would read as 100%).
+    readonly property var lowest: BestPick.lowest(all)
     readonly property real lowestLeft: lowest ? Math.max(0, 100 - lowest.used) : 0
+    // The pace marker on the panel's own bar (pace.js); null when the picked limit has no window.
+    readonly property var panelMarker: lowest ? Pace.marker(lowest.resets, lowest.window, now / 1000) : null
+    // Two-tone like Bar.qml's: the core follows the theme's text color, the outline is the opposite
+    // tone, so the line stays visible over both the fill and the track.
+    readonly property color panelMarkerColor: Kirigami.ColorUtils.brightnessForColor(Kirigami.Theme.textColor) === Kirigami.ColorUtils.Light ? "#ffffff" : "#000000"
+    readonly property color panelMarkerOutline: Kirigami.ColorUtils.brightnessForColor(Kirigami.Theme.textColor) === Kirigami.ColorUtils.Light ? "#000000" : "#ffffff"
     // The provider with the most room right now (ranking rules in bestpick.js); null when nothing can be
     // ranked. A failed refresh keeps the last good rows on screen (with the ⚠ line), but they are not
     // fresh enough to recommend, so the line hides while `failure` is set.
     readonly property var best: failure === "" ? BestPick.pick(providers, now / 1000) : null
     // The line names the winning account by its position in the provider's section (emails stay
-    // blurred). Match the row by identity (its index in `providers`), not by account string:
-    // two rows can share an email or have none.
+    // blurred), or by its custom name when it has one. Match the row by identity (its index in
+    // `providers`), not by account string: two rows can share an email or have none.
     function bestPickText() {
         if (!best) return ""
         const g = groups.find(g => g.name === best.provider)
         const n = g ? g.accounts.length : 1
         const row = best.index < providers.length ? providers[best.index] : null
         const k = g && row ? g.accounts.indexOf(row) + 1 : 0
-        return `Best pick: ${best.provider}${n > 1 ? ` ${k}/${n}` : ""} · ${Math.round(Math.max(0, 100 - best.used))}% left on ${best.name}`
+        const who = Names.bestPickLabel(accountNames, best, k, n)
+        const when = best.resets && best.resets > now / 1000 ? ` · resets in ${BestPick.fmt(best.resets - now / 1000)}` : ""
+        return `Best pick: ${who} · ${Math.round(Math.max(0, 100 - best.used))}% left on ${best.name}${when}`
     }
+    // Custom account names (names.js): {"provider|account": "Name"}, local config only.
+    readonly property var accountNames: Names.parse(Plasmoid.configuration.accountNames)
     // One section per provider; extra accounts are flipped through with the arrows.
     readonly property var groups: {
         const out = []
@@ -185,7 +191,12 @@ PlasmoidItem {
 
     Plasmoid.backgroundHints: PlasmaCore.Types.NoBackground  // on the desktop the card itself is the background
     toolTipMainText: "Leftovers"
-    toolTipSubText: failure || all.map(l => `${l.provider}${root.reveal && l.account ? ` (${l.account})` : ""} ${l.name}: ${l.value || `${Math.round(Math.max(0, 100 - l.used))}% left`}`).join("\n")
+    toolTipSubText: failure || all.map(l => {
+        const nm = Names.lookup(accountNames, l.provider, l.account)
+        const pc = Plasmoid.configuration.showPaceMarker ? Pace.state(l.used, l.resets, l.window, now / 1000) : null
+        const hint = pc === "under" ? " (under pace)" : pc === "over" ? " (over pace)" : ""
+        return `${l.provider}${nm ? ` ${nm}` : ""}${root.reveal && l.account ? ` (${l.account})` : ""} ${l.name}: ${l.value || `${Math.round(Math.max(0, 100 - l.used))}% left`}${hint}`
+    }).join("\n")
 
     P5Support.DataSource {
         id: exec
@@ -244,6 +255,22 @@ PlasmoidItem {
                 height: parent.height
                 radius: parent.radius
                 color: root.lowest ? root.tint(root.lowest.provider) : Kirigami.Theme.highlightColor
+            }
+            // the pace marker on the panel bar, same scale as the fill (pace.js): 2px core + 1px outline
+            Rectangle {
+                visible: Plasmoid.configuration.showPaceMarker && root.panelMarker !== null
+                x: Math.max(0, Math.min(parent.width - width, parent.width * root.panelMarker - width / 2))
+                width: 4
+                height: parent.height
+                radius: 1
+                color: root.panelMarkerOutline
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 2
+                    height: parent.height
+                    radius: 1
+                    color: root.panelMarkerColor
+                }
             }
         }
     }
@@ -346,10 +373,20 @@ PlasmoidItem {
                     readonly property var account: group.accounts[pick]
                     readonly property color tint: root.tint(group.name, 4.5)  // heading text
                     readonly property color fill: root.tint(group.name, 3)  // dot and bar fill
+                    // Custom name of the shown account ("" when none); rows without an account string can't be named.
+                    readonly property string acctName: Names.lookup(root.accountNames, group.name, account.account)
+                    property bool editing: false  // the inline name field is open
+                    onAccountChanged: editing = false  // flipped to another account: close it
                     function flip(step) {
                         const p = Object.assign({}, root.picks)
                         p[group.name] = (pick + step + count) % count
                         root.picks = p
+                    }
+                    // Enter (or losing focus) saves, an empty text removes the name; Escape cancels.
+                    function commitName(t) {
+                        if (account.account)
+                            Plasmoid.configuration.accountNames = Names.set(Plasmoid.configuration.accountNames, group.name, account.account, t)
+                        editing = false
                     }
                     Layout.fillWidth: true
                     spacing: Kirigami.Units.smallSpacing
@@ -395,11 +432,45 @@ PlasmoidItem {
                             }
                         }
                         Item { Layout.fillWidth: true }
+                        // The account's custom name: bounded so a long one elides instead of
+                        // overflowing the card (the "k/n" counter below stays visible).
                         Text {
-                            visible: provider.count > 1
+                            id: accountNameLabel
+                            readonly property string nm: Names.lookup(root.accountNames, provider.group.name, provider.account.account)
+                            visible: !provider.editing && nm !== ""
+                            text: provider.count > 1 ? `${nm} ·` : nm
+                            color: root.dim
+                            font: Kirigami.Theme.smallFont
+                            elide: Text.ElideRight
+                            Layout.maximumWidth: Kirigami.Units.gridUnit * 6
+                            MouseArea {
+                                anchors.fill: parent
+                                enabled: !!provider.account.account  // no account string -> can't be named
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: provider.editing = true
+                            }
+                        }
+                        Text {  // the "k/n" counter of a multi-account provider; click it to rename too
+                            visible: !provider.editing && provider.count > 1
                             text: `${provider.pick + 1}/${provider.count} ·`
                             color: root.dim
                             font: Kirigami.Theme.smallFont
+                            MouseArea {
+                                anchors.fill: parent
+                                enabled: !!provider.account.account
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: provider.editing = true
+                            }
+                        }
+                        PlasmaComponents.TextField {
+                            visible: provider.editing
+                            placeholderText: "Account name (empty = remove)"
+                            Layout.preferredWidth: Kirigami.Units.gridUnit * 9
+                            onVisibleChanged: if (visible) { text = provider.acctName; forceActiveFocus(); selectAll() }
+                            onAccepted: provider.commitName(text)
+                            onActiveFocusChanged: if (!activeFocus && provider.editing) provider.commitName(text)
+                            // Cancel: the focus-loss commit above then sees editing already false.
+                            Keys.onEscapePressed: provider.editing = false
                         }
                         Text {
                             text: provider.account.account
@@ -415,6 +486,12 @@ PlasmoidItem {
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: root.reveal = !root.reveal
                             }
+                        }
+                        PlasmaComponents.ToolButton {
+                            visible: !!provider.account.account
+                            icon.name: "document-edit"
+                            Accessible.name: "Name this account"
+                            onClicked: provider.editing = true
                         }
                     }
                     Text {
@@ -445,6 +522,9 @@ PlasmoidItem {
                             negativeFill: root.negativeFill
                             neutral: root.neutral
                             now: root.now
+                            showMarker: Plasmoid.configuration.showPaceMarker
+                            marker: Pace.marker(modelData.resets, modelData.window, root.now / 1000)
+                            pace: Pace.state(modelData.used, modelData.resets, modelData.window, root.now / 1000) || ""
                         }
                     }
                 }

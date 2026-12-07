@@ -4,7 +4,9 @@ import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
 import org.kde.kcmutils as KCM
 import org.kde.kquickcontrols as KQuickControls
+import org.kde.plasma.plasmoid
 import "order.js" as Order
+import "names.js" as Names
 
 KCM.SimpleKCM {
     id: root
@@ -19,6 +21,8 @@ KCM.SimpleKCM {
     property bool cfg_notifyRefillsDefault: true
     property alias cfg_showBestPick: showBestPick.checked
     property bool cfg_showBestPickDefault: true
+    property alias cfg_showPaceMarker: showPaceMarker.checked
+    property bool cfg_showPaceMarkerDefault: true
     property string cfg_background: "system"
     property string cfg_backgroundDefault: "system"
     property alias cfg_customBackground: customColor.color
@@ -114,6 +118,22 @@ KCM.SimpleKCM {
             id: showBestPick
             Kirigami.FormData.label: "Best pick:"
             text: "Provider with the most room left, on top of the card"
+        }
+        QQC2.CheckBox {
+            id: showPaceMarker
+            Kirigami.FormData.label: "Pace marker:"
+            text: "Line where even pacing sits on bars with a reset, plus an under/over-pace hint"
+        }
+        QQC2.Button {
+            Kirigami.FormData.label: "Account names:"
+            text: "Clear all account names"
+            // No cfg_accountNames on purpose: the page would capture the value when the dialog
+            // opens and Apply writes every declared cfg_ value, clobbering a name saved on the
+            // card while this dialog was open. Write the live configuration instead, so Apply
+            // never touches this key. Names are set on the card itself (click the account label
+            // next to a provider); emails never have to be typed here.
+            enabled: Object.keys(Names.parse(Plasmoid.configuration.accountNames)).length > 0
+            onClicked: Plasmoid.configuration.accountNames = "{}"
         }
         QQC2.ComboBox {
             id: bgMode
