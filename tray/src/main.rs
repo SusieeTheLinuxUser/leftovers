@@ -74,6 +74,28 @@ fn now() -> f64 {
         .map_or(0.0, |d| d.as_secs_f64())
 }
 
+/// The rect (x, y, w, h) in screen points of the monitor that contains `point`, falling back to
+/// egui's `monitor_size` at the origin. Monitors left of the primary sit at negative x, so the
+/// popup's clamping has to be relative to the rect, not to 0.
+fn monitor_rect_at(
+    app_frame: &eframe::Frame,
+    point: egui::Pos2,
+    fallback: Option<egui::Vec2>,
+) -> Option<(f32, f32, f32, f32)> {
+    if let Some(w) = app_frame.winit_window() {
+        let scale = w.scale_factor();
+        for m in w.available_monitors() {
+            let p = m.position().to_logical::<f64>(scale);
+            let s = m.size().to_logical::<f64>(scale);
+            let (x, y, mw, mh) = (p.x as f32, p.y as f32, s.width as f32, s.height as f32);
+            if point.x >= x && point.x <= x + mw && point.y >= y && point.y <= y + mh {
+                return Some((x, y, mw, mh));
+            }
+        }
+    }
+    fallback.map(|m| (0.0, 0.0, m.x, m.y))
+}
+
 /// A URL or `ms-settings:` page in the system's default handler.
 fn open(target: &str) {
     let cmd = if cfg!(windows) {
@@ -615,7 +637,7 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, app_frame: &mut eframe::Frame) {
         let now = now();
         let ctx = ui.ctx().clone();
         let monitor = ctx.input(|i| i.viewport().monitor_size);
@@ -664,7 +686,7 @@ impl eframe::App for App {
             let (x, y) = config::place(
                 (click.x, click.y),
                 (size.x, size.y),
-                monitor.map(|m| (m.x, m.y)),
+                monitor_rect_at(app_frame, click, monitor),
             );
             let outer = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min);
             if outer.is_none_or(|p| (p - egui::pos2(x, y)).length() > 1.0) {

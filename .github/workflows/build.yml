@@ -19,6 +19,7 @@ jobs:
       - run: rustup target add x86_64-unknown-linux-musl && rustup component add clippy
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - run: cargo test -p leftovers-tray
       - run: cargo build --release --target x86_64-unknown-linux-musl
       - name: Package
         run: |

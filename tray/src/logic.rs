@@ -320,7 +320,7 @@ pub fn best_pick_line(
         _ => String::new(),
     };
     let left = (100.0 - best.used).max(0.0);
-    // JS Math.round rounds .5 toward +inf; f64::round is half-to-even, hence this form.
+    // JS Math.round rounds .5 toward +inf; f64::round rounds half away from zero, hence this form.
     let rounded = (left + 0.5).floor();
     let name = &best.name;
     Some(format!(

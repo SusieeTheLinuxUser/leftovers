@@ -111,31 +111,50 @@ pub fn save_to(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
-/// The tray tooltip: the best-pick line, cut to the 127 characters a Windows tooltip holds.
+/// The tray tooltip: the best-pick line, cut to the 127 UTF-16 code units a Windows tooltip
+/// holds (NOTIFYICONDATA `szTip` is 128 units including the NUL). Truncating by code units can
+/// split a surrogate pair, so count in units and stop before one.
 pub fn tooltip(line: Option<String>) -> String {
     let s = line.unwrap_or_else(|| "Leftovers: nothing to rank yet".into());
-    if s.chars().count() > 127 {
-        s.chars().take(126).chain(std::iter::once('…')).collect()
-    } else {
-        s
+    if s.encode_utf16().count() <= 127 {
+        return s;
     }
+    let mut out = String::new();
+    let mut units = 0;
+    for c in s.chars() {
+        let len = c.len_utf16();
+        if units + len > 126 {
+            break;
+        }
+        units += len;
+        out.push(c);
+    }
+    out.push('…');
+    out
 }
 
 /// Top-left corner for the popup, in points: centred on the click and above it (taskbar at the
-/// bottom), or below it when there's no room above. Kept 8 points inside the monitor when the
-/// click is on it; a click past its right edge (a second monitor) is left unclamped.
-pub fn place(click: (f32, f32), size: (f32, f32), monitor: Option<(f32, f32)>) -> (f32, f32) {
+/// bottom), or below it when there's no room above. `monitor` is the clicked monitor's rect
+/// (x, y, w, h) in screen points — monitors left of the primary sit at negative x — and the
+/// popup is kept 8 points inside it; a click outside every monitor is left unclamped.
+pub fn place(
+    click: (f32, f32),
+    size: (f32, f32),
+    monitor: Option<(f32, f32, f32, f32)>,
+) -> (f32, f32) {
     let (w, h) = size;
     let mut x = click.0 - w / 2.0;
-    if let Some((mw, _)) = monitor.filter(|(mw, _)| click.0 <= *mw) {
-        x = x.min(mw - w - 8.0);
+    if let Some((mx, _, mw, _)) =
+        monitor.filter(|(mx, _, mw, _)| click.0 >= *mx && click.0 <= mx + mw)
+    {
+        x = x.clamp(mx + 8.0, (mx + mw - w - 8.0).max(mx + 8.0));
     }
     let y = if click.1 > h + 20.0 {
         click.1 - h - 12.0
     } else {
         click.1 + 12.0
     };
-    (x.max(8.0), y)
+    (x, y)
 }
 
 #[cfg(test)]
@@ -239,31 +258,71 @@ mod tests {
         let long = "é".repeat(200);
         let t = tooltip(Some(long));
         assert_eq!(t.chars().count(), 127);
+        assert_eq!(t.encode_utf16().count(), 127);
         assert!(t.ends_with('…'));
         assert_eq!(tooltip(Some("x".repeat(127))), "x".repeat(127));
+        // an astral-plane char is 2 UTF-16 units: 63 emoji (126 units) + … = 127 units, no split pair
+        let t = tooltip(Some("😀".repeat(100)));
+        assert_eq!(t.encode_utf16().count(), 127);
+        assert_eq!(t.chars().count(), 64);
+        assert!(t.ends_with('…'));
     }
 
     #[test]
     fn place_above_or_below_the_click() {
-        // bottom taskbar: above the click, centred
+        // bottom taskbar: above the click, centred; monitor rect (0, 0, 1920, 1080)
         assert_eq!(
-            place((500.0, 1060.0), (360.0, 300.0), Some((1920.0, 1080.0))),
+            place(
+                (500.0, 1060.0),
+                (360.0, 300.0),
+                Some((0.0, 0.0, 1920.0, 1080.0))
+            ),
             (320.0, 748.0)
         );
         // near the right edge: pulled back onto the monitor
         assert_eq!(
-            place((1900.0, 1060.0), (360.0, 300.0), Some((1920.0, 1080.0))),
+            place(
+                (1900.0, 1060.0),
+                (360.0, 300.0),
+                Some((0.0, 0.0, 1920.0, 1080.0))
+            ),
             (1552.0, 748.0)
         );
         // top taskbar: no room above, so below
         assert_eq!(
-            place((100.0, 10.0), (360.0, 300.0), Some((1920.0, 1080.0))),
+            place(
+                (100.0, 10.0),
+                (360.0, 300.0),
+                Some((0.0, 0.0, 1920.0, 1080.0))
+            ),
             (8.0, 22.0)
         );
         // a click on a second monitor to the right isn't clamped to the first one
         assert_eq!(
-            place((2500.0, 1060.0), (360.0, 300.0), Some((1920.0, 1080.0))),
+            place(
+                (2500.0, 1060.0),
+                (360.0, 300.0),
+                Some((0.0, 0.0, 1920.0, 1080.0))
+            ),
             (2320.0, 748.0)
+        );
+        // a monitor left of the primary sits at negative x: clamp inside its rect, not at 8
+        assert_eq!(
+            place(
+                (-500.0, 1060.0),
+                (360.0, 300.0),
+                Some((-1920.0, 0.0, 1920.0, 1080.0))
+            ),
+            (-680.0, 748.0)
+        );
+        // near that monitor's left edge: pulled right to mx + 8
+        assert_eq!(
+            place(
+                (-1910.0, 1060.0),
+                (360.0, 300.0),
+                Some((-1920.0, 0.0, 1920.0, 1080.0))
+            ),
+            (-1912.0, 748.0)
         );
     }
 }
