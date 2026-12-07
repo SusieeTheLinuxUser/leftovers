@@ -1845,30 +1845,36 @@ fn row_is_stale(name: &str, tickets: &Option<i64>) -> bool {
     name == "Codex" && tickets.is_none()
 }
 
+type Provider = (&'static str, fn(&str) -> Fetch, fn() -> Vec<String>);
+const PROVIDERS: [Provider; 10] = [
+    ("Claude", claude, claude_dirs),
+    ("Codex", codex, codex_dirs),
+    ("Grok Build", grok, grok_dirs),
+    ("Antigravity", antigravity, antigravity_dirs),
+    ("OpenRouter", openrouter, openrouter_dirs),
+    ("Mistral", mistral, mistral_dirs),
+    ("OpenCode", opencode, opencode_dirs),
+    ("fx", fx, fx_dirs),
+    ("Kiro", kiro, kiro_dirs),
+    ("Nous", nous, nous_dirs),
+];
+
+/// Every provider the helper knows, in fetch order (the tray's Settings window lists them).
+pub fn provider_names() -> impl Iterator<Item = &'static str> {
+    PROVIDERS.iter().map(|p| p.0)
+}
+
 /// Fetch every account (minus `skip`), merge the cache, and return the JSON the widget draws.
 pub fn report(skip: &HashSet<String>) -> Value {
-    type Provider = (&'static str, fn(&str) -> Fetch, fn() -> Vec<String>);
     type Task = (&'static str, String, fn(&str) -> Fetch);
     type Row = (&'static str, String, Fetch);
-    let providers: [Provider; 10] = [
-        ("Claude", claude, claude_dirs),
-        ("Codex", codex, codex_dirs),
-        ("Grok Build", grok, grok_dirs),
-        ("Antigravity", antigravity, antigravity_dirs),
-        ("OpenRouter", openrouter, openrouter_dirs),
-        ("Mistral", mistral, mistral_dirs),
-        ("OpenCode", opencode, opencode_dirs),
-        ("fx", fx, fx_dirs),
-        ("Kiro", kiro, kiro_dirs),
-        ("Nous", nous, nous_dirs),
-    ];
     let cache_path = format!("{}/.cache/leftovers.json", home());
     let mut cache = cache_read(&cache_path);
     migrate_cache(&mut cache);
     let mut result = vec![];
     let mut updates = Map::new();
     let mut tasks: Vec<Task> = vec![];
-    for (name, fetch, dirs) in providers {
+    for (name, fetch, dirs) in PROVIDERS {
         if skip.contains(name) {
             continue; // unticked in the widget's Configure…: not even its login gets read
         }

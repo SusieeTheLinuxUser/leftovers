@@ -260,6 +260,18 @@ pub fn sorted(names: &[String], saved: &[String]) -> Vec<String> {
 
 // --- main.qml --------------------------------------------------------------
 
+/// The providers a config shows: rows whose provider is in `hidden` are dropped. The helper's
+/// `--skip` already keeps them out of a fresh fetch; this also filters a fetch that was in
+/// flight when the hidden list changed, so it can't restore a hidden provider to the popup or
+/// the tooltip.
+pub fn shown(providers: &[Value], hidden: &[String]) -> Vec<Value> {
+    providers
+        .iter()
+        .filter(|p| !hidden.iter().any(|h| field_str(p, "name") == *h))
+        .cloned()
+        .collect()
+}
+
 /// One section per provider; `accounts` are indices into `providers`, in input
 /// order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,7 +332,7 @@ pub fn best_pick_line(
         _ => String::new(),
     };
     let left = (100.0 - best.used).max(0.0);
-    // JS Math.round rounds .5 toward +inf; f64::round is half-to-even, hence this form.
+    // JS Math.round rounds .5 toward +inf; f64::round rounds half away from zero, hence this form.
     let rounded = (left + 0.5).floor();
     let name = &best.name;
     Some(format!(
@@ -1037,6 +1049,24 @@ mod tests {
             &vec![2, 3],
             "indices still point into providers",
         );
+    }
+
+    #[test]
+    fn shown_drops_hidden_providers() {
+        let providers = vec![
+            json!({ "name": "Claude", "account": "a@x", "limits": [] }),
+            json!({ "name": "Kiro", "account": "k@x", "limits": [] }),
+            json!({ "name": "Claude", "account": "b@x", "limits": [] }),
+        ];
+        let out = shown(&providers, &["Kiro".to_owned()]);
+        eq(
+            out.iter()
+                .map(|p| p["account"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>(),
+            vec!["a@x", "b@x"],
+            "only the hidden provider's rows go; same-name others stay",
+        );
+        eq(shown(&providers, &[]).len(), 3, "nothing hidden: all rows");
     }
 
     #[test]

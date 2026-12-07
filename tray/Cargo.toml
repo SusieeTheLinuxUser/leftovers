@@ -2,10 +2,19 @@
 name = "leftovers-tray"
 version = "0.1.0-alpha.1"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.95"  # eframe 0.38's minimum; the helper alone still builds on 1.89
 description = "Tray app for leftovers on Windows: the Plasma widget's bars, pace marker and best pick"
 license = "MIT"
 
 [dependencies]
 leftovers = { path = ".." }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
+# wgpu, not glow: it falls back to DirectX's software renderer on PCs (and VMs) without a GPU driver.
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "wgpu"] }
+
+# The tray icon; on Linux the Plasma widget is the real thing, so there the binary just opens the popup.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tray-icon = { version = "0.28.0", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["x11"] }
