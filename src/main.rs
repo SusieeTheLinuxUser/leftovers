@@ -458,7 +458,7 @@ fn cmd_run(prog: &str, args: &[&str], limit: Duration) -> Result<(String, bool),
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
     let stop = |child: &mut std::process::Child| {
-        let _ = Command::new("leftovers-no-taskkill") // TEMP negative control, reverted next commit
+        let _ = Command::new("taskkill")
             .args(["/F", "/T", "/PID", &child.id().to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
