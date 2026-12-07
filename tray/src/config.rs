@@ -195,29 +195,56 @@ pub fn tooltip(line: Option<String>) -> String {
     out
 }
 
-/// Top-left corner for the popup, in points: centred on the click, above it when there's room on
-/// its monitor (taskbar at the bottom), below it otherwise. `monitor` is the clicked monitor's
-/// rect (x, y, w, h) in screen points — monitors left of or above the primary sit at negative
-/// coordinates — and the popup is kept 8 points inside that rect; a click outside every monitor
-/// is left unclamped.
+/// A screen rect (x, y, w, h) in points.
+pub type Rect = (f32, f32, f32, f32);
+
+/// Top-left corner for the popup, in points, next to the click on the taskbar's side of it:
+/// above for a bottom taskbar, below for a top one, beside it for a left or right one (Windows
+/// 10). `monitor` is the clicked monitor's rect — monitors left of or above the primary sit at
+/// negative coordinates — and `work` its work area (the monitor minus the taskbar), when known.
+/// The taskbar's side is where the click lies outside the work area, else (auto-hide, or no work
+/// area) the monitor edge nearest the click, bottom first on a tie. The popup is kept 8 points
+/// inside the work area, so it never covers the taskbar; a click outside every monitor is left
+/// unclamped.
 pub fn place(
     click: (f32, f32),
     size: (f32, f32),
-    monitor: Option<(f32, f32, f32, f32)>,
+    monitor: Option<Rect>,
+    work: Option<Rect>,
 ) -> (f32, f32) {
-    let (w, h) = size;
-    let mut x = click.0 - w / 2.0;
-    let mut y = click.1 - h - 12.0; // above the click
-    if let Some((mx, my, mw, mh)) = monitor.filter(|(mx, my, mw, mh)| {
-        click.0 >= *mx && click.0 <= mx + mw && click.1 >= *my && click.1 <= my + mh
-    }) {
-        if click.1 - my <= h + 20.0 {
-            y = click.1 + 12.0; // no room above on this monitor: below the click
-        }
-        x = x.clamp(mx + 8.0, (mx + mw - w - 8.0).max(mx + 8.0));
-        y = y.clamp(my + 8.0, (my + mh - h - 8.0).max(my + 8.0));
-    }
-    (x, y)
+    let ((cx, cy), (w, h)) = (click, size);
+    let Some((mx, my, mw, mh)) =
+        monitor.filter(|(x, y, rw, rh)| cx >= *x && cx <= x + rw && cy >= *y && cy <= y + rh)
+    else {
+        return (cx - w / 2.0, cy - h - 12.0); // above the click
+    };
+    let (ax, ay, aw, ah) = work.unwrap_or((mx, my, mw, mh));
+    let (above, below) = ((cx - w / 2.0, cy - h - 12.0), (cx - w / 2.0, cy + 12.0));
+    let (right_of, left_of) = ((cx + 12.0, cy - h / 2.0), (cx - w - 12.0, cy - h / 2.0));
+    let (x, y) = if cy > ay + ah {
+        above
+    } else if cy < ay {
+        below
+    } else if cx < ax {
+        right_of
+    } else if cx > ax + aw {
+        left_of
+    } else {
+        // nearest monitor edge; min_by keeps the first of equal ones, so bottom wins ties
+        [
+            (my + mh - cy, above),
+            (cy - my, below),
+            (cx - mx, right_of),
+            (mx + mw - cx, left_of),
+        ]
+        .into_iter()
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or(above, |(_, p)| p)
+    };
+    (
+        x.clamp(ax + 8.0, (ax + aw - w - 8.0).max(ax + 8.0)),
+        y.clamp(ay + 8.0, (ay + ah - h - 8.0).max(ay + 8.0)),
+    )
 }
 
 /// `place()` returns points in the target monitor's scale, but egui-winit multiplies
@@ -415,7 +442,8 @@ mod tests {
             place(
                 (500.0, 1060.0),
                 (360.0, 300.0),
-                Some((0.0, 0.0, 1920.0, 1080.0))
+                Some((0.0, 0.0, 1920.0, 1080.0)),
+                None
             ),
             (320.0, 748.0)
         );
@@ -424,7 +452,8 @@ mod tests {
             place(
                 (1900.0, 1060.0),
                 (360.0, 300.0),
-                Some((0.0, 0.0, 1920.0, 1080.0))
+                Some((0.0, 0.0, 1920.0, 1080.0)),
+                None
             ),
             (1552.0, 748.0)
         );
@@ -433,7 +462,8 @@ mod tests {
             place(
                 (100.0, 10.0),
                 (360.0, 300.0),
-                Some((0.0, 0.0, 1920.0, 1080.0))
+                Some((0.0, 0.0, 1920.0, 1080.0)),
+                None
             ),
             (8.0, 22.0)
         );
@@ -442,7 +472,8 @@ mod tests {
             place(
                 (2500.0, 1060.0),
                 (360.0, 300.0),
-                Some((0.0, 0.0, 1920.0, 1080.0))
+                Some((0.0, 0.0, 1920.0, 1080.0)),
+                None
             ),
             (2320.0, 748.0)
         );
@@ -451,18 +482,20 @@ mod tests {
             place(
                 (-500.0, 1060.0),
                 (360.0, 300.0),
-                Some((-1920.0, 0.0, 1920.0, 1080.0))
+                Some((-1920.0, 0.0, 1920.0, 1080.0)),
+                None
             ),
             (-680.0, 748.0)
         );
-        // near that monitor's left edge: pulled right to mx + 8
+        // near that monitor's bottom-left corner (bottom nearer than left): above, pulled right to mx + 8
         assert_eq!(
             place(
-                (-1910.0, 1060.0),
+                (-1900.0, 1070.0),
                 (360.0, 300.0),
-                Some((-1920.0, 0.0, 1920.0, 1080.0))
+                Some((-1920.0, 0.0, 1920.0, 1080.0)),
+                None
             ),
-            (-1912.0, 748.0)
+            (-1912.0, 758.0)
         );
         // a monitor above the primary (y from -1080): the bottom-taskbar click is measured
         // against its y-origin, so the popup opens above the click and stays on that monitor
@@ -470,7 +503,8 @@ mod tests {
             place(
                 (500.0, -20.0),
                 (360.0, 300.0),
-                Some((0.0, -1080.0, 1920.0, 1080.0))
+                Some((0.0, -1080.0, 1920.0, 1080.0)),
+                None
             ),
             (320.0, -332.0)
         );
@@ -479,9 +513,50 @@ mod tests {
             place(
                 (500.0, -1070.0),
                 (360.0, 300.0),
-                Some((0.0, -1080.0, 1920.0, 1080.0))
+                Some((0.0, -1080.0, 1920.0, 1080.0)),
+                None
             ),
             (320.0, -1058.0)
+        );
+    }
+
+    #[test]
+    fn place_beside_the_taskbar_using_the_work_area() {
+        let m = Some((0.0, 0.0, 1920.0, 1080.0));
+        let size = (360.0, 300.0);
+        // bottom taskbar (48 tall): the popup stays above it, not over its top 12 points
+        assert_eq!(
+            place((1700.0, 1056.0), size, m, Some((0.0, 0.0, 1920.0, 1032.0))),
+            (1520.0, 724.0)
+        );
+        // left taskbar: to the right of the click, clear of the bar
+        assert_eq!(
+            place((24.0, 900.0), size, m, Some((48.0, 0.0, 1872.0, 1080.0))),
+            (56.0, 750.0)
+        );
+        // right taskbar: to the left of the click, clear of the bar
+        assert_eq!(
+            place((1896.0, 900.0), size, m, Some((0.0, 0.0, 1872.0, 1080.0))),
+            (1504.0, 750.0)
+        );
+        // top taskbar: below
+        assert_eq!(
+            place((1700.0, 24.0), size, m, Some((0.0, 48.0, 1920.0, 1032.0))),
+            (1520.0, 56.0)
+        );
+        // auto-hide (work area = monitor): the nearest edge decides
+        assert_eq!(place((1700.0, 1075.0), size, m, m), (1520.0, 763.0));
+        assert_eq!(place((5.0, 600.0), size, m, m), (17.0, 450.0));
+        assert_eq!(place((1915.0, 600.0), size, m, m), (1543.0, 450.0));
+        // a popup taller than the work area pins to its top instead of going off-screen
+        assert_eq!(
+            place(
+                (1700.0, 1056.0),
+                (360.0, 2000.0),
+                m,
+                Some((0.0, 0.0, 1920.0, 1032.0))
+            ),
+            (1520.0, 8.0)
         );
     }
 }

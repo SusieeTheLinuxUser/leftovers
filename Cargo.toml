@@ -14,7 +14,8 @@ opt-level = "z"
 lto = true
 strip = true
 codegen-units = 1
-panic = "abort"
+# No `panic = "abort"`: the tray runs report() in a long-lived process, and one provider's parser
+# panicking must turn into that account's error row, not kill the app (see report()).
 
 [dependencies]
 base64 = "0.23.1"
