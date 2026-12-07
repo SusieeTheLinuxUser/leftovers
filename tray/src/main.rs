@@ -752,25 +752,34 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         }
         if is_panel {
-            let (click, mrect) = match self.anchor {
+            let cur_ppp = ctx.pixels_per_point();
+            let (click, mrect, target_scale) = match self.anchor {
                 // the anchor is in physical pixels: convert it with the scale of the monitor
                 // that holds the icon, not the one the hidden window last sat on
                 Some(p) => {
-                    let (scale, rect) =
-                        monitor_at(app_frame, p, monitor, f64::from(ctx.pixels_per_point()));
-                    (egui::pos2(p.x / scale as f32, p.y / scale as f32), rect)
+                    let (scale, rect) = monitor_at(app_frame, p, monitor, f64::from(cur_ppp));
+                    (
+                        egui::pos2(p.x / scale as f32, p.y / scale as f32),
+                        rect,
+                        scale,
+                    )
                 }
                 None => (
                     monitor
                         .map(|m| egui::pos2(m.x - 8.0, m.y - 48.0))
                         .unwrap_or(egui::pos2(8.0, 8.0)),
                     monitor.map(|m| (0.0, 0.0, m.x, m.y)),
+                    f64::from(cur_ppp),
                 ),
             };
             let (x, y) = config::place((click.x, click.y), (size.x, size.y), mrect);
+            // egui-winit multiplies OuterPosition by the CURRENT window's ppp to get physical
+            // pixels, so hand it command points in that scale, not the target monitor's
+            let cmd = config::to_command_points((x, y), target_scale, cur_ppp);
+            let cmd = egui::pos2(cmd.0, cmd.1);
             let outer = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min);
-            if outer.is_none_or(|p| (p - egui::pos2(x, y)).length() > 1.0) {
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(x, y)));
+            if outer.is_none_or(|p| (p - cmd).length() > 1.0) {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(cmd));
             }
         } else if !self.placed {
             if let Some(m) = monitor {

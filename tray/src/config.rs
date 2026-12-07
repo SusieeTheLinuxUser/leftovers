@@ -214,9 +214,29 @@ pub fn place(
     (x, y)
 }
 
+/// `place()` returns points in the target monitor's scale, but egui-winit multiplies
+/// `ViewportCommand::OuterPosition` by the CURRENT window's pixels-per-point to get physical
+/// pixels. So convert: target points → physical (× target scale) → command points (÷ current ppp).
+pub fn to_command_points(pos: (f32, f32), target_scale: f64, current_ppp: f32) -> (f32, f32) {
+    (
+        pos.0 * target_scale as f32 / current_ppp,
+        pos.1 * target_scale as f32 / current_ppp,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn to_command_points_converts_scales() {
+        // same scale: identity
+        assert_eq!(to_command_points((100.0, 200.0), 1.5, 1.5), (100.0, 200.0));
+        // icon on a 2x monitor, window currently on a 1x one: physical 2x, command in 1x points
+        assert_eq!(to_command_points((100.0, 50.0), 2.0, 1.0), (200.0, 100.0));
+        // reverse: icon on 1x, window on 2x
+        assert_eq!(to_command_points((100.0, 50.0), 1.0, 2.0), (50.0, 25.0));
+    }
 
     #[test]
     fn parse_is_tolerant() {
