@@ -53,10 +53,13 @@ type Fetch = Result<(String, Vec<Value>, Option<i64>), Err>;
 
 // ---------- small helpers ----------
 
+/// The user's home. On Windows that is the user profile (`USERPROFILE`, as `env::home_dir`
+/// reads it since Rust 1.85), never `HOME`: Claude Code and opencode (Node/Bun `os.homedir()`)
+/// and Codex keep their logins there, and MSYS2/Cygwin/some installers set a different `HOME`.
 pub fn home() -> &'static str {
     static H: OnceLock<String> = OnceLock::new();
     H.get_or_init(|| {
-        env::var("HOME").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| {
+        env::var("HOME").ok().filter(|h| !h.is_empty() && cfg!(not(windows))).unwrap_or_else(|| {
             #[allow(deprecated)]
             env::home_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
         })
@@ -1819,7 +1822,11 @@ fn cache_write(path: &str, cache: &Map<String, Value>) -> io::Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     opts.open(&tmp)?
         .write_all(serde_json::to_string(cache)?.as_bytes())?;
-    fs::rename(tmp, path)
+    // Windows: an antivirus or indexer holding the cache can fail the rename. Don't leave the temp
+    // file behind (each tray run has its own pid, so they would pile up in ~/.cache).
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 /// Printed JSON only: a limit with a numeric `used` whose reset has passed reads as refilled (used 0),
@@ -1864,6 +1871,13 @@ pub fn provider_names() -> impl Iterator<Item = &'static str> {
     PROVIDERS.iter().map(|p| p.0)
 }
 
+/// A fetch thread's row. A panic (a parser meeting a reply shape it didn't expect) becomes that
+/// account's error, so its cached numbers still show and the other accounts are unaffected —
+/// the tray app runs this in-process and must not die with it.
+fn joined(name: &'static str, d: &str, row: std::thread::Result<(&'static str, String, Fetch)>) -> (&'static str, String, Fetch) {
+    row.unwrap_or_else(|_| (name, d.to_string(), other("crashed while reading the reply")))
+}
+
 /// Fetch every account (minus `skip`), merge the cache, and return the JSON the widget draws.
 pub fn report(skip: &HashSet<String>) -> Value {
     type Task = (&'static str, String, fn(&str) -> Fetch);
@@ -1896,7 +1910,7 @@ pub fn report(skip: &HashSet<String>) -> Value {
             let job = || (*name, d.clone(), fetch(d));
             std::thread::Builder::new().spawn_scoped(s, job).map_err(|_| job())
         }).collect();
-        handles.into_iter().map(|h| h.map_or_else(|row| row, |h| h.join().expect("fetch thread panicked"))).collect()
+        handles.into_iter().zip(&tasks).map(|(h, (name, d, _))| h.map_or_else(|row| row, |h| joined(name, d, h.join()))).collect()
     });
     for (name, d, fetched) in fetched {
         {
@@ -2757,8 +2771,24 @@ mod tests {
         let mut next = Map::new();
         next.insert("Grok:/h/.grok".into(), json!({"account": "", "limits": []}));
         cache_write(path, &next).unwrap();
-        assert_eq!(Value::Object(cache_read(path)), Value::Object(next));
+        assert_eq!(Value::Object(cache_read(path)), Value::Object(next.clone()));
+        // a failed rename (here: a directory sits at the path) leaves no temp file behind
+        let blocked = d.join("blocked");
+        fs::create_dir_all(blocked.join("x")).unwrap();
+        assert!(cache_write(blocked.to_str().unwrap(), &next).is_err());
+        assert!(!d.join(format!("blocked.{}", std::process::id())).exists(), "temp file left behind");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn panicked_fetch_becomes_an_error_row() {
+        // the tray runs report() in-process: a parser panic must cost one row, not the app
+        let row = std::thread::spawn(|| -> (&'static str, String, Fetch) { panic!("unexpected reply") }).join();
+        let (name, d, fetched) = joined("Claude", "/h/.claude", row);
+        assert_eq!((name, d.as_str()), ("Claude", "/h/.claude"));
+        assert!(matches!(fetched, Err(Err::Other(_))));
+        let ok = std::thread::spawn(|| -> (&'static str, String, Fetch) { ("Codex", "/c".into(), Ok(("a".into(), vec![], None))) }).join();
+        assert!(joined("Codex", "/c", ok).2.is_ok());
     }
 
     #[test]
