@@ -127,6 +127,11 @@ fn fmt_g(x: f64) -> String {
 fn normpath(p: &str) -> String {
     #[cfg(windows)]
     let p = &p.replace('\\', "/");
+    // a drive (`C:`) is a fixed root: `..` must not pop it
+    #[cfg(windows)]
+    if p.len() >= 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':' {
+        return format!("{}{}", &p[..2], normpath(&p[2..]));
+    }
     if p.is_empty() {
         return ".".into();
     }
@@ -3210,6 +3215,8 @@ mod tests {
     fn normpath_takes_backslashes_on_windows() {
         assert_eq!(normpath(r"C:\Users\u\.claude"), normpath("C:/Users/u/.claude/"));
         assert_eq!(normpath(r"\\srv\share\x"), "//srv/share/x");
+        assert_eq!(normpath(r"C:\Users\u\.codex"), "C:/Users/u/.codex");
+        assert_eq!(normpath(r"C:\Users\..\..\.codex"), "C:/.codex");
     }
 
     #[test]
