@@ -1,0 +1,35 @@
+# A `win-v*` tag (e.g. win-v0.1.0-alpha.1) builds leftovers-tray.exe on Windows and publishes it as a
+# GitHub prerelease. Separate from build.yml, whose `v*` tags make the .plasmoid release.
+name: windows-release
+on:
+  push:
+    tags: ["win-v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static  # no vcruntime DLL needed on the user's PC
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # the release step passes its own GH_TOKEN
+      - run: cargo test --workspace
+      - run: cargo build --release -p leftovers-tray
+      - name: Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip="leftovers-tray-${GITHUB_REF_NAME#win-}-windows-x64.zip"
+          cp target/release/leftovers-tray.exe .
+          7z a "$zip" leftovers-tray.exe LICENSE
+          cat > notes.md <<'EOF'
+          **Untested on real hardware.** This Windows build has only run on GitHub's Windows CI machines; nobody has tried it on a real PC yet. Bug reports are very welcome.
+
+          - Unzip and run `leftovers-tray.exe`. Windows SmartScreen will warn that the app is from an unknown publisher (the exe isn't code-signed): click **More info → Run anyway**.
+          - Left-click the tray icon for the bars, pace markers and best pick; right-click for Refresh now, Settings… (names, order, which providers, refresh interval), Start with Windows, About and Quit. Hover it for the best-pick line.
+          - It reads the same logins as the Linux widget, under your user profile (`%USERPROFILE%\.claude`, `.codex`, …). See the README's Windows section.
+          EOF
+          gh release create "$GITHUB_REF_NAME" "$zip" --prerelease --title "Leftovers for Windows ${GITHUB_REF_NAME#win-}" --notes-file notes.md

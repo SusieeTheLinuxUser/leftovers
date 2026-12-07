@@ -71,6 +71,30 @@ Then add **Leftovers** to a panel or the desktop. The store package has a ready-
 
 Debug the data side with `target/release/leftovers` (it prints the JSON the widget draws); `cargo test` runs the parser tests.
 
+## Windows (preview)
+
+**Untested on real hardware**: the Windows build has only run on GitHub's Windows CI machines so far. Bug reports are very welcome.
+
+1. Download `leftovers-tray-…-windows-x64.zip` from the newest `win-v…` prerelease on the
+   [Releases page](https://github.com/SusieeTheLinuxUser/leftovers/releases) and unzip it anywhere.
+2. Run `leftovers-tray.exe`. The exe isn't code-signed, so Windows SmartScreen says "Windows protected your PC":
+   click **More info → Run anyway**.
+3. A tray icon appears. Windows hides new icons behind the **^** arrow, so the first run shows a tip: drag the icon
+   from **^** onto the taskbar to keep it visible (**Open taskbar settings** has the same switch). The tip is under
+   **About → Show pin tip** later.
+4. Hover the icon for the best-pick line. Left-click it for the card: the same bars, pace markers and best pick as
+   the Plasma widget (click outside it or press Esc to close). Right-click for **Refresh now**, **Settings…**,
+   **Start with Windows**, **About** and **Quit**.
+
+**Settings…** sets account names, which providers to show and in what order, and how often to refresh (1–60
+minutes, 5 by default). **Save** applies them at once, no restart. They live in
+`%USERPROFILE%\.config\leftovers\tray.json`. **Start with Windows** adds the app to your sign-in apps (no admin needed).
+
+It reads the same logins as on Linux, under your user profile (`%USERPROFILE%\.claude`, `.codex`, `.grok`,
+`.vibe`, `.local\share\opencode`, …) and shares the cache file. Not on Windows yet: Mistral keys kept only in the
+Windows Credential Manager (set `MISTRAL_API_KEY` or put it in `%USERPROFILE%\.vibe\.env`), and CLIs installed only
+as npm `.cmd` shims (like `fx`).
+
 ## License
 
 MIT, see [LICENSE](LICENSE).

@@ -55,9 +55,9 @@ jobs:
             HOME="$d" USERPROFILE="$d" VIBE_TEST_DISABLE_KEYRING=1 target/release/leftovers.exe)
           echo "$out"
           test "$out" = '{"providers":[]}'
-      # The tray app on made-up numbers (no logins on CI): it must start, open its popup and stay up.
-      # The screenshot is the run's `tray-popup` artifact, the only look at the UI on real Windows.
-      - name: Tray popup screenshot
+      # The tray app on made-up numbers (no logins on CI): it must start, open each view and stay up.
+      # The screenshots are the run's `tray-popup` artifact, the only look at the UI on real Windows.
+      - name: Tray screenshots
         shell: pwsh
         run: |
           $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -76,17 +76,21 @@ jobs:
           ) } | ConvertTo-Json -Depth 6
           Set-Content demo.json $demo -Encoding utf8NoBOM
           $env:LEFTOVERS_TRAY_DEMO = "$PWD\demo.json"
-          $p = Start-Process target\release\leftovers-tray.exe -PassThru
-          Start-Sleep 20
-          if ($p.HasExited) { throw "leftovers-tray exited early with code $($p.ExitCode)" }
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
-          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-          $bmp.Save("$PWD\popup.png")
-          Stop-Process $p
+          foreach ($view in "popup", "settings", "about", "pin") {
+            $env:LEFTOVERS_TRAY_DEMO_VIEW = $view
+            $p = Start-Process target\release\leftovers-tray.exe -PassThru
+            Start-Sleep 12
+            if ($p.HasExited) { throw "leftovers-tray ($view) exited early with code $($p.ExitCode)" }
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("$PWD\$view.png")
+            Stop-Process $p
+            Start-Sleep 2
+          }
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: tray-popup
-          path: popup.png
+          path: "*.png"

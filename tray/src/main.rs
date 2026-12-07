@@ -1,9 +1,11 @@
-//! `leftovers-tray`: a tray icon whose tooltip is the best-pick line; a left click opens a small
-//! popup with the Plasma widget's bars, pace markers and best pick. Built for Windows (macOS
-//! later); on Linux there is no tray, so the popup just opens (handy for development).
+//! `leftovers-tray`: a tray icon whose tooltip is the best-pick line. A left click opens a small
+//! popup with the Plasma widget's bars, pace markers and best pick; a right click opens the menu
+//! (Refresh now, Settings…, Start with Windows, About, Quit). Built for Windows (macOS later); on
+//! Linux there is no tray, so the popup just opens (handy for development).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use eframe::egui::{self, Color32, RichText, Sense, Ui, ViewportCommand};
+use eframe::egui::{self, Color32, RichText, Sense, Ui, ViewportCommand, WindowLevel};
+use leftovers_tray::settings::Draft;
 use leftovers_tray::{config, logic};
 use serde_json::Value;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -12,15 +14,39 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const WIDTH: f32 = 360.0;
 /// Below this % left a bar turns red and gets " !" (the widget's default "Warn below").
 const WARN_LEFT: f64 = 30.0;
-const REFRESH: Duration = Duration::from_secs(300);
+const URL: &str = "https://github.com/SusieeTheLinuxUser/leftovers";
+/// The value name under HKCU\…\Run for "Start with Windows".
+#[cfg(windows)]
+const RUN_NAME: &str = "Leftovers";
 
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))] // the menu items are tray-only
 enum Msg {
     Data(Vec<Value>),
     /// Show or hide the popup; the click position in physical pixels, when there is one.
     Toggle(Option<(f64, f64)>),
+    Settings,
+    About,
+    PinTip,
+    #[cfg(windows)]
+    Autostart,
     Refresh,
     Quit,
+}
+
+/// What the one window shows: the popup, or one of the small dialogs.
+enum View {
+    Panel,
+    Settings(Draft),
+    About,
+    PinTip,
+}
+
+/// A button the dialogs' UI code reports back, handled once the frame is drawn.
+enum Act {
+    Close,
+    Save,
+    Open(&'static str),
+    PinTip,
 }
 
 fn main() -> eframe::Result {
@@ -48,18 +74,32 @@ fn now() -> f64 {
         .map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// Fetches every 5 minutes, or at once on `Msg::Refresh`. `LEFTOVERS_TRAY_DEMO=<file.json>`
-/// shows that file instead of fetching and opens the popup once (CI's screenshot check).
+/// A URL or `ms-settings:` page in the system's default handler.
+fn open(target: &str) {
+    let cmd = if cfg!(windows) {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(cmd).arg(target).spawn();
+}
+
+/// Fetches every `refresh_minutes`, or at once on `Msg::Refresh` and after Settings are saved.
+/// `LEFTOVERS_TRAY_DEMO=<file.json>` shows that file instead of fetching and, once it is loaded,
+/// opens the popup, or the dialog `LEFTOVERS_TRAY_DEMO_VIEW` names (settings, about, pin): CI's
+/// screenshot check.
 fn refresher(tx: Sender<Msg>, wake: Receiver<()>, ctx: egui::Context) {
     let demo = std::env::var_os("LEFTOVERS_TRAY_DEMO");
+    let mut first = true;
     loop {
+        let cfg = config::load();
         let data = match &demo {
             Some(file) => std::fs::read_to_string(file)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok()),
-            None => Some(leftovers::report(
-                &config::load().hidden.into_iter().collect(),
-            )),
+            None => Some(leftovers::report(&cfg.hidden.into_iter().collect())),
         };
         let providers = data
             .and_then(|v: Value| v["providers"].as_array().cloned())
@@ -67,8 +107,18 @@ fn refresher(tx: Sender<Msg>, wake: Receiver<()>, ctx: egui::Context) {
         if tx.send(Msg::Data(providers)).is_err() {
             return;
         }
+        if demo.is_some() && std::mem::take(&mut first) {
+            let view = std::env::var("LEFTOVERS_TRAY_DEMO_VIEW").unwrap_or_default();
+            let _ = tx.send(match view.as_str() {
+                "settings" => Msg::Settings,
+                "about" => Msg::About,
+                "pin" => Msg::PinTip,
+                _ => Msg::Toggle(None),
+            });
+        }
         ctx.request_repaint();
-        if let Err(mpsc::RecvTimeoutError::Disconnected) = wake.recv_timeout(REFRESH) {
+        let every = Duration::from_secs(cfg.refresh_minutes * 60);
+        if let Err(mpsc::RecvTimeoutError::Disconnected) = wake.recv_timeout(every) {
             return;
         }
     }
@@ -80,6 +130,7 @@ struct App {
     providers: Vec<Value>,
     loaded: bool,
     cfg: config::Config,
+    view: View,
     visible: bool,
     /// Got focus since it was shown: losing it again hides the popup.
     focused_once: bool,
@@ -87,6 +138,9 @@ struct App {
     hidden_at: Option<Instant>,
     /// Where the popup goes, in points (None: the monitor's bottom-right corner).
     anchor: Option<egui::Pos2>,
+    /// A dialog is centred once when it opens, then stays where the user drags it.
+    placed: bool,
+    save_error: Option<String>,
     /// Without a tray icon nothing could reopen the popup, so hiding it quits instead.
     has_tray: bool,
     #[cfg(any(windows, target_os = "macos"))]
@@ -107,19 +161,33 @@ impl App {
         let has_tray = tray.is_some();
         #[cfg(not(any(windows, target_os = "macos")))]
         let has_tray = false;
-        if !has_tray || std::env::var_os("LEFTOVERS_TRAY_DEMO").is_some() {
-            let _ = tx.send(Msg::Toggle(None)); // no tray to click (or CI): just show it
+        // The exe may have moved since "Start with Windows" was ticked: point the value at it again.
+        #[cfg(windows)]
+        if has_tray && leftovers_tray::autostart::enabled(RUN_NAME) {
+            if let Ok(exe) = std::env::current_exe() {
+                leftovers_tray::autostart::set(RUN_NAME, &exe.display().to_string(), true);
+            }
+        }
+        let cfg = config::load();
+        let demo = std::env::var_os("LEFTOVERS_TRAY_DEMO").is_some(); // the refresher opens it
+        if !has_tray && !demo {
+            let _ = tx.send(Msg::Toggle(None)); // no tray to click: just show it
+        } else if cfg!(windows) && has_tray && !demo && !cfg.pin_tip_dismissed {
+            let _ = tx.send(Msg::PinTip); // first run: new tray icons hide under ^
         }
         Self {
             rx,
             wake,
             providers: vec![],
             loaded: false,
-            cfg: config::load(),
+            cfg,
+            view: View::Panel,
             visible: false,
             focused_once: false,
             hidden_at: None,
             anchor: None,
+            placed: false,
+            save_error: None,
             has_tray,
             #[cfg(any(windows, target_os = "macos"))]
             tray,
@@ -138,90 +206,242 @@ impl App {
         }
     }
 
+    /// Switch the window to `view`: the popup is borderless and on top, a dialog is a normal window.
+    fn show(&mut self, ctx: &egui::Context, view: View) {
+        let (title, dialog) = match view {
+            View::Panel => ("Leftovers", false),
+            View::Settings(_) => ("Leftovers settings", true),
+            View::About => ("About Leftovers", true),
+            View::PinTip => ("Keep Leftovers visible", true),
+        };
+        ctx.send_viewport_cmd(ViewportCommand::Title(title.into()));
+        ctx.send_viewport_cmd(ViewportCommand::Decorations(dialog));
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if dialog {
+            WindowLevel::Normal
+        } else {
+            WindowLevel::AlwaysOnTop
+        }));
+        self.view = view;
+        self.placed = false;
+        self.save_error = None;
+        self.set_visible(ctx, true);
+    }
+
+    /// Hide the window. Closing the pin tip in any way counts as "Got it".
+    fn close(&mut self, ctx: &egui::Context) {
+        if matches!(self.view, View::PinTip) {
+            let mut cfg = config::load();
+            cfg.pin_tip_dismissed = true;
+            let _ = config::save(&cfg);
+            self.cfg = cfg;
+        }
+        self.set_visible(ctx, false);
+    }
+
+    /// Settings' Save: merged into the file as it is now (so hand edits to other keys survive),
+    /// then the refresher runs at once with the new hidden list and interval.
+    fn save(&mut self, ctx: &egui::Context) {
+        let View::Settings(d) = &self.view else {
+            return;
+        };
+        let cfg = d.apply(&config::load());
+        match config::save(&cfg) {
+            Ok(()) => {
+                self.cfg = cfg;
+                let _ = self.wake.send(());
+                self.close(ctx);
+            }
+            Err(e) => {
+                self.save_error = Some(format!("Couldn't save {}: {e}", config::path().display()))
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn toggle_autostart(&self) {
+        use leftovers_tray::autostart;
+        let on = !autostart::enabled(RUN_NAME);
+        if let Ok(exe) = std::env::current_exe() {
+            autostart::set(RUN_NAME, &exe.display().to_string(), on);
+        }
+        if let Some(t) = &self.tray {
+            t.set_autostart(autostart::enabled(RUN_NAME)); // the real state, even if reg failed
+        }
+    }
+
     fn quit(&mut self) -> ! {
         #[cfg(any(windows, target_os = "macos"))]
         drop(self.tray.take()); // removes the icon now, not when Windows next notices the dead process
         std::process::exit(0)
     }
+}
 
-    fn tint(&self, ui: &Ui, provider: &str) -> Color32 {
-        let dark = ui.visuals().dark_mode;
-        let hex = match provider {
-            "Nous" if !dark => "#a16207",
-            "OpenCode" if !dark => "#047857",
-            "Claude" => "#d97757",
-            "Antigravity" => "#4c8bf5",
-            "OpenRouter" => "#8b8ff8",
-            "Mistral" => "#ff7000",
-            "OpenCode" => "#34d399",
-            "fx" => "#f472b6",
-            "Kiro" => "#a855f7",
-            "Nous" => "#facc15",
-            _ => return ui.visuals().selection.bg_fill,
-        };
-        Color32::from_hex(hex).unwrap_or(ui.visuals().selection.bg_fill)
+fn tint(ui: &Ui, provider: &str) -> Color32 {
+    let dark = ui.visuals().dark_mode;
+    let hex = match provider {
+        "Nous" if !dark => "#a16207",
+        "OpenCode" if !dark => "#047857",
+        "Claude" => "#d97757",
+        "Antigravity" => "#4c8bf5",
+        "OpenRouter" => "#8b8ff8",
+        "Mistral" => "#ff7000",
+        "OpenCode" => "#34d399",
+        "fx" => "#f472b6",
+        "Kiro" => "#a855f7",
+        "Nous" => "#facc15",
+        _ => return ui.visuals().selection.bg_fill,
+    };
+    Color32::from_hex(hex).unwrap_or(ui.visuals().selection.bg_fill)
+}
+
+/// The popup: best pick, then every account's bars.
+fn panel(ui: &mut Ui, providers: &[Value], cfg: &config::Config, loaded: bool, now: f64) {
+    if let Some(line) = logic::best_pick_line(providers, &cfg.names, &cfg.order, now) {
+        ui.label(RichText::new(line).strong());
+        ui.separator();
     }
-
-    fn content(&self, ui: &mut Ui, now: f64) {
-        if let Some(line) =
-            logic::best_pick_line(&self.providers, &self.cfg.names, &self.cfg.order, now)
-        {
-            ui.label(RichText::new(line).strong());
-            ui.separator();
-        }
-        if self.providers.is_empty() {
-            ui.label(if self.loaded {
-                "No logins found. Sign in to a supported CLI first."
-            } else {
-                "Loading…"
+    if providers.is_empty() {
+        ui.label(if loaded {
+            "No logins found. Sign in to a supported CLI first."
+        } else {
+            "Loading…"
+        });
+    }
+    for g in logic::groups(providers, &cfg.order) {
+        let n = g.accounts.len();
+        for (k, &i) in g.accounts.iter().enumerate() {
+            let p = &providers[i];
+            let account = p["account"].as_str().unwrap_or("");
+            let tint = tint(ui, &g.name);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&g.name).strong().color(tint));
+                let name = logic::lookup(&cfg.names, &g.name, account);
+                let who = if !name.is_empty() {
+                    name
+                } else if n > 1 {
+                    format!("{}/{n}", k + 1)
+                } else {
+                    String::new()
+                };
+                ui.label(RichText::new(who).weak()); // the email stays hidden, like the widget's blur
             });
-        }
-        for g in logic::groups(&self.providers, &self.cfg.order) {
-            let n = g.accounts.len();
-            for (k, &i) in g.accounts.iter().enumerate() {
-                let p = &self.providers[i];
-                let account = p["account"].as_str().unwrap_or("");
-                let tint = self.tint(ui, &g.name);
-                ui.horizontal(|ui| {
-                    let head = ui.add(
-                        egui::Label::new(RichText::new(&g.name).strong().color(tint))
-                            .sense(Sense::click()),
-                    );
-                    let name = logic::lookup(&self.cfg.names, &g.name, account);
-                    let who = if !name.is_empty() {
-                        name
-                    } else if n > 1 {
-                        format!("{}/{n}", k + 1)
-                    } else {
-                        String::new()
-                    };
-                    ui.label(RichText::new(who).weak());
-                    // the email stays hidden, like the widget's blur; the key goes to the clipboard
-                    if !account.is_empty()
-                        && head
-                            .on_hover_text("Click to copy this account's key for tray.json")
-                            .clicked()
-                    {
-                        ui.ctx().copy_text(format!("{}|{account}", g.name));
-                    }
-                });
-                let limits = p["limits"].as_array().map_or(&[][..], Vec::as_slice);
-                if let Some(err) = p["error"].as_str().filter(|e| !e.is_empty()) {
-                    let pre = if limits.is_empty() {
-                        ""
-                    } else {
-                        "last known numbers · "
-                    };
-                    ui.label(RichText::new(format!("{pre}{err}")).small().weak());
-                }
-                let tickets = p["tickets"].as_i64().unwrap_or(0);
-                for (j, l) in limits.iter().enumerate() {
-                    bar(ui, l, if j == 0 { tickets } else { 0 }, tint, now);
-                }
-                ui.add_space(6.0);
+            let limits = p["limits"].as_array().map_or(&[][..], Vec::as_slice);
+            if let Some(err) = p["error"].as_str().filter(|e| !e.is_empty()) {
+                let pre = if limits.is_empty() {
+                    ""
+                } else {
+                    "last known numbers · "
+                };
+                ui.label(RichText::new(format!("{pre}{err}")).small().weak());
             }
+            let tickets = p["tickets"].as_i64().unwrap_or(0);
+            for (j, l) in limits.iter().enumerate() {
+                bar(ui, l, if j == 0 { tickets } else { 0 }, tint, now);
+            }
+            ui.add_space(6.0);
         }
     }
+}
+
+fn settings(ui: &mut Ui, d: &mut Draft, error: Option<&str>) -> Option<Act> {
+    let mut act = None;
+    ui.heading("Providers");
+    ui.label(
+        RichText::new("Unticked ones aren't fetched or shown. The popup uses this order.").weak(),
+    );
+    let (n, mut swap) = (d.providers.len(), None);
+    for (i, p) in d.providers.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut p.shown, p.name.as_str());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(i + 1 < n, egui::Button::new("↓").small())
+                    .clicked()
+                {
+                    swap = Some((i, false));
+                }
+                if ui
+                    .add_enabled(i > 0, egui::Button::new("↑").small())
+                    .clicked()
+                {
+                    swap = Some((i, true));
+                }
+            });
+        });
+    }
+    match swap {
+        Some((i, true)) => d.move_up(i),
+        Some((i, false)) => d.move_down(i),
+        None => {}
+    }
+    if ui.button("Reset to A–Z").clicked() {
+        d.reset_order();
+    }
+    ui.separator();
+    ui.heading("Account names");
+    if d.accounts.is_empty() {
+        ui.label(RichText::new("No accounts to name in the last refresh.").weak());
+    }
+    egui::Grid::new("names").num_columns(2).show(ui, |ui| {
+        for a in &mut d.accounts {
+            ui.label(&a.label).on_hover_text(&a.account);
+            ui.add(egui::TextEdit::singleline(&mut a.name).hint_text("name"));
+            ui.end_row();
+        }
+    });
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label("Refresh every");
+        ui.add(egui::DragValue::new(&mut d.refresh_minutes).range(1..=60));
+        ui.label("minutes");
+    });
+    if let Some(e) = error {
+        ui.colored_label(ui.visuals().error_fg_color, e);
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if ui.button("Save").clicked() {
+            act = Some(Act::Save);
+        }
+        if ui.button("Cancel").clicked() {
+            act = Some(Act::Close);
+        }
+    });
+    act
+}
+
+fn about(ui: &mut Ui) -> Option<Act> {
+    let mut act = None;
+    ui.heading(format!("Leftovers {}", env!("CARGO_PKG_VERSION")));
+    ui.label("How much of each AI plan you have left, like the Plasma widget.");
+    ui.label(RichText::new("Preview build: not tested on real Windows PCs yet.").weak());
+    if ui.link(URL).clicked() {
+        act = Some(Act::Open(URL));
+    }
+    ui.add_space(6.0);
+    if ui.button("Show pin tip").clicked() {
+        act = Some(Act::PinTip);
+    }
+    act
+}
+
+fn pin_tip(ui: &mut Ui) -> Option<Act> {
+    let mut act = None;
+    ui.label("Windows hides new tray icons under the ^ arrow.");
+    ui.label(
+        RichText::new("Drag the leftovers icon from ^ onto the taskbar to keep it visible.")
+            .strong(),
+    );
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if ui.button("Open taskbar settings").clicked() {
+            act = Some(Act::Open("ms-settings:taskbar"));
+        }
+        if ui.button("Got it").clicked() {
+            act = Some(Act::Close);
+        }
+    });
+    act
 }
 
 /// One limit row, like Bar.qml: label, 🎟, countdown, pace hint, "N days left", % or value, then the bar.
@@ -343,6 +563,10 @@ impl eframe::App for App {
                         )));
                     }
                 }
+                // A tray click while a dialog is open just brings the dialog back to the front.
+                Msg::Toggle(_) if self.visible && !matches!(self.view, View::Panel) => {
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
                 Msg::Toggle(click) => {
                     if self.visible {
                         self.set_visible(ctx, false);
@@ -354,9 +578,18 @@ impl eframe::App for App {
                         self.anchor =
                             click.map(|(x, y)| egui::pos2(x as f32 / ppp, y as f32 / ppp));
                         self.cfg = config::load();
-                        self.set_visible(ctx, true);
+                        self.show(ctx, View::Panel);
                     }
                 }
+                Msg::Settings => {
+                    self.cfg = config::load();
+                    let draft = Draft::new(&self.cfg, &self.providers);
+                    self.show(ctx, View::Settings(draft));
+                }
+                Msg::About => self.show(ctx, View::About),
+                Msg::PinTip => self.show(ctx, View::PinTip),
+                #[cfg(windows)]
+                Msg::Autostart => self.toggle_autostart(),
                 Msg::Refresh => {
                     let _ = self.wake.send(());
                 }
@@ -364,48 +597,85 @@ impl eframe::App for App {
             }
         }
         if self.visible {
-            match ctx.input(|i| i.viewport().focused) {
-                Some(true) => self.focused_once = true,
-                Some(false) if self.focused_once => {
-                    self.set_visible(ctx, false);
-                    self.hidden_at = Some(Instant::now());
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose); // the title bar's X only hides
+                self.close(ctx);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.close(ctx);
+            } else if matches!(self.view, View::Panel) {
+                match ctx.input(|i| i.viewport().focused) {
+                    Some(true) => self.focused_once = true,
+                    Some(false) if self.focused_once => {
+                        self.set_visible(ctx, false);
+                        self.hidden_at = Some(Instant::now());
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.set_visible(ctx, false);
             }
         }
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let now = now();
-        let frame = egui::Frame::window(ui.style()).corner_radius(0.0);
-        let shown = frame.show(ui, |ui| {
-            ui.set_width(WIDTH - 2.0 * frame.inner_margin.leftf() - 2.0);
-            self.content(ui, now)
-        });
-        // Fit the window to the content, then place it next to the click.
         let ctx = ui.ctx().clone();
         let monitor = ctx.input(|i| i.viewport().monitor_size);
         let max_h = monitor.map_or(800.0, |m| m.y * 0.8);
+        let is_panel = matches!(self.view, View::Panel);
+        let frame = if is_panel {
+            egui::Frame::window(ui.style()).corner_radius(0.0)
+        } else {
+            egui::Frame::central_panel(ui.style())
+        };
+        let mut act = None;
+        let shown = frame.show(ui, |ui| {
+            ui.set_width(WIDTH - 2.0 * frame.inner_margin.leftf() - 2.0);
+            egui::ScrollArea::vertical()
+                .max_height(max_h - 40.0)
+                .show(ui, |ui| {
+                    act = match &mut self.view {
+                        View::Panel => {
+                            panel(ui, &self.providers, &self.cfg, self.loaded, now);
+                            None
+                        }
+                        View::Settings(d) => settings(ui, d, self.save_error.as_deref()),
+                        View::About => about(ui),
+                        View::PinTip => pin_tip(ui),
+                    }
+                });
+        });
+        match act {
+            Some(Act::Close) => self.close(&ctx),
+            Some(Act::Save) => self.save(&ctx),
+            Some(Act::Open(target)) => open(target),
+            Some(Act::PinTip) => self.show(&ctx, View::PinTip),
+            None => {}
+        }
+        // Fit the window to the content, then place it: the popup next to the click, a dialog centred.
         let size = egui::vec2(WIDTH, shown.response.rect.height().min(max_h).ceil());
         let inner = ctx.input(|i| i.viewport().inner_rect).map(|r| r.size());
         if inner.is_none_or(|s| (s - size).length() > 1.0) {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         }
-        let click = self
-            .anchor
-            .or(monitor.map(|m| egui::pos2(m.x - 8.0, m.y - 48.0)))
-            .unwrap_or(egui::pos2(8.0, 8.0));
-        let (x, y) = config::place(
-            (click.x, click.y),
-            (size.x, size.y),
-            monitor.map(|m| (m.x, m.y)),
-        );
-        let outer = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min);
-        if outer.is_none_or(|p| (p - egui::pos2(x, y)).length() > 1.0) {
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(x, y)));
+        if is_panel {
+            let click = self
+                .anchor
+                .or(monitor.map(|m| egui::pos2(m.x - 8.0, m.y - 48.0)))
+                .unwrap_or(egui::pos2(8.0, 8.0));
+            let (x, y) = config::place(
+                (click.x, click.y),
+                (size.x, size.y),
+                monitor.map(|m| (m.x, m.y)),
+            );
+            let outer = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min);
+            if outer.is_none_or(|p| (p - egui::pos2(x, y)).length() > 1.0) {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(x, y)));
+            }
+        } else if !self.placed {
+            if let Some(m) = monitor {
+                let corner = ((m - size) / 2.0).max(egui::Vec2::ZERO);
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(corner.to_pos2()));
+            }
+            self.placed = true;
         }
         ctx.request_repaint_after(Duration::from_secs(30)); // countdowns
     }
@@ -416,34 +686,63 @@ mod tray {
     use super::Msg;
     use eframe::egui;
     use std::sync::mpsc::Sender;
-    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    #[cfg(windows)]
+    use tray_icon::menu::CheckMenuItem;
+    use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
     use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-    pub struct Tray(TrayIcon);
+    pub struct Tray {
+        icon: TrayIcon,
+        #[cfg(windows)]
+        autostart: CheckMenuItem,
+    }
 
     impl Tray {
         /// None when the OS refuses the icon; the popup then opens at once, and closing it quits.
         pub fn new(tx: Sender<Msg>, ctx: egui::Context) -> Option<Self> {
-            let (refresh, quit) = (
-                MenuItem::new("Refresh now", true, None),
-                MenuItem::new("Quit", true, None),
+            let item = |text: &str| MenuItem::new(text, true, None);
+            let (refresh, settings, about, quit) = (
+                item("Refresh now"),
+                item("Settings…"),
+                item("About"),
+                item("Quit"),
             );
+            #[allow(unused_mut)] // only Windows adds the autostart item
+            let mut actions: Vec<(MenuId, fn() -> Msg)> = vec![
+                (refresh.id().clone(), || Msg::Refresh),
+                (settings.id().clone(), || Msg::Settings),
+                (about.id().clone(), || Msg::About),
+                (quit.id().clone(), || Msg::Quit),
+            ];
+            let sep = PredefinedMenuItem::separator();
+            #[cfg(windows)]
+            let autostart = CheckMenuItem::new(
+                "Start with Windows",
+                true,
+                leftovers_tray::autostart::enabled(super::RUN_NAME),
+                None,
+            );
+            #[cfg(windows)]
+            actions.push((autostart.id().clone(), || Msg::Autostart));
             let menu = Menu::new();
-            menu.append_items(&[&refresh, &PredefinedMenuItem::separator(), &quit])
-                .ok()?;
-            let ids = (refresh.id().clone(), quit.id().clone());
+            menu.append_items(&[
+                &refresh,
+                &sep,
+                &settings,
+                #[cfg(windows)]
+                &autostart,
+                &about,
+                &sep,
+                &quit,
+            ])
+            .ok()?;
             {
                 let (tx, ctx) = (tx.clone(), ctx.clone());
                 MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
-                    let msg = if e.id == ids.0 {
-                        Msg::Refresh
-                    } else if e.id == ids.1 {
-                        Msg::Quit
-                    } else {
-                        return;
-                    };
-                    let _ = tx.send(msg);
-                    ctx.request_repaint();
+                    if let Some((_, msg)) = actions.iter().find(|(id, _)| *id == e.id) {
+                        let _ = tx.send(msg());
+                        ctx.request_repaint();
+                    }
                 })));
             }
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
@@ -463,12 +762,22 @@ mod tray {
                 .with_tooltip("Leftovers: loading…")
                 .with_menu(Box::new(menu))
                 .with_menu_on_left_click(false)
-                .build();
-            icon.ok().map(Tray)
+                .build()
+                .ok()?;
+            Some(Tray {
+                icon,
+                #[cfg(windows)]
+                autostart,
+            })
         }
 
         pub fn set_tooltip(&self, text: &str) {
-            let _ = self.0.set_tooltip(Some(text));
+            let _ = self.icon.set_tooltip(Some(text));
+        }
+
+        #[cfg(windows)]
+        pub fn set_autostart(&self, on: bool) {
+            self.autostart.set_checked(on);
         }
     }
 

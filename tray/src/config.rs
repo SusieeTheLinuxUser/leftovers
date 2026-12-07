@@ -1,20 +1,10 @@
 //! The tray's own settings: `~/.config/leftovers/tray.json` (under the user profile on Windows),
-//! read again on every refresh so edits apply without a restart.
+//! written by the tray's Settings window and re-read on every refresh so edits apply live.
 
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-/// What a fresh `tray.json` looks like (written by the tray's "Edit names…" menu item).
-pub const TEMPLATE: &str = r#"{
-  "names": {
-    "Claude|you@example.com": "Claude Uni"
-  },
-  "order": [],
-  "hidden": []
-}
-"#;
-
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     /// `{"<provider>|<account>": "Name"}`, the widget's `accountNames`.
     pub names: Map<String, Value>,
@@ -22,6 +12,22 @@ pub struct Config {
     pub order: Vec<String>,
     /// Providers not fetched or shown (the widget's unticked ones).
     pub hidden: Vec<String>,
+    /// Minutes between refreshes, clamped to 1..=60 when read.
+    pub refresh_minutes: u64,
+    /// Whether the "pin the widget" tip has been dismissed for good.
+    pub pin_tip_dismissed: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            names: Map::new(),
+            order: Vec::new(),
+            hidden: Vec::new(),
+            refresh_minutes: 5,
+            pin_tip_dismissed: false,
+        }
+    }
 }
 
 pub fn path() -> PathBuf {
@@ -31,7 +37,7 @@ pub fn path() -> PathBuf {
         .join("tray.json")
 }
 
-/// Tolerant, like names.js `parse`: a missing file, bad JSON or a wrong-typed field is just empty.
+/// Tolerant, like names.js `parse`: bad JSON or a wrong-typed field is just the default.
 pub fn parse(text: &str) -> Config {
     let v: Value = serde_json::from_str(text).unwrap_or_default();
     let strings = |k: &str| -> Vec<String> {
@@ -51,11 +57,58 @@ pub fn parse(text: &str) -> Config {
             .unwrap_or_default(),
         order: strings("order"),
         hidden: strings("hidden"),
+        refresh_minutes: v
+            .get("refresh_minutes")
+            .and_then(Value::as_u64)
+            .unwrap_or(5)
+            .clamp(1, 60),
+        pin_tip_dismissed: v
+            .get("pin_tip_dismissed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     }
 }
 
+/// Pretty JSON for the file: exactly the five keys, in this order, with a trailing newline.
+pub fn to_json(cfg: &Config) -> String {
+    let mut s = serde_json::to_string_pretty(&serde_json::json!({
+        "names": cfg.names,
+        "order": cfg.order,
+        "hidden": cfg.hidden,
+        "refresh_minutes": cfg.refresh_minutes,
+        "pin_tip_dismissed": cfg.pin_tip_dismissed,
+    }))
+    .expect("Config serialises to JSON");
+    s.push('\n');
+    s
+}
+
 pub fn load() -> Config {
-    parse(&std::fs::read_to_string(path()).unwrap_or_default())
+    load_from(&path())
+}
+
+/// The config at `path`, or `Config::default()` when the file is missing or unreadable.
+pub fn load_from(path: &std::path::Path) -> Config {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse(&text),
+        Err(_) => Config::default(),
+    }
+}
+
+pub fn save(cfg: &Config) -> std::io::Result<()> {
+    save_to(&path(), cfg)
+}
+
+/// Write the config to `path` via a sibling `.tmp` file, creating parent directories as needed.
+pub fn save_to(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
+    std::fs::write(&tmp, to_json(cfg))?;
+    std::fs::rename(tmp, path)
 }
 
 /// The tray tooltip: the best-pick line, cut to the 127 characters a Windows tooltip holds.
@@ -97,13 +150,83 @@ mod tests {
             parse(r#"{"names": [], "order": "x", "hidden": [1, "Kiro"]}"#).hidden,
             vec!["Kiro"]
         );
-        let c = parse(TEMPLATE);
+        let c = parse(r#"{"names": {"Claude|you@example.com": "Claude Uni"}}"#);
         assert_eq!(c.names["Claude|you@example.com"], "Claude Uni");
         assert!(c.order.is_empty() && c.hidden.is_empty());
         assert!(
             path().ends_with(".config/leftovers/tray.json")
                 || path().ends_with(r".config\leftovers\tray.json")
         );
+    }
+
+    #[test]
+    fn to_json_round_trips() {
+        let mut names = Map::new();
+        names.insert(
+            "Claude|you@example.com".into(),
+            Value::String("Claude Uni".into()),
+        );
+        let c = Config {
+            names,
+            order: vec!["Claude".into()],
+            hidden: vec!["Kiro".into()],
+            refresh_minutes: 15,
+            pin_tip_dismissed: true,
+        };
+        assert_eq!(parse(&to_json(&c)), c);
+        assert_eq!(parse(&to_json(&Config::default())), Config::default());
+    }
+
+    #[test]
+    fn refresh_minutes_clamped() {
+        let rm = |extra: &str| parse(&format!(r#"{{"refresh_minutes": {extra}}}"#)).refresh_minutes;
+        assert_eq!(rm("0"), 1);
+        assert_eq!(rm("999"), 60);
+        assert_eq!(rm("-3"), 5);
+        assert_eq!(rm(r#""10""#), 5);
+        assert_eq!(parse("{}").refresh_minutes, 5);
+    }
+
+    #[test]
+    fn to_json_default_keys_in_order() {
+        let s = to_json(&Config::default());
+        assert!(s.contains("\"refresh_minutes\": 5"));
+        let mut at = 0;
+        for key in [
+            "\"names\"",
+            "\"order\"",
+            "\"hidden\"",
+            "\"refresh_minutes\"",
+            "\"pin_tip_dismissed\"",
+        ] {
+            let i = s[at..].find(key).expect("key present") + at;
+            assert!(i >= at, "keys out of order");
+            at = i;
+        }
+        assert!(s.ends_with('\n'));
+    }
+
+    #[test]
+    fn save_to_then_load_from() {
+        let dir = std::env::temp_dir().join(format!("leftovers-tray-test-{}", std::process::id()));
+        let file = dir.join("a/b/tray.json");
+        let mut names = Map::new();
+        names.insert("Kiro|me@example.com".into(), Value::String("Kiro".into()));
+        let c = Config {
+            names,
+            order: vec!["Kiro".into()],
+            hidden: vec!["Claude".into()],
+            refresh_minutes: 15,
+            pin_tip_dismissed: true,
+        };
+        save_to(&file, &c).expect("save succeeds");
+        assert_eq!(load_from(&file), c);
+        let saved = std::fs::read_to_string(&file).expect("file written");
+        assert_eq!(saved, to_json(&c));
+        assert!(!dir.join("a/b/tray.json.tmp").exists(), "no .tmp left");
+        let missing = dir.join("a/b/missing.json");
+        assert_eq!(load_from(&missing), Config::default());
+        std::fs::remove_dir_all(&dir).expect("temp dir removed");
     }
 
     #[test]
