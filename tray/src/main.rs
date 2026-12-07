@@ -63,6 +63,7 @@ fn main() -> eframe::Result {
     // second icon that doubles every provider request.
     #[cfg(windows)]
     let Some(instance) = leftovers_tray::win::claim(r"Local\LeftoversTray") else {
+        repoint_autostart(); // a moved copy started while the old one runs still takes over
         return Ok(());
     };
     let options = eframe::NativeOptions {
@@ -94,6 +95,17 @@ fn main() -> eframe::Result {
         leftovers_tray::win::error_box("Leftovers couldn't start", &e.to_string());
     }
     result
+}
+
+/// The exe may have moved since "Start with Windows" was ticked: point an enabled Run value at
+/// this exe again (a value Startup Apps disabled stays as it is).
+#[cfg(windows)]
+fn repoint_autostart() {
+    if leftovers_tray::autostart::enabled(RUN_NAME) {
+        if let Ok(exe) = std::env::current_exe() {
+            leftovers_tray::autostart::set(RUN_NAME, &exe.display().to_string(), true);
+        }
+    }
 }
 
 fn now() -> f64 {
@@ -187,8 +199,8 @@ fn refresher(tx: Sender<Msg>, wake: Receiver<()>, ctx: egui::Context) {
         }
         ctx.request_repaint();
         let period = Duration::from_secs(cfg.refresh_minutes * 60);
-        // Whether Instant counts time spent asleep depends on the OS; the wall clock does, so
-        // after a sleep/resume the next 30 s check fetches instead of waiting a whole period.
+        // Whether Instant counts time spent asleep depends on the OS; the wall clock does, so a
+        // refresh that came due during a sleep runs at the next 30 s check after resuming.
         let (deadline, wall_deadline) = (Instant::now() + period, SystemTime::now() + period);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -258,12 +270,9 @@ impl App {
         let has_tray = tray.is_some();
         #[cfg(not(any(windows, target_os = "macos")))]
         let has_tray = false;
-        // The exe may have moved since "Start with Windows" was ticked: point the value at it again.
         #[cfg(windows)]
-        if has_tray && leftovers_tray::autostart::enabled(RUN_NAME) {
-            if let Ok(exe) = std::env::current_exe() {
-                leftovers_tray::autostart::set(RUN_NAME, &exe.display().to_string(), true);
-            }
+        if has_tray {
+            repoint_autostart();
         }
         let cfg = config::load();
         let demo = std::env::var_os("LEFTOVERS_TRAY_DEMO").is_some(); // the refresher opens it
@@ -330,12 +339,13 @@ impl App {
     #[cfg(any(windows, target_os = "macos"))]
     fn refresh_tooltip(&self) {
         if let Some(t) = &self.tray {
-            t.set_tooltip(&config::tooltip(logic::best_pick_line(
-                &self.providers,
-                &self.cfg.names,
-                &self.cfg.order,
-                now(),
-            )));
+            // like the widget: no recommendation from rows a failed refresh left behind
+            let line = if self.failed {
+                Some("Leftovers: last refresh failed".into())
+            } else {
+                logic::best_pick_line(&self.providers, &self.cfg.names, &self.cfg.order, now())
+            };
+            t.set_tooltip(&config::tooltip(line));
         }
     }
 
@@ -448,7 +458,10 @@ fn panel(
             "⚠ last refresh failed · showing the one before",
         );
     }
-    if let Some(line) = logic::best_pick_line(providers, &cfg.names, &cfg.order, now) {
+    let best = (!failed)
+        .then(|| logic::best_pick_line(providers, &cfg.names, &cfg.order, now))
+        .flatten();
+    if let Some(line) = best {
         ui.label(RichText::new(line).strong());
         ui.separator();
     }
@@ -723,9 +736,15 @@ impl eframe::App for App {
                 Msg::Failed => {
                     self.loaded = true;
                     self.failed = true;
+                    #[cfg(any(windows, target_os = "macos"))]
+                    self.refresh_tooltip();
                 }
                 #[cfg(windows)]
-                Msg::Show if self.visible => ctx.send_viewport_cmd(ViewportCommand::Focus),
+                Msg::Show if self.visible => {
+                    // like a fresh show: a focus loss seen this pass must not hide it again
+                    self.focused_once = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
                 #[cfg(windows)]
                 Msg::Show => {
                     self.anchor = None; // no click: the corner of the screen
@@ -838,29 +857,24 @@ impl eframe::App for App {
         }
         if is_panel {
             let cur_ppp = ctx.pixels_per_point();
-            let (click, mrect, work, target_scale) = match self.anchor {
-                // the anchor is in physical pixels: convert it with the scale of the monitor
-                // that holds the icon, not the one the hidden window last sat on
-                Some(p) => {
-                    let (scale, rect) = monitor_at(app_frame, p, monitor, f64::from(cur_ppp));
-                    let s = scale as f32;
-                    // the work area (monitor minus taskbar), physical too: same scale
-                    #[cfg(windows)]
-                    let work = leftovers_tray::win::work_area(p.x as i32, p.y as i32).map(
-                        |(x, y, w, h)| (x as f32 / s, y as f32 / s, w as f32 / s, h as f32 / s),
-                    );
-                    #[cfg(not(windows))]
-                    let work = None;
-                    (egui::pos2(p.x / s, p.y / s), rect, work, scale)
-                }
-                None => (
-                    monitor
-                        .map(|m| egui::pos2(m.x - 8.0, m.y - 48.0))
-                        .unwrap_or(egui::pos2(8.0, 8.0)),
-                    monitor.map(|m| (0.0, 0.0, m.x, m.y)),
-                    None,
-                    f64::from(cur_ppp),
-                ),
+            // the anchor is in physical pixels: convert it with the scale of the monitor that
+            // holds the icon, not the one the hidden window last sat on. No click (a second
+            // launch, the demo): the primary monitor, whose origin is (0, 0)
+            let p = self.anchor.unwrap_or(egui::Pos2::ZERO);
+            let (target_scale, mrect) = monitor_at(app_frame, p, monitor, f64::from(cur_ppp));
+            let s = target_scale as f32;
+            // the work area (monitor minus taskbar), physical too: same scale
+            #[cfg(windows)]
+            let work = leftovers_tray::win::work_area(p.x as i32, p.y as i32)
+                .map(|(x, y, w, h)| (x as f32 / s, y as f32 / s, w as f32 / s, h as f32 / s));
+            #[cfg(not(windows))]
+            let work: Option<config::Rect> = None;
+            let click = match self.anchor {
+                Some(p) => egui::pos2(p.x / s, p.y / s),
+                // its bottom-right corner, inside the work area so the taskbar stays clear
+                None => work.or(mrect).map_or(egui::pos2(8.0, 8.0), |(x, y, w, h)| {
+                    egui::pos2(x + w - 1.0, y + h - 1.0)
+                }),
             };
             let (x, y) = config::place((click.x, click.y), (size.x, size.y), mrect, work);
             // egui-winit multiplies OuterPosition by the CURRENT window's ppp to get physical

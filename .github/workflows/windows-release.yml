@@ -19,7 +19,7 @@ jobs:
       - name: Version check
         shell: bash
         run: |
-          version=$(cargo pkgid -p leftovers-tray | sed 's/.*[#@]//')
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' tray/Cargo.toml | tr -d "\r" | head -n 1)  # the manifest, not Cargo.lock
           test "win-v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME but tray/Cargo.toml says $version"; exit 1; }
       - run: cargo test --workspace
       - run: cargo build --release -p leftovers-tray
