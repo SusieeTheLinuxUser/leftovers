@@ -1,4 +1,5 @@
-# Builds the static x86_64 helper and the .plasmoid the KDE Store gets (artifact on every run, release asset on tags).
+# Builds the static x86_64 helper and the .plasmoid the KDE Store gets (artifact on every run, release asset on tags),
+# and checks the helper on Windows.
 name: build
 on:
   push:
@@ -35,3 +36,22 @@ jobs:
         run: gh release create "$GITHUB_REF_NAME" "$PLASMOID" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
+  # The only Windows machine the project has: clippy, tests, a release build, and an empty-profile run.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup component add clippy
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release
+      - name: Smoke test
+        shell: bash
+        run: |
+          d=$(mktemp -d)
+          out=$(env -u CLAUDE_CONFIG_DIR -u CODEX_HOME -u OPENROUTER_API_KEY -u MISTRAL_API_KEY \
+            HOME="$d" USERPROFILE="$d" VIBE_TEST_DISABLE_KEYRING=1 target/release/leftovers.exe)
+          echo "$out"
+          test "$out" = '{"providers":[]}'

@@ -122,8 +122,11 @@ fn fmt_g(x: f64) -> String {
     }
 }
 
-/// Python's os.path.normpath (lexical only).
+/// Python's os.path.normpath (lexical only). On Windows `\` counts as `/` too, so
+/// `C:\Users\u\.claude` and `C:\Users\u/.claude` dedupe to one account.
 fn normpath(p: &str) -> String {
+    #[cfg(windows)]
+    let p = &p.replace('\\', "/");
     if p.is_empty() {
         return ".".into();
     }
@@ -296,12 +299,7 @@ fn jwt(token: &str) -> Result<Value, Err> {
 fn claude_version() -> &'static str {
     static V: OnceLock<String> = OnceLock::new();
     V.get_or_init(|| {
-        let found = env::var_os("PATH").and_then(|paths| {
-            env::split_paths(&paths).map(|d| d.join("claude")).find(|p| {
-                use std::os::unix::fs::PermissionsExt;
-                fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            })
-        });
+        let found = env::var_os("PATH").and_then(|paths| env::split_paths(&paths).map(|d| d.join(exe("claude"))).find(|p| is_exec(p)));
         let real = found.map_or_else(|| PathBuf::from("x"), |p| fs::canonicalize(&p).unwrap_or(p));
         let mut v = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if !v.starts_with(|c: char| c.is_ascii_digit()) {
@@ -313,6 +311,24 @@ fn claude_version() -> &'static str {
     })
 }
 
+/// `name` plus the platform's program suffix (`.exe` on Windows, nothing elsewhere).
+fn exe(name: &str) -> String {
+    format!("{name}{}", env::consts::EXE_SUFFIX)
+}
+
+/// A file the user can run. Windows has no exec bit: any file counts there.
+fn is_exec(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
 /// Run `prog args…` and return its stdout and whether it exited zero; a missing program is
 /// Err::NotFound, 10 s at most.
 fn cmd_stdout_status(prog: &str, args: &[&str]) -> Result<(String, bool), Err> {
@@ -321,6 +337,7 @@ fn cmd_stdout_status(prog: &str, args: &[&str]) -> Result<(String, bool), Err> {
 
 /// SIGKILL `pid`'s process group. Killing only the direct child leaves a grandchild holding
 /// the stdout pipe, and a reader waiting for EOF then sits there until that grandchild exits.
+#[cfg(unix)]
 fn kill_group(pid: u32) {
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
@@ -334,6 +351,7 @@ fn kill_group(pid: u32) {
     }
 }
 
+#[cfg(unix)]
 fn stop_child(child: &mut std::process::Child) {
     kill_group(child.id());
     let _ = child.kill();
@@ -341,6 +359,7 @@ fn stop_child(child: &mut std::process::Child) {
 }
 
 /// Linux O_NONBLOCK. A blocking read can't notice the 10 s cap while a grandchild holds the pipe.
+#[cfg(unix)]
 fn set_nonblocking(fd: i32) -> bool {
     unsafe extern "C" {
         fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
@@ -354,6 +373,7 @@ fn set_nonblocking(fd: i32) -> bool {
     }
 }
 
+#[cfg(unix)]
 fn cmd_run(prog: &str, args: &[&str], limit: Duration) -> Result<(String, bool), Err> {
     use std::os::unix::io::AsRawFd;
     use std::os::unix::process::CommandExt;
@@ -418,6 +438,67 @@ fn cmd_run(prog: &str, args: &[&str], limit: Duration) -> Result<(String, bool),
     Ok((out, status.success()))
 }
 
+/// Windows: pipes can't be made non-blocking, so a thread reads and this one keeps the clock.
+/// On timeout `taskkill /T` ends the whole tree, so a grandchild holding the pipe dies too.
+/// ponytail: a reader stuck on a pipe taskkill couldn't close leaks one thread; a Job Object would fix that.
+#[cfg(windows)]
+fn cmd_run(prog: &str, args: &[&str], limit: Duration) -> Result<(String, bool), Err> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000; // no console window flashing up from the tray app
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    let stop = |child: &mut std::process::Child| {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        stop(&mut child);
+        return other(format!("{prog} has no stdout"));
+    };
+    let deadline = Instant::now() + limit;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut out, mut buf) = (Vec::new(), [0u8; 8192]);
+        // a blocking read only returns Ok(false) once the deadline passed mid-stream
+        let _ = tx.send(read_ready(&mut stdout, &mut out, &mut buf, deadline).map(|eof| eof.then_some(out)));
+    });
+    let out = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(Some(out))) => out,
+        Ok(Err(e)) => {
+            stop(&mut child);
+            return Err(e.into());
+        }
+        Ok(Ok(None)) | Err(_) => {
+            stop(&mut child);
+            return other(format!("{prog} timed out"));
+        }
+    };
+    // stdout is closed; the process itself still gets the rest of the cap to exit
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                stop(&mut child);
+                return other(format!("{prog} timed out"));
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let out = String::from_utf8(out).map_err(|e| Err::Other(e.to_string()))?;
+    Ok((out, status.success()))
+}
+
 /// Most a CLI may print. A flood past this fails at once instead of growing memory and spinning past the cap.
 const MAX_OUT: usize = 1 << 20;
 
@@ -441,6 +522,7 @@ fn read_ready(stdout: &mut impl Read, out: &mut Vec<u8>, buf: &mut [u8], deadlin
 }
 
 /// Keep reading until EOF or `deadline`, whichever comes first. A quiet grandchild must not stall us.
+#[cfg(unix)]
 fn read_ready_until(stdout: &mut impl Read, out: &mut Vec<u8>, buf: &mut [u8], deadline: Instant) -> io::Result<bool> {
     loop {
         match read_ready(stdout, out, buf, deadline)? {
@@ -746,12 +828,7 @@ fn antigravity(d: &str) -> Fetch {
 /// Antigravity's CLI: a standalone `agy` on PATH, else the newest one T3 Code ships under
 /// ~/.t3/tools/antigravity-acp/<arch>/versions/<hash>/.
 fn antigravity_cli() -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let on_path = env::var_os("PATH").and_then(|paths| {
-        env::split_paths(&paths)
-            .map(|d| d.join("agy"))
-            .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
-    });
+    let on_path = env::var_os("PATH").and_then(|paths| env::split_paths(&paths).map(|d| d.join(exe("agy"))).find(|p| is_exec(p)));
     if let Some(p) = on_path {
         return Some(p);
     }
@@ -760,7 +837,7 @@ fn antigravity_cli() -> Option<PathBuf> {
         .iter()
         .flat_map(|arch| subdirs(&arch.join("versions")))
     {
-        let p = hash.join("antigravity");
+        let p = hash.join(exe("antigravity"));
         if let Ok(m) = fs::metadata(&p) {
             if m.is_file() {
                 let modified = m.modified().unwrap_or(UNIX_EPOCH);
@@ -1125,6 +1202,8 @@ fn mistral_key() -> Option<String> {
     if env::var("VIBE_TEST_DISABLE_KEYRING").ok().as_deref() == Some("1") {
         return None;
     }
+    // ponytail: Windows Credential Manager (Vibe's keyring there) isn't read; env and ~/.vibe/.env still work.
+    #[cfg(unix)]
     for service in ["ai.mistral.vibe", "vibe"] {
         // a locked or empty collection just exits non-zero; the cap keeps a hung D-Bus off the refresh
         if let Ok((out, _)) = cmd_run("secret-tool", &["lookup", "service", service, "username", "MISTRAL_API_KEY"], Duration::from_secs(5)) {
@@ -1679,8 +1758,11 @@ fn cache_lock(path: &str) -> io::Result<fs::File> {
             fs::create_dir_all(dir)?;
         }
     }
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(format!("{path}.lock"))
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(format!("{path}.lock"))
 }
 
 /// Re-read the cache, migrate old keys, and apply this run's updates. Two widgets used to each
@@ -1725,9 +1807,12 @@ fn cache_write(path: &str, cache: &Map<String, Value>) -> io::Result<()> {
     }
     let tmp = format!("{path}.{}", std::process::id());
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    // 0600: it holds account emails.
-    fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    // 0600: it holds account emails. (Windows: the profile dir is already private to the user.)
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(&tmp)?
         .write_all(serde_json::to_string(cache)?.as_bytes())?;
     fs::rename(tmp, path)
 }
@@ -2598,7 +2683,7 @@ mod tests {
         let p = d.to_str().unwrap();
         assert_eq!(dirs_with_prefix(p, ".claude"), vec![format!("{p}/.claude-2"), format!("{p}/.claude-3")]);
         assert_eq!(dirs_with_prefix(p, ".nonexistent"), Vec::<String>::new());
-        assert_eq!(star_sub(p, "shadow"), vec![d.join("a/shadow").to_string_lossy().into_owned()]);
+        assert_eq!(star_sub(p, "shadow"), vec![d.join("a").join("shadow").to_string_lossy().into_owned()]);
         assert_eq!(star_sub(p, "nothing"), Vec::<String>::new());
         let _ = fs::remove_dir_all(&d);
     }
@@ -2642,14 +2727,14 @@ mod tests {
 
     #[test]
     fn cache_write_roundtrip() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tmp("cachewrite");
         let path = d.join("sub/dir/leftovers.json");
         let path = path.to_str().unwrap();
         let mut cache = Map::new();
         cache.insert("Claude:/h/.claude".into(), json!({"account": "a@e", "limits": [], "tickets": 0}));
         cache_write(path, &cache).unwrap(); // makes the missing parents too
-        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600); // holds account emails
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(path).unwrap().permissions()) & 0o777, 0o600); // holds account emails
         assert_eq!(Value::Object(cache_read(path)), Value::Object(cache));
         // the pid-suffixed temp file is gone after the rename, so two runs can't collide
         let names: Vec<String> = fs::read_dir(d.join("sub/dir"))
@@ -3025,6 +3110,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn cmd_stdout_reads_past_the_pipe_buffer() {
         let (out, ok) = cmd_stdout_status("sh", &["-c", "printf hi"]).unwrap();
         assert!(ok);
@@ -3040,6 +3126,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn cmd_stdout_timeout_does_not_wait_on_a_grandchild() {
         // `wait` keeps the shell alive, and the background sleep holds its stdout. Killing only
         // the shell used to leave the reader blocked until that sleep exited.
@@ -3052,6 +3139,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn cmd_stdout_flood_stops_at_the_output_cap() {
         // `yes` never stops writing, so reads never hit WouldBlock; the cap must end it, not the deadline.
         let start = Instant::now();
@@ -3060,6 +3148,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn cmd_stdout_cap_and_deadline_hold_on_every_path() {
         // the shell exits at once and `yes` keeps the pipe: the drain must still report the cap
         assert_eq!(cmd_run("sh", &["-c", "yes & exit 0"], Duration::from_secs(5)), Err(Err::Other("output too large".into())));
@@ -3076,6 +3165,41 @@ mod tests {
         let start = Instant::now();
         assert!(!read_ready(&mut Trickle, &mut out, &mut buf, start + Duration::from_millis(50)).unwrap());
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cmd_run_on_windows() {
+        assert_eq!(cmd_stdout_status("leftovers-no-such-bin", &[]), Err(Err::NotFound));
+        let (out, ok) = cmd_stdout_status("cmd", &["/C", "echo", "hi"]).unwrap();
+        assert!(ok);
+        assert_eq!(out.trim(), "hi");
+        let (_, ok) = cmd_stdout_status("cmd", &["/C", "exit", "1"]).unwrap();
+        assert!(!ok);
+        // `ping` is a grandchild holding the pipe: the timeout must kill the tree, not wait ~30 s
+        let start = Instant::now();
+        let err = cmd_run("cmd", &["/C", "ping", "-n", "30", "127.0.0.1"], Duration::from_millis(400)).unwrap_err();
+        assert_eq!(err, Err::Other("cmd timed out".into()));
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn exe_names() {
+        assert_eq!(exe("agy"), if cfg!(windows) { "agy.exe" } else { "agy" });
+        let d = tmp("exe");
+        let f = d.join("tool");
+        fs::write(&f, "").unwrap();
+        // a plain file is runnable on Windows only; Unix wants the exec bit
+        assert_eq!(is_exec(&f), cfg!(windows));
+        assert!(!is_exec(&d.join("missing")));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normpath_takes_backslashes_on_windows() {
+        assert_eq!(normpath(r"C:\Users\u\.claude"), normpath("C:/Users/u/.claude/"));
+        assert_eq!(normpath(r"\\srv\share\x"), "//srv/share/x");
     }
 
     #[test]
@@ -3100,6 +3224,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn fx_reports_cli_failure() {
         assert_eq!(
             fx_limits("[credits] error: failed to fetch credits from gateway\n"),
@@ -3131,7 +3256,6 @@ mod tests {
 
     #[test]
     fn cache_merge_keeps_other_keys_and_blocks() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tmp("merge");
         let path = d.join("leftovers.json");
         let path = path.to_str().unwrap();
@@ -3155,7 +3279,8 @@ mod tests {
         assert_eq!(cache["D"], json!({"account": "a@e"}));
         assert!(cache.get("Grok:/h").is_none());
         assert_eq!(cache["Grok Build:/h"]["account"], "old");
-        assert_eq!(fs::metadata(format!("{path}.lock")).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(format!("{path}.lock")).unwrap().permissions()) & 0o777, 0o600);
 
         let hold = cache_lock(path).unwrap();
         hold.lock().unwrap();
