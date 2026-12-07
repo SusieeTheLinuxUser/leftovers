@@ -207,6 +207,14 @@ fn next_reset(period: Option<&str>, now: f64) -> Option<f64> {
     Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp() as f64)
 }
 
+/// The length of a "this month" money window: from the 1st 00:00 UTC of the month containing `now`
+/// to `resets` (the 1st of the next month), in seconds. None at the NaiveDate bounds.
+fn month_window(resets: f64, now: f64) -> Option<i64> {
+    let today = DateTime::from_timestamp(now.floor() as i64, 0)?.date_naive();
+    let first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1)?.and_hms_opt(0, 0, 0)?.and_utc().timestamp();
+    Some((resets - first as f64) as i64)
+}
+
 fn fresh(expires: f64, cli: &str) -> Result<(), Err> {
     if expires < now() {
         return other(format!("updates after next {cli} use"));
@@ -500,7 +508,11 @@ fn claude_parse(data: &Value, now: f64) -> Result<(Vec<Value>, i64), Err> {
         ("seven_day_sonnet", "Weekly Sonnet"),
     ] {
         if let Some(v) = data.get(k).filter(|v| truthy(v)) {
-            limits.push(json!({"name": name, "used": key(v, "utilization")?, "resets": ts(v.get("resets_at"))?}));
+            // the pace marker needs the window length: Session is 5h, the weekly ones 7d
+            let window = if k == "five_hour" { 5 * 3600 } else { 7 * 86400 };
+            let mut l = json!({"name": name, "used": key(v, "utilization")?, "resets": ts(v.get("resets_at"))?});
+            l["window"] = json!(window);
+            limits.push(l);
         }
     }
     // `limits` lists every window with its display name, including ones the fixed keys above don't have
@@ -575,12 +587,15 @@ fn codex_wham(data: &Value) -> Result<(Vec<Value>, i64), Err> {
     let rl = key(data, "rate_limit")?;
     let mut limits = vec![];
     for w in [rl.get("primary_window"), rl.get("secondary_window")].into_iter().flatten().filter(|w| truthy(w)) {
-        let minutes = (num(key(w, "limit_window_seconds")?)? / 60.0).floor() as i64;
-        limits.push(json!({
+        let secs = num(key(w, "limit_window_seconds")?)?;
+        let minutes = (secs / 60.0).floor() as i64;
+        let mut l = json!({
             "name": window_name(minutes),
             "used": key(w, "used_percent")?,
             "resets": w.get("reset_at").unwrap_or(&Value::Null),
-        }));
+        });
+        l["window"] = json!(secs as i64); // the window length itself, for the pace marker
+        limits.push(l);
     }
     // Free limit resets ChatGPT hands out, spendable from the Codex app.
     let tickets = data
@@ -649,11 +664,16 @@ fn codex_log_line(line: &str) -> Result<Option<Vec<Value>>, Err> {
         // A null (or other non-number) used_percent must not become a bar (the widget would show
         // 100% left), nor drop that window's bar: skip the whole line so the scan reaches an older one.
         let Some(used) = obj.get("used_percent").filter(|u| u.is_number()) else { return Ok(None) };
-        out.push(json!({
+        // window_minutes x 60 can overflow on a corrupt entry: skip the whole line (like a
+        // malformed one) instead of wrapping into a bogus window, so the scan reaches an older one.
+        let Some(window) = to_i64(minutes).checked_mul(60) else { return Ok(None) };
+        let mut l = json!({
             "name": window_name(to_i64(minutes)),
             "used": used,
             "resets": obj.get("resets_at").unwrap_or(&Value::Null),
-        }));
+        });
+        l["window"] = json!(window); // window_minutes is the window length in minutes
+        out.push(l);
     }
     Ok(Some(out).filter(|o| !o.is_empty()))
 }
@@ -692,11 +712,15 @@ fn grok_limits(data: &Value) -> Result<Vec<Value>, Err> {
     let Some(used) = data.get("creditUsagePercent") else { return Ok(vec![]) };
     let period = data.get("currentPeriod").filter(|p| truthy(p));
     let weekly = period.and_then(|p| p.get("type")).and_then(Value::as_str).is_some_and(|t| t.contains("WEEKLY"));
-    Ok(vec![json!({
+    let mut l = json!({
         "name": if weekly { "Weekly" } else { "Credits" },
         "used": used,
         "resets": ts(period.and_then(|p| p.get("end")))?,
-    })])
+    });
+    if weekly {
+        l["window"] = json!(7 * 86400); // the weekly credit period
+    }
+    Ok(vec![l])
 }
 
 // ---------- Antigravity ----------
@@ -826,14 +850,19 @@ fn antigravity_cli_limits(out: &str) -> Result<Vec<Value>, Err> {
             if b.get("disabled").is_some_and(truthy) {
                 continue;
             }
-            let name = match b.get("window").and_then(Value::as_str).unwrap_or("weekly") {
+            let window = b.get("window").and_then(Value::as_str).unwrap_or("weekly");
+            let name = match window {
                 "weekly" => base.clone(),
                 w => format!("{base} {w}"),
             };
             // A bucket without remaining_fraction is a changed format: error so the API is tried.
             let (_, shown) = antigravity_used(b.get("remaining_fraction"))?
                 .ok_or_else(|| Err::Missing("remaining_fraction".into()))?;
-            limits.push(json!({"name": name, "used": shown, "resets": ts(b.get("reset_time"))?}));
+            let mut l = json!({"name": name, "used": shown, "resets": ts(b.get("reset_time"))?});
+            if window == "weekly" {
+                l["window"] = json!(7 * 86400); // the weekly quota window
+            }
+            limits.push(l);
         }
     }
     Ok(limits)
@@ -954,7 +983,8 @@ fn antigravity_summary(summary: &Value) -> Result<Vec<Value>, Err> {
             if b.get("disabled").is_some_and(truthy) {
                 continue; // e.g. the 5h bucket while the weekly one is used up
             }
-            let name = match b.get("window").and_then(Value::as_str).unwrap_or("weekly") {
+            let window = b.get("window").and_then(Value::as_str).unwrap_or("weekly");
+            let name = match window {
                 "weekly" => base.to_string(),
                 w => format!("{base} {w}"),
             };
@@ -964,7 +994,11 @@ fn antigravity_summary(summary: &Value) -> Result<Vec<Value>, Err> {
                 limits.push(json!({"name": name, "unknown": true}));
                 continue;
             };
-            limits.push(json!({"name": name, "used": shown, "resets": ts(b.get("resetTime"))?}));
+            let mut l = json!({"name": name, "used": shown, "resets": ts(b.get("resetTime"))?});
+            if window == "weekly" {
+                l["window"] = json!(7 * 86400); // the weekly quota window
+            }
+            limits.push(l);
         }
     }
     Ok(limits)
@@ -1036,7 +1070,15 @@ fn openrouter_limits(credits: &Value, info: &Value, now: f64) -> Result<Vec<Valu
         let limit = num(&info["limit"])?;
         let used = limit - num(key(info, "limit_remaining")?)?; // what OpenRouter enforces, BYOK included when it counts
         let name = period.map_or("Key limit".to_string(), |p| format!("Key this {p}"));
-        out.push(money_bar(&name, limit, used, format!("${used:.2}/${}", fmt_g(limit)), next_reset(period, now)));
+        let resets = next_reset(period, now);
+        let mut bar = money_bar(&name, limit, used, format!("${used:.2}/${}", fmt_g(limit)), resets);
+        // only the monthly key limit is a calendar month; day/week lengths aren't reported
+        if period == Some("month") {
+            if let Some(w) = resets.and_then(|r| month_window(r, now)) {
+                bar["window"] = json!(w);
+            }
+        }
+        out.push(bar);
     }
     Ok(out)
 }
@@ -1161,14 +1203,26 @@ fn mistral_limits(budget: &Value, plan: Option<&str>, free_until: Option<&str>, 
         let pct = num(key(d, "usage_percentage")?)?;
         let total = num(key(d, "initial_budget")?)?;
         let resets = reset_secs(d.get("reset_at")).or_else(|| next_reset(Some("month"), now));
+        // the monthly budget is a calendar month: from the 1st of this month to the reset
+        let window = resets.and_then(|r| month_window(r, now));
         match d.get("currency").and_then(Value::as_str).filter(|_| total > 0.0) {
             Some(cur) => {
                 let spent = total * pct / 100.0;
                 let sym = currency_symbol(cur);
-                out.push(money_bar(name, total, spent, format!("{sym}{spent:.2}/{sym}{}", fmt_g(total)), resets));
+                let mut bar = money_bar(name, total, spent, format!("{sym}{spent:.2}/{sym}{}", fmt_g(total)), resets);
+                if let Some(w) = window {
+                    bar["window"] = json!(w);
+                }
+                out.push(bar);
             }
             // currency null / budget 0: no money could be derived — unknown, not 0% used
-            None => out.push(json!({"name": name, "used": null, "resets": resets, "value": "no budget"})),
+            None => {
+                let mut bar = json!({"name": name, "used": null, "resets": resets, "value": "no budget"});
+                if let Some(w) = window {
+                    bar["window"] = json!(w);
+                }
+                out.push(bar);
+            }
         }
     }
     out.push(mistral_plan_row(plan.unwrap_or("Mistral"), free_until, now));
@@ -1880,7 +1934,7 @@ mod tests {
             {"bucketId": "3p-5h", "window": "5h", "resetTime": "2026-11-26T17:48:24Z", "disabled": true, "remainingFraction": 0}
         ]}]});
         assert_eq!(antigravity_summary(&summary).unwrap(), vec![json!({
-            "name": "Claude & GPT", "used": 100, "resets": t("2026-12-03T12:48:24Z")
+            "name": "Claude & GPT", "used": 100, "resets": t("2026-12-03T12:48:24Z"), "window": 604800
         })]);
 
         let five_hour = json!({"groups": [{"displayName": "Claude and GPT models", "buckets": [
@@ -1888,7 +1942,7 @@ mod tests {
         ]}]});
         assert_eq!(antigravity_summary(&five_hour).unwrap(), vec![json!({
             "name": "Claude & GPT 5h", "used": 75.0, "resets": t("2026-11-26T17:48:24Z")
-        })]);
+        })]); // a non-weekly window's length isn't guessed
     }
 
     #[test]
@@ -1902,7 +1956,7 @@ mod tests {
         ]}]});
         assert_eq!(antigravity_merge(antigravity_limits(&models, 0.0).unwrap(), antigravity_summary(&summary).unwrap()), vec![
             json!({"name": "Gemini", "used": 20.0, "resets": null}),
-            json!({"name": "Claude & GPT", "used": 100, "resets": null})
+            json!({"name": "Claude & GPT", "used": 100, "resets": null, "window": 604800})
         ]);
     }
 
@@ -1926,6 +1980,56 @@ mod tests {
     }
 
     #[test]
+    fn window_lengths() {
+        // month_window: the calendar month containing `now`, from its 1st 00:00 UTC to the reset
+        assert_eq!(month_window(utc(2026, 12, 1, 0, 0), utc(2026, 11, 15, 12, 0)), Some(30 * 86400));
+        assert_eq!(month_window(utc(2027, 1, 1, 0, 0), utc(2026, 12, 31, 23, 59)), Some(31 * 86400)); // across the year boundary
+        // a reset that isn't the 1st still measures from the 1st of the month
+        assert_eq!(month_window(utc(2026, 12, 31, 23, 0), utc(2026, 12, 1, 0, 0)), Some(30 * 86400 + 23 * 3600));
+        // a fractional reset (millis in the ISO string) truncates to whole seconds
+        assert_eq!(month_window(t("2026-12-01T00:00:00.500Z"), utc(2026, 11, 15, 12, 0)), Some(30 * 86400));
+        // a `now` past DateTime's range gives up (None) instead of panicking
+        assert_eq!(month_window(1.0, i64::MAX as f64), None);
+
+        // bars whose window length isn't known carry no `window` key at all (the widget draws no marker)
+        let no_window = |limits: Vec<Value>, what: &str| assert!(limits.iter().all(|l| l.get("window").is_none()), "{what}");
+        no_window(
+            opencode_limits(&json!({"usage": {"rolling": {"percent": 1, "resetsAt": 1}, "weekly": {"percent": 2, "resetsAt": 2}, "monthly": {"percent": 3, "resetsAt": 3}}})).unwrap(),
+            "opencode",
+        );
+        no_window(fx_limits("[credits] balance=1\n[credits] used=1\n").unwrap(), "fx");
+        no_window(
+            kiro_limits(&json!({"usageBreakdownList": [{"displayNamePlural": "Credits", "currentUsage": 1, "usageLimit": 2, "nextDateReset": 3}]})).unwrap(),
+            "kiro",
+        );
+        no_window(
+            nous_limits(&json!({"usage_window": {"gauges": [{"id": "d", "used_bp": 100, "resets_at_ms": 1798761600000i64}]}, "subscription": {}})).unwrap(),
+            "nous gauges",
+        );
+        // Grok's monthly "Credits" period: only the weekly one is 7d
+        let mut monthly = json!({"creditUsagePercent": 10, "currentPeriod": {"type": "USAGE_PERIOD_TYPE_MONTHLY", "end": "2026-12-01T00:00:00Z"}});
+        no_window(grok_limits(&monthly).unwrap(), "grok monthly");
+        monthly["currentPeriod"]["type"] = json!("USAGE_PERIOD_TYPE_WEEKLY");
+        assert_eq!(grok_limits(&monthly).unwrap()[0]["window"], json!(604800));
+        // OpenRouter's daily/weekly key limits: only "this month" is a calendar month
+        let credits = json!({"total_credits": 20, "total_usage": 4.9});
+        for p in ["daily", "weekly"] {
+            let info = json!({"limit": 20, "limit_reset": p, "limit_remaining": 18.5});
+            no_window(openrouter_limits(&credits, &info, utc(2026, 11, 6, 18, 30)).unwrap(), &format!("openrouter {p}"));
+        }
+        // Claude's extra `limits`-list windows: only the fixed Session/Weekly keys have a length
+        let (limits, _) = claude_parse(
+            &json!({"limits": [{"kind": "weekly_scoped", "group": "weekly", "percent": 5, "scope": {"model": {"display_name": "Fable"}}}]}),
+            utc(2026, 11, 10, 0, 0),
+        )
+        .unwrap();
+        no_window(limits, "claude extras");
+        // Antigravity's model-level bars (fetchAvailableModels) have a rolling reset, not a fixed window
+        let models = json!({"gemini-3-flash": {"displayName": "Gemini", "quotaInfo": {"remainingFraction": 0.5, "resetTime": "2026-12-09T19:57:51Z"}}});
+        no_window(antigravity_limits(&models, 0.0).unwrap(), "antigravity models");
+    }
+
+    #[test]
     fn openrouter() {
         let now = utc(2026, 11, 6, 18, 30);
         let credits = json!({"total_credits": 20, "total_usage": 4.9});
@@ -1934,7 +2038,8 @@ mod tests {
             openrouter_limits(&credits, &info, now).unwrap(),
             vec![
                 json!({"name": "Credits", "used": 24.5, "resets": null, "value": "$15.10 left"}),
-                json!({"name": "Key this month", "used": 7.5, "resets": next_reset(Some("month"), now), "value": "$1.50/$20"}),
+                json!({"name": "Key this month", "used": 7.5, "resets": next_reset(Some("month"), now), "value": "$1.50/$20",
+                    "window": 2592000}), // Nov 1st to Dec 1st
             ]
         );
         info["include_byok_in_limit"] = json!(true);
@@ -1961,7 +2066,7 @@ mod tests {
         live["creditUsagePercent"] = json!(40.0);
         assert_eq!(
             grok_limits(&live).unwrap(),
-            vec![json!({"name": "Weekly", "used": 40.0, "resets": t("2026-11-14T18:59:33.334+00:00")})]
+            vec![json!({"name": "Weekly", "used": 40.0, "resets": t("2026-11-14T18:59:33.334+00:00"), "window": 604800})]
         );
         live["currentPeriod"]["type"] = json!("USAGE_PERIOD_TYPE_MONTHLY");
         assert_eq!(grok_limits(&live).unwrap()[0]["name"], "Credits");
@@ -2019,8 +2124,8 @@ mod tests {
         assert_eq!(
             limits,
             vec![
-                json!({"name": "Session", "used": 12.0, "resets": t("2026-11-08T17:00:00+00:00")}),
-                json!({"name": "Weekly", "used": 40, "resets": null}),
+                json!({"name": "Session", "used": 12.0, "resets": t("2026-11-08T17:00:00+00:00"), "window": 18000}),
+                json!({"name": "Weekly", "used": 40, "resets": null, "window": 604800}),
             ]
         );
         let mut off = data.clone();
@@ -2100,7 +2205,7 @@ mod tests {
         });
         assert_eq!(
             codex_wham(&data).unwrap(),
-            (vec![json!({"name": "Monthly", "used": 12.5, "resets": 1794000000})], 2)
+            (vec![json!({"name": "Monthly", "used": 12.5, "resets": 1794000000, "window": 2592000})], 2)
         );
         // Plus-style: 5 h and 7 d windows, no credits block
         let data = json!({"rate_limit": {
@@ -2109,8 +2214,8 @@ mod tests {
         }});
         let (limits, tickets) = codex_wham(&data).unwrap();
         assert_eq!(tickets, 0);
-        assert_eq!(limits[0], json!({"name": "Session", "used": 3, "resets": 10}));
-        assert_eq!(limits[1], json!({"name": "Weekly", "used": 4, "resets": null}));
+        assert_eq!(limits[0], json!({"name": "Session", "used": 3, "resets": 10, "window": 18000}));
+        assert_eq!(limits[1], json!({"name": "Weekly", "used": 4, "resets": null, "window": 604800}));
         assert_eq!(codex_wham(&json!({})), Err(Err::Missing("rate_limit".into())));
         assert_eq!(window_name(120), "2h");
     }
@@ -2133,7 +2238,7 @@ mod tests {
         fs::write(day.join("rollout-a.jsonl"), content).unwrap();
         fs::write(day.join("notes.txt"), "ignored").unwrap();
         let got = codex_logs(d.to_str().unwrap()).unwrap().unwrap();
-        assert_eq!(got, vec![json!({"name": "Monthly", "used": 20, "resets": 1794000000})]);
+        assert_eq!(got, vec![json!({"name": "Monthly", "used": 20, "resets": 1794000000, "window": 2592000})]);
         // a window with no numeric used_percent is skipped, not turned into a bar
         assert_eq!(codex_log_line(r#"{"payload":{"rate_limits":{"primary":{"window_minutes":300}}}}"#), Ok(None));
         assert_eq!(
@@ -2148,6 +2253,22 @@ mod tests {
         assert_eq!(codex_log_line("not json with \"rate_limits\""), Ok(None));
         assert_eq!(codex_logs("/nonexistent-leftovers-test").unwrap(), None);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn codex_log_line_window_overflow() {
+        // a corrupt window_minutes must not overflow (wrap in a release build) into a bogus window:
+        // the line is skipped like any malformed one, so the scan reaches an older line
+        let huge = r#"{"payload":{"rate_limits":{"primary":{"window_minutes":9223372036854775807,"used_percent":10,"resets_at":1}}}}"#;
+        assert_eq!(codex_log_line(huge), Ok(None));
+        let min = r#"{"payload":{"rate_limits":{"primary":{"window_minutes":-9223372036854775808,"used_percent":10}}}}"#;
+        assert_eq!(codex_log_line(min), Ok(None));
+        // a sane window still parses, with window = minutes x 60
+        let ok = r#"{"payload":{"rate_limits":{"primary":{"window_minutes":300,"used_percent":10,"resets_at":1}}}}"#;
+        assert_eq!(
+            codex_log_line(ok).unwrap().unwrap(),
+            vec![json!({"name": "Session", "used": 10, "resets": 1, "window": 18000})]
+        );
     }
 
     #[test]
@@ -2274,7 +2395,7 @@ mod tests {
         let out = r#"{"conversation_id":"","status":"SUCCESS","response":"...","command":{"name":"usage","data":{"description":"...","groups":[{"name":"Gemini Models","description":"...","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"...","window":"weekly","remaining_fraction":0.5758439898490906,"reset_time":"2026-12-09T19:57:51Z"}]}]}}}"#;
         assert_eq!(
             antigravity_cli_limits(out).unwrap(),
-            vec![json!({"name": "Gemini", "used": 42.4, "resets": t("2026-12-09T19:57:51Z")})]
+            vec![json!({"name": "Gemini", "used": 42.4, "resets": t("2026-12-09T19:57:51Z"), "window": 604800})]
         );
         // two groups, a non-weekly window, and a disabled bucket that is skipped
         let two = json!({
@@ -2291,9 +2412,9 @@ mod tests {
         assert_eq!(
             antigravity_cli_limits(&two.to_string()).unwrap(),
             vec![
-                json!({"name": "Gemini", "used": 50.0, "resets": t("2026-12-09T19:57:51Z")}),
-                json!({"name": "Claude & GPT", "used": 100, "resets": t("2026-12-03T12:48:24Z")}),
-                json!({"name": "Claude & GPT 5h", "used": 75.0, "resets": t("2026-12-02T17:48:24Z")}),
+                json!({"name": "Gemini", "used": 50.0, "resets": t("2026-12-09T19:57:51Z"), "window": 604800}),
+                json!({"name": "Claude & GPT", "used": 100, "resets": t("2026-12-03T12:48:24Z"), "window": 604800}),
+                json!({"name": "Claude & GPT 5h", "used": 75.0, "resets": t("2026-12-02T17:48:24Z")}), // no window for a non-weekly bucket
             ]
         );
         // anything but SUCCESS (or unparseable / missing data) is an error: antigravity() falls back to the API
@@ -2333,7 +2454,7 @@ mod tests {
         );
         assert_eq!(
             antigravity_cli_limits(&bucket(r#""remaining_fraction":0.5,"#)),
-            Ok(vec![json!({"name": "Gemini", "used": 50.0, "resets": t("2026-12-09T19:57:51Z")})])
+            Ok(vec![json!({"name": "Gemini", "used": 50.0, "resets": t("2026-12-09T19:57:51Z"), "window": 604800})])
         );
         assert_eq!(antigravity_cli_limits(&bucket("")), Err(Err::Missing("remaining_fraction".into())));
         assert_eq!(antigravity_cli_limits(&bucket(r#""remaining_fraction":null,"#)), Err(Err::Missing("remaining_fraction".into())));
@@ -2423,7 +2544,7 @@ mod tests {
         let live = json!({"creditUsagePercent": 0, "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2026-11-14T18:59:33.334+00:00"}});
         assert_eq!(
             grok_limits(&live).unwrap(),
-            vec![json!({"name": "Weekly", "used": 0, "resets": t("2026-11-14T18:59:33.334+00:00")})]
+            vec![json!({"name": "Weekly", "used": 0, "resets": t("2026-11-14T18:59:33.334+00:00"), "window": 604800})]
         );
     }
 
@@ -2656,7 +2777,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             super::codex(p).unwrap(),
-            ("user@example.com".to_string(), vec![json!({"name": "Monthly", "used": 20, "resets": 1794000000})], None)
+            ("user@example.com".to_string(), vec![json!({"name": "Monthly", "used": 20, "resets": 1794000000, "window": 2592000})], None)
         );
         // without any log the original error comes back instead of a panic
         fs::remove_dir_all(d.join("sessions")).unwrap();
@@ -2834,8 +2955,8 @@ mod tests {
         assert_eq!(
             mistral_limits(&budget, Some("INDIVIDUAL"), None, now).unwrap(),
             vec![
-                json!({"name": "Vibe", "used": 11.4, "resets": dec1, "value": "€28.95/€255"}),
-                json!({"name": "API", "used": 0.1, "resets": dec1, "value": "€0.02/€25.5"}),
+                json!({"name": "Vibe", "used": 11.4, "resets": dec1, "value": "€28.95/€255", "window": 2592000}),
+                json!({"name": "API", "used": 0.1, "resets": dec1, "value": "€0.02/€25.5", "window": 2592000}),
                 json!({"name": "Pro plan", "used": 0, "resets": null, "value": "active", "ends": null, "extra": true}),
             ]
         );
@@ -2848,8 +2969,8 @@ mod tests {
         assert_eq!(
             mistral_limits(&no_reset, None, None, utc(2026, 12, 31, 23, 59)).unwrap(),
             vec![
-                json!({"name": "Vibe", "used": 50.0, "resets": utc(2027, 1, 1, 0, 0), "value": "$5.00/$10"}),
-                json!({"name": "API", "used": 25.0, "resets": utc(2026, 12, 31, 23, 0), "value": "$5.00/$20"}),
+                json!({"name": "Vibe", "used": 50.0, "resets": utc(2027, 1, 1, 0, 0), "value": "$5.00/$10", "window": 2678400}), // Dec 1st to Jan 1st
+                json!({"name": "API", "used": 25.0, "resets": utc(2026, 12, 31, 23, 0), "value": "$5.00/$20", "window": 2674800}), // Dec 1st to the offset reset
                 json!({"name": "Mistral plan", "used": 0, "resets": null, "value": "active", "ends": null, "extra": true}),
             ]
         );
@@ -2861,8 +2982,8 @@ mod tests {
         assert_eq!(
             mistral_limits(&unknown, Some("FREE"), None, now).unwrap()[..2],
             vec![
-                json!({"name": "Vibe", "used": null, "resets": dec1, "value": "no budget"}),
-                json!({"name": "API", "used": null, "resets": dec1, "value": "no budget"}),
+                json!({"name": "Vibe", "used": null, "resets": dec1, "value": "no budget", "window": 2592000}),
+                json!({"name": "API", "used": null, "resets": dec1, "value": "no budget", "window": 2592000}),
             ]
         );
         // a null budget object is skipped; both null leaves just the plan line

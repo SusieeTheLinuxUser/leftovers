@@ -21,6 +21,8 @@ KCM.SimpleKCM {
     property bool cfg_notifyRefillsDefault: true
     property alias cfg_showBestPick: showBestPick.checked
     property bool cfg_showBestPickDefault: true
+    property alias cfg_showPaceMarker: showPaceMarker.checked
+    property bool cfg_showPaceMarkerDefault: true
     property string cfg_background: "system"
     property string cfg_backgroundDefault: "system"
     property alias cfg_customBackground: customColor.color
@@ -116,6 +118,11 @@ KCM.SimpleKCM {
             id: showBestPick
             Kirigami.FormData.label: "Best pick:"
             text: "Provider with the most room left, on top of the card"
+        }
+        QQC2.CheckBox {
+            id: showPaceMarker
+            Kirigami.FormData.label: "Pace marker:"
+            text: "Line where even pacing sits on bars with a reset, plus an under/over-pace hint"
         }
         QQC2.Button {
             Kirigami.FormData.label: "Account names:"
