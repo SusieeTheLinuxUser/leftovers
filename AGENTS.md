@@ -87,6 +87,12 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 - Add an aarch64 build to CI when someone asks for it.
 - Locally there's no musl target (and agents don't add toolchain targets): build with plain `cargo build --release`.
 
+## Windows (since 2026-12-07)
+- The helper builds and runs on Windows; CI's `windows` job (windows-latest) is the only Windows machine: clippy, tests, a release build and an empty-profile run that must print `{"providers":[]}`. Nobody has tried it on real hardware.
+- `home()` is `HOME`, else `USERPROFILE` (via `env::home_dir`), so every path stays `~/.claude`, `~/.codex`, `~/.cache/leftovers.json` … under the user profile. `normpath()` turns `\` into `/` on Windows only, so mixed-slash dirs dedupe.
+- `cmd_run` has a Windows twin: a reader thread plus `recv_timeout`, `CREATE_NO_WINDOW` (no console flash), and `taskkill /F /T` on timeout so a grandchild holding the pipe dies too. `exe()`/`is_exec()` add `.exe` and drop the exec-bit check there.
+- Not on Windows: Vibe's keyring (Credential Manager isn't read; `MISTRAL_API_KEY` or `~/.vibe/.env` work), the cache's 0600 mode (the profile dir is already private), and npm `.cmd` shims (`fx.cmd`) — `Command` only finds `.exe`, so fx shows "fx CLI not found".
+
 ## Cache
 - `~/.cache/leftovers.json` (0600, written via temp file + rename) keeps the last good numbers per `Provider:dir`. When a fetch fails, the
   widget shows those with `error` set ("last known numbers · …"). Codex keeps the last ticket count.
