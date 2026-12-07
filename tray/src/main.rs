@@ -77,26 +77,36 @@ fn now() -> f64 {
         .map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// The rect (x, y, w, h) in screen points of the monitor that contains `point`, falling back to
-/// egui's `monitor_size` at the origin. Monitors left of the primary sit at negative x, so the
-/// popup's clamping has to be relative to the rect, not to 0.
-fn monitor_rect_at(
+/// The monitor holding `point_px` (physical pixels): its scale factor and its rect (x, y, w, h)
+/// in screen points, falling back to egui's `monitor_size` at the origin with `fallback_scale`.
+/// Monitors left of or above the primary sit at negative coordinates, so the popup's clamping
+/// has to be relative to the rect, not to 0.
+fn monitor_at(
     app_frame: &eframe::Frame,
-    point: egui::Pos2,
-    fallback: Option<egui::Vec2>,
-) -> Option<(f32, f32, f32, f32)> {
+    point_px: egui::Pos2,
+    fallback_size: Option<egui::Vec2>,
+    fallback_scale: f64,
+) -> (f64, Option<(f32, f32, f32, f32)>) {
     if let Some(w) = app_frame.winit_window() {
-        let scale = w.scale_factor();
         for m in w.available_monitors() {
-            let p = m.position().to_logical::<f64>(scale);
-            let s = m.size().to_logical::<f64>(scale);
-            let (x, y, mw, mh) = (p.x as f32, p.y as f32, s.width as f32, s.height as f32);
-            if point.x >= x && point.x <= x + mw && point.y >= y && point.y <= y + mh {
-                return Some((x, y, mw, mh));
+            let p = m.position(); // physical pixels
+            let s = m.size();
+            if point_px.x >= p.x as f32
+                && point_px.x <= (p.x + s.width as i32) as f32
+                && point_px.y >= p.y as f32
+                && point_px.y <= (p.y + s.height as i32) as f32
+            {
+                let scale = m.scale_factor();
+                let pl = p.to_logical::<f64>(scale);
+                let sl = s.to_logical::<f64>(scale);
+                return (
+                    scale,
+                    Some((pl.x as f32, pl.y as f32, sl.width as f32, sl.height as f32)),
+                );
             }
         }
     }
-    fallback.map(|m| (0.0, 0.0, m.x, m.y))
+    (fallback_scale, fallback_size.map(|m| (0.0, 0.0, m.x, m.y)))
 }
 
 /// A URL or `ms-settings:` page in the system's default handler.
@@ -174,7 +184,7 @@ struct App {
     focused_once: bool,
     /// When focus loss hid it: the tray click that caused that loss must not reopen it.
     hidden_at: Option<Instant>,
-    /// Where the popup goes, in points (None: the monitor's bottom-right corner).
+    /// Where the popup goes, in physical pixels (None: the monitor's bottom-right corner).
     anchor: Option<egui::Pos2>,
     /// A dialog is centred once when it opens, then stays where the user drags it.
     placed: bool,
@@ -655,9 +665,9 @@ impl eframe::App for App {
                         .hidden_at
                         .is_none_or(|t| t.elapsed() > Duration::from_millis(400))
                     {
-                        let ppp = ctx.pixels_per_point();
-                        self.anchor =
-                            click.map(|(x, y)| egui::pos2(x as f32 / ppp, y as f32 / ppp));
+                        // physical pixels; converted to points at placement, with the
+                        // scale of the monitor holding the icon
+                        self.anchor = click.map(|(x, y)| egui::pos2(x as f32, y as f32));
                         self.cfg = config::load();
                         self.show(ctx, View::Panel);
                     }
@@ -738,15 +748,22 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         }
         if is_panel {
-            let click = self
-                .anchor
-                .or(monitor.map(|m| egui::pos2(m.x - 8.0, m.y - 48.0)))
-                .unwrap_or(egui::pos2(8.0, 8.0));
-            let (x, y) = config::place(
-                (click.x, click.y),
-                (size.x, size.y),
-                monitor_rect_at(app_frame, click, monitor),
-            );
+            let (click, mrect) = match self.anchor {
+                // the anchor is in physical pixels: convert it with the scale of the monitor
+                // that holds the icon, not the one the hidden window last sat on
+                Some(p) => {
+                    let (scale, rect) =
+                        monitor_at(app_frame, p, monitor, f64::from(ctx.pixels_per_point()));
+                    (egui::pos2(p.x / scale as f32, p.y / scale as f32), rect)
+                }
+                None => (
+                    monitor
+                        .map(|m| egui::pos2(m.x - 8.0, m.y - 48.0))
+                        .unwrap_or(egui::pos2(8.0, 8.0)),
+                    monitor.map(|m| (0.0, 0.0, m.x, m.y)),
+                ),
+            };
+            let (x, y) = config::place((click.x, click.y), (size.x, size.y), mrect);
             let outer = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min);
             if outer.is_none_or(|p| (p - egui::pos2(x, y)).length() > 1.0) {
                 ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(x, y)));
