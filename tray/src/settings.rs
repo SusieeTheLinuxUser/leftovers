@@ -27,6 +27,9 @@ pub struct Draft {
     pub providers: Vec<ProviderRow>,
     pub accounts: Vec<AccountRow>,
     pub refresh_minutes: u64,
+    /// Set by "Reset to A–Z": an explicit reset counts as an order edit even when the draft
+    /// already shows A–Z (where the provider list itself doesn't change).
+    pub order_reset: bool,
     /// The state `Draft::new` built this from, so Save applies only what the user changed and
     /// a hand edit made to the file while Settings was open survives.
     original: Original,
@@ -95,6 +98,7 @@ impl Draft {
             providers,
             accounts,
             refresh_minutes: cfg.refresh_minutes,
+            order_reset: false,
             original,
         }
     }
@@ -112,18 +116,22 @@ impl Draft {
         }
     }
 
-    /// "Reset to A–Z": the order only; shown/hidden stays as it is.
+    /// "Reset to A–Z": the order only; shown/hidden stays as it is. Counts as an explicit
+    /// order edit even if the draft was already A–Z.
     pub fn reset_order(&mut self) {
         let order = a_to_z();
         self.providers
             .sort_by_key(|p| order.iter().position(|o| *o == p.name));
+        self.order_reset = true;
     }
 
     /// The config Save writes, merged into `cfg` (the file as it is now, so hand edits to keys
     /// this dialog didn't touch survive). Only fields the user changed since the draft was
     /// opened are applied; an untouched field keeps `cfg`'s value. An empty name removes the
-    /// key (names.js `set`), and clearing/resetting counts as a change. An order equal to A–Z
-    /// is saved as empty, so a provider added later still sorts in A–Z instead of landing last.
+    /// key (names.js `set`), and clearing/resetting counts as a change. Order and visibility
+    /// are tracked separately, so reordering doesn't rewrite `hidden` and vice versa. An order
+    /// equal to A–Z is saved as empty, so a provider added later still sorts in A–Z instead of
+    /// landing last.
     pub fn apply(&self, cfg: &Config) -> Config {
         let mut out = cfg.clone();
         for a in &self.accounts {
@@ -147,21 +155,44 @@ impl Draft {
                 }
             }
         }
-        if self.providers != self.original.providers {
-            let order: Vec<String> = self.providers.iter().map(|p| p.name.clone()).collect();
-            out.order = if order == a_to_z() { vec![] } else { order };
-            out.hidden = self
-                .providers
-                .iter()
-                .filter(|p| !p.shown)
-                .map(|p| p.name.clone())
-                .collect();
+        if self.order_reset || order_of(&self.providers) != order_of(&self.original.providers) {
+            out.order = order_of(&self.providers);
+        }
+        if hidden_set(&self.providers) != hidden_set(&self.original.providers) {
+            out.hidden = hidden_of(&self.providers);
         }
         if self.refresh_minutes != self.original.refresh_minutes {
             out.refresh_minutes = self.refresh_minutes.clamp(1, 60);
         }
         out
     }
+}
+
+/// The saved `order`: the provider names in draft order, or empty when that's A–Z (so a
+/// provider added later still sorts in A–Z instead of landing last).
+fn order_of(providers: &[ProviderRow]) -> Vec<String> {
+    let order: Vec<String> = providers.iter().map(|p| p.name.clone()).collect();
+    if order == a_to_z() {
+        vec![]
+    } else {
+        order
+    }
+}
+
+/// The `hidden` list in draft order.
+fn hidden_of(providers: &[ProviderRow]) -> Vec<String> {
+    providers
+        .iter()
+        .filter(|p| !p.shown)
+        .map(|p| p.name.clone())
+        .collect()
+}
+
+/// The hidden list as a set (the file's order doesn't matter).
+fn hidden_set(providers: &[ProviderRow]) -> Vec<String> {
+    let mut h = hidden_of(providers);
+    h.sort();
+    h
 }
 
 #[cfg(test)]
@@ -278,6 +309,58 @@ mod tests {
         assert_eq!(out.hidden, vec!["Kiro"]);
         assert_eq!(out.refresh_minutes, 15);
         assert_eq!(out.order, Vec::<String>::new());
+    }
+
+    #[test]
+    fn apply_tracks_order_and_hidden_separately() {
+        // reorder only: a hidden change made on disk while Settings was open survives
+        let cfg = Config {
+            order: vec!["fx".into()],
+            ..Default::default()
+        };
+        let mut d = Draft::new(&cfg, &rows());
+        d.move_down(0); // reorder
+        let on_disk = Config {
+            hidden: vec!["Kiro".into()],
+            ..Default::default()
+        };
+        let out = d.apply(&on_disk);
+        assert_eq!(out.order.len(), 10, "the reorder is applied");
+        assert_eq!(
+            out.hidden,
+            vec!["Kiro"],
+            "external hidden survives a reorder"
+        );
+        // visibility edit only: an order change made on disk survives
+        let mut d2 = Draft::new(&Config::default(), &rows());
+        d2.providers
+            .iter_mut()
+            .find(|p| p.name == "fx")
+            .unwrap()
+            .shown = false;
+        let on_disk2 = Config {
+            order: vec!["Codex".into()],
+            ..Default::default()
+        };
+        let out2 = d2.apply(&on_disk2);
+        assert_eq!(out2.hidden, vec!["fx"], "the visibility edit is applied");
+        assert_eq!(out2.order, vec!["Codex"], "external order survives it");
+    }
+
+    #[test]
+    fn explicit_reset_applies_even_when_already_a_to_z() {
+        let mut d = Draft::new(&Config::default(), &rows()); // already A–Z
+        d.reset_order(); // explicit, but the provider list itself doesn't change
+        let on_disk = Config {
+            order: vec!["fx".into()],
+            ..Default::default()
+        }; // changed on disk while Settings was open
+        let out = d.apply(&on_disk);
+        assert_eq!(
+            out.order,
+            Vec::<String>::new(),
+            "the explicit reset wins over the external order"
+        );
     }
 
     #[test]
