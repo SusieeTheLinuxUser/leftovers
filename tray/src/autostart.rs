@@ -13,7 +13,6 @@ const APPROVED: &str =
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// StartupApproved's "enabled" flag: REG_BINARY whose first byte is 02 (03 = disabled by Startup Apps).
 const APPROVED_ON: &str = "020000000000000000000000";
-const APPROVED_OFF: &str = "030000000000000000000000";
 
 /// `%SystemRoot%\System32\reg.exe`. No bare-name fallback: Windows would search the tray's own
 /// folder and the current directory first.
@@ -87,6 +86,9 @@ pub fn set(name: &str, exe: &str, on: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// StartupApproved's "disabled" flag (only the test writes it).
+    const APPROVED_OFF: &str = "030000000000000000000000";
 
     #[test]
     fn run_key_round_trip() {
