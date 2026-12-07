@@ -15,7 +15,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 - Nothing else lives on GitHub: delete a feature branch once its PR is merged (`gh pr merge --delete-branch`). Never pass `--delete-branch` on a release PR (`dev` into prod): its head branch is `dev`.
 
 ## Files
-- `src/main.rs` (Rust, one file; `Cargo.toml` at the root): the helper binary `leftovers`. Reads each CLI's
+- `src/lib.rs` (Rust; `Cargo.toml` at the root): everything the helper does, `pub fn report(skip)` returns the JSON; `src/bin/leftovers.rs` is the 5-line binary `leftovers` that prints it (the tray app reuses the lib). Reads each CLI's
   saved login, calls the usage APIs, prints JSON
   (`{"providers": [{name, account, limits: [{name, used, resets, window?, value?, ends?, extra?}], tickets?, error?}]}`).
   The optional `window` (seconds) is the reset window's length for the widget's pace marker, set only where it's
@@ -88,6 +88,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 - Locally there's no musl target (and agents don't add toolchain targets): build with plain `cargo build --release`.
 
 ## Windows (since 2026-12-07)
+- `tray/` (workspace member `leftovers-tray`; a plain `cargo build`/`test` at the root still builds only the helper, use `--workspace` or `-p leftovers-tray`): `tray/src/logic.rs` ports pace.js, bestpick.js (`pick`, `fmt` as `fmt_dur`), names.js (read-only `lookup`/`best_pick_label`), order.js and main.qml's `groups`/`bestPickText()` (`best_pick_line`); its tests mirror `tests/*.qml`. Change the JS and the port together. `tray/src/config.rs`: `~/.config/leftovers/tray.json` (`names`, `order`, `hidden`), the 127-char tooltip and popup placement.
 - The helper builds and runs on Windows; CI's `windows` job (windows-latest) is the only Windows machine: clippy, tests, a release build and an empty-profile run that must print `{"providers":[]}`. Nobody has tried it on real hardware.
 - `home()` is `HOME`, else `USERPROFILE` (via `env::home_dir`), so every path stays `~/.claude`, `~/.codex`, `~/.cache/leftovers.json` … under the user profile. `normpath()` turns `\` into `/` on Windows only, so mixed-slash dirs dedupe.
 - `cmd_run` has a Windows twin: a reader thread plus `recv_timeout`, `CREATE_NO_WINDOW` (no console flash), and `taskkill /F /T` on timeout so a grandchild holding the pipe dies too. `exe()`/`is_exec()` add `.exe` and drop the exec-bit check there.

@@ -53,7 +53,7 @@ type Fetch = Result<(String, Vec<Value>, Option<i64>), Err>;
 
 // ---------- small helpers ----------
 
-fn home() -> &'static str {
+pub fn home() -> &'static str {
     static H: OnceLock<String> = OnceLock::new();
     H.get_or_init(|| {
         env::var("HOME").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| {
@@ -1736,7 +1736,7 @@ fn migrate_cache(cache: &mut Map<String, Value>) {
 }
 
 /// Provider names after a --skip arg (comma separated); their logins and APIs are never touched.
-fn skipped(argv: &[String]) -> HashSet<String> {
+pub fn skipped(argv: &[String]) -> HashSet<String> {
     for (i, a) in argv.iter().enumerate() {
         if a == "--skip" && i + 1 < argv.len() {
             return argv[i + 1]
@@ -1845,7 +1845,8 @@ fn row_is_stale(name: &str, tickets: &Option<i64>) -> bool {
     name == "Codex" && tickets.is_none()
 }
 
-fn main() {
+/// Fetch every account (minus `skip`), merge the cache, and return the JSON the widget draws.
+pub fn report(skip: &HashSet<String>) -> Value {
     type Provider = (&'static str, fn(&str) -> Fetch, fn() -> Vec<String>);
     type Task = (&'static str, String, fn(&str) -> Fetch);
     type Row = (&'static str, String, Fetch);
@@ -1864,7 +1865,6 @@ fn main() {
     let cache_path = format!("{}/.cache/leftovers.json", home());
     let mut cache = cache_read(&cache_path);
     migrate_cache(&mut cache);
-    let skip = skipped(&env::args().collect::<Vec<_>>());
     let mut result = vec![];
     let mut updates = Map::new();
     let mut tasks: Vec<Task> = vec![];
@@ -1949,7 +1949,7 @@ fn main() {
         }
     }
     cache_merge(&cache_path, &updates);
-    println!("{}", json!({"providers": result}));
+    json!({"providers": result})
 }
 
 #[cfg(test)]
