@@ -117,7 +117,8 @@ fn now() -> f64 {
 /// The monitor holding `point_px` (physical pixels): its scale factor and its rect (x, y, w, h)
 /// in screen points, falling back to egui's `monitor_size` at the origin with `fallback_scale`.
 /// Monitors left of or above the primary sit at negative coordinates, so the popup's clamping
-/// has to be relative to the rect, not to 0.
+/// has to be relative to the rect, not to 0. Half-open (pixels run 0..w-1): a monitor
+/// ending where the next one starts never claims that one's first pixel, e.g. the primary's (0, 0).
 fn monitor_at(
     app_frame: &eframe::Frame,
     point_px: egui::Pos2,
@@ -129,9 +130,9 @@ fn monitor_at(
             let p = m.position(); // physical pixels
             let s = m.size();
             if point_px.x >= p.x as f32
-                && point_px.x <= (p.x + s.width as i32) as f32
+                && point_px.x < (p.x + s.width as i32) as f32
                 && point_px.y >= p.y as f32
-                && point_px.y <= (p.y + s.height as i32) as f32
+                && point_px.y < (p.y + s.height as i32) as f32
             {
                 let scale = m.scale_factor();
                 let pl = p.to_logical::<f64>(scale);
