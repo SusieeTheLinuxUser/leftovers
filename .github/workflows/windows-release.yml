@@ -32,7 +32,7 @@ jobs:
           cp target/release/leftovers-tray.exe .
           7z a "$zip" leftovers-tray.exe LICENSE
           cat > notes.md <<'EOF'
-          **Untested on real hardware.** This Windows build has only run on GitHub's Windows CI machines; nobody has tried it on a real PC yet. Bug reports are very welcome.
+          **Tested on a real Windows PC.** Bug reports are very welcome.
 
           - Unzip and run `leftovers-tray.exe`. Windows SmartScreen will warn that the app is from an unknown publisher (the exe isn't code-signed): click **More info → Run anyway**.
           - Left-click the tray icon for the bars, pace markers and best pick; right-click for Refresh now, Settings… (names, order, which providers, refresh interval), Start with Windows, About, Open on GitHub and Quit. Hover it for the best-pick line.

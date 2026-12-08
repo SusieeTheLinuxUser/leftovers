@@ -57,7 +57,7 @@ jobs:
           echo "$out"
           test "$out" = '{"providers":[]}'
       # The tray app on made-up numbers (no logins on CI): it must start, open each view and stay up.
-      # The screenshots are the run's `tray-popup` artifact, the only look at the UI on real Windows.
+      # The screenshots are the run's `tray-popup` artifact, the automated look at the UI on Windows.
       - name: Tray screenshots
         shell: pwsh
         run: |

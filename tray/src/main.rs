@@ -591,7 +591,7 @@ fn about(ui: &mut Ui) -> Option<Act> {
     let mut act = None;
     ui.heading(format!("Leftovers {}", env!("CARGO_PKG_VERSION")));
     ui.label("How much of each AI plan you have left, like the Plasma widget.");
-    ui.label(RichText::new("Preview build: not tested on real Windows PCs yet.").weak());
+    ui.label(RichText::new("Tested on a real Windows PC.").weak());
     if ui.link(URL).clicked() {
         act = Some(Act::Open(URL));
     }

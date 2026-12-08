@@ -73,7 +73,7 @@ Debug the data side with `target/release/leftovers` (it prints the JSON the widg
 
 ## Windows (preview)
 
-**Untested on real hardware**: the Windows build has only run on GitHub's Windows CI machines so far. Bug reports are very welcome.
+**Tested on a real Windows PC.** Bug reports are very welcome.
 
 1. Download `leftovers-tray-…-windows-x64.zip` from the newest `win-v…` prerelease on the
    [Releases page](https://github.com/SusieeTheLinuxUser/leftovers/releases) and unzip it anywhere.
