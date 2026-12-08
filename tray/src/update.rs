@@ -137,6 +137,23 @@ pub struct Release {
     sums_url: Option<String>,
 }
 
+impl Release {
+    /// Why the release can't be installed automatically, when it can't (None when it can):
+    /// no exe asset, no SHA256SUMS published, or the checksums couldn't be downloaded.
+    pub fn no_checksum_reason(&self) -> Option<&'static str> {
+        if self.exe_sha256.is_some() {
+            return None;
+        }
+        Some(if self.exe_url.is_none() {
+            "This release has no exe download on GitHub"
+        } else if self.sums_url.is_none() {
+            "This release publishes no SHA256SUMS"
+        } else {
+            "Its SHA256SUMS couldn't be downloaded"
+        })
+    }
+}
+
 /// The newest non-draft release whose tag starts with `win-v` (`v*` tags are the widget's).
 /// `releases` is the parsed API array. Asset URLs off GitHub's hosts are dropped.
 pub fn pick_release(releases: &Value) -> Option<Release> {
@@ -222,6 +239,16 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
+/// The exe download gets its own budget: `timeout_global` also covers reading the body, so a
+/// large exe on a slow connection needs more than the 15 s the metadata calls get.
+#[cfg(windows)]
+fn download_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(300)))
+        .build()
+        .into()
+}
+
 /// GET with the tray's User-Agent; errors become plain sentences.
 fn get(url: &str) -> Result<String, String> {
     let mut res = agent()
@@ -289,7 +316,7 @@ pub fn install_and_restart(exe_url: &str, expected_sha256: &str) -> Result<(), S
     let old = dir.join(OLD_EXE);
     let new = dir.join("leftovers-tray.new.exe");
     // 1. Download over HTTPS to a temp name next to the exe, capped in size.
-    let mut res = agent()
+    let mut res = download_agent()
         .get(exe_url)
         .header("User-Agent", USER_AGENT)
         .call()

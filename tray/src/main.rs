@@ -290,6 +290,11 @@ struct App {
     /// A dialog is centred once when it opens, then stays where the user drags it.
     placed: bool,
     save_error: Option<String>,
+    /// An install worker is running (Windows). Kept outside `View`: a second "Check for
+    /// updates…" must not replace the Downloading state and let a second installer start —
+    /// both would share `leftovers-tray.new.exe`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    installing: bool,
     /// Without a tray icon nothing could reopen the popup, so hiding it quits instead.
     has_tray: bool,
     #[cfg(any(windows, target_os = "macos"))]
@@ -346,6 +351,7 @@ impl App {
             anchor: None,
             placed: false,
             save_error: None,
+            installing: false,
             has_tray,
             #[cfg(any(windows, target_os = "macos"))]
             tray,
@@ -474,6 +480,9 @@ impl App {
     /// exe and start the new version. Without a published checksum the install is refused.
     #[cfg(windows)]
     fn start_install(&mut self, ctx: &egui::Context) {
+        if self.installing {
+            return; // one installer at a time: they would share leftovers-tray.new.exe
+        }
         let View::Update(UpdateState::Done(update::Check::Newer(rel))) = &self.view else {
             return;
         };
@@ -481,25 +490,29 @@ impl App {
         let (url, sha) = match (&rel.exe_url, &rel.exe_sha256) {
             (Some(u), Some(s)) => (u.clone(), s.clone()),
             _ => {
+                let reason = rel.no_checksum_reason().unwrap_or("No verified download");
                 self.view = View::Update(UpdateState::Failed {
-                    msg: "This release has no SHA256SUMS, so it can't be installed automatically."
-                        .into(),
+                    msg: format!("{reason}, so it can't be installed automatically."),
                     page: rel.page_url.clone(),
                 });
                 ctx.request_repaint();
                 return;
             }
         };
+        self.installing = true;
         self.view = View::Update(UpdateState::Downloading(Box::new(rel.clone())));
         ctx.request_repaint();
-        let tx = self.tx.clone();
-        std::thread::spawn(move || match update::install_and_restart(&url, &sha) {
-            Ok(()) => {
-                let _ = tx.send(Msg::UpdateInstalled);
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            match update::install_and_restart(&url, &sha) {
+                Ok(()) => {
+                    let _ = tx.send(Msg::UpdateInstalled);
+                }
+                Err(msg) => {
+                    let _ = tx.send(Msg::UpdateInstallFailed(msg, rel.page_url));
+                }
             }
-            Err(msg) => {
-                let _ = tx.send(Msg::UpdateInstallFailed(msg, rel.page_url));
-            }
+            ctx.request_repaint(); // wake an idle UI to process the result
         });
     }
 
@@ -726,12 +739,11 @@ fn update_dialog(ui: &mut Ui, st: &UpdateState, current: &str) -> Option<Act> {
                 act = Some(Act::Open(rel.page_url.clone()));
             }
             #[cfg(windows)]
-            if rel.exe_url.is_none() || rel.exe_sha256.is_none() {
+            if let Some(reason) = rel.no_checksum_reason() {
                 ui.label(
-                    RichText::new(
-                        "This release publishes no SHA256SUMS, so it can't be installed \
-                         automatically — get it from the release page.",
-                    )
+                    RichText::new(format!(
+                        "{reason}, so it can't be installed automatically — get it from the release page."
+                    ))
                     .small()
                     .weak(),
                 );
@@ -945,15 +957,19 @@ impl eframe::App for App {
                 Msg::OpenGitHub => open(URL),
                 Msg::CheckUpdates => {
                     self.show(ctx, View::Update(UpdateState::Checking));
-                    let tx = self.tx.clone();
+                    let (tx, ctx) = (self.tx.clone(), ctx.clone());
                     std::thread::spawn(move || {
                         let _ = tx.send(Msg::UpdateCheckDone(update::check()));
+                        ctx.request_repaint(); // wake an idle UI to process the result
                     });
                 }
                 Msg::UpdateCheckDone(result) => {
-                    // the dialog was closed meanwhile: drop the result instead of reopening it
+                    // the dialog was closed meanwhile: drop the result instead of reopening it;
+                    // and don't clobber a download in progress
                     if let View::Update(st) = &mut self.view {
-                        *st = UpdateState::Done(result);
+                        if !matches!(st, UpdateState::Downloading(_)) {
+                            *st = UpdateState::Done(result);
+                        }
                         ctx.request_repaint();
                     }
                 }
@@ -961,6 +977,7 @@ impl eframe::App for App {
                 Msg::UpdateInstalled => self.quit(),
                 #[cfg(windows)]
                 Msg::UpdateInstallFailed(msg, page) => {
+                    self.installing = false;
                     if matches!(self.view, View::Update(_)) {
                         self.view = View::Update(UpdateState::Failed { msg, page });
                         ctx.request_repaint();
