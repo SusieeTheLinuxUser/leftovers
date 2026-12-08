@@ -1863,7 +1863,10 @@ fn cache_merge(path: &str, updates: &Map<String, Value>) {
         // but only the same account's: another login may have been saved under this dir since.
         let stored = cache
             .get(k)
-            .filter(|c| same_account(c, v.get("account"), v.get("id").and_then(Value::as_str)))
+            .filter(|c| {
+                let (id, id_expected) = row_cache_id(k);
+                same_account(c, v.get("account"), id.as_deref(), id_expected)
+            })
             .and_then(|c| c.get("tickets"));
         if let (Some(o), Some(t)) = (v.as_object_mut(), stored) {
             o.entry("tickets").or_insert_with(|| t.clone());
@@ -1983,15 +1986,18 @@ fn stale_limits(cache_entry: Option<&Value>, log_limits: Vec<Value>) -> Vec<Valu
 /// The same account's cache entry. When the row has a verifiable id (Codex's `account_id`, which a
 /// malformed `id_token` can't blank), match on it; older entries without an `id` fall back to the
 /// label — but an empty label proves nothing, so it matches nothing.
-fn same_account(c: &Value, account: Option<&Value>, id: Option<&str>) -> bool {
+/// `id_expected` says the provider captures an identity (Codex), so a blank label is unverifiable
+/// and must match nothing; providers with no identity mechanism have a legitimately blank label
+/// and keep matching blank-label entries. Entries without an `id` (older cache) fall back to the
+/// label whenever it is nonempty.
+fn same_account(c: &Value, account: Option<&Value>, id: Option<&str>, id_expected: bool) -> bool {
+    let label_ok = matches!(account, Some(a) if a.is_string() && !a.as_str().unwrap_or("").is_empty());
     match id.filter(|i| !i.is_empty()) {
         Some(id) => match c.get("id").and_then(Value::as_str) {
             Some(cid) => cid == id,
-            None => {
-                matches!(account, Some(a) if a.is_string() && !a.as_str().unwrap_or("").is_empty()) && c.get("account") == account
-            }
+            None => label_ok && c.get("account") == account,
         },
-        None => c.get("account") == account,
+        None => (label_ok || !id_expected) && c.get("account") == account,
     }
 }
 
@@ -2006,18 +2012,21 @@ fn cache_ids() -> &'static Mutex<HashMap<String, String>> {
 }
 
 /// Record the id a fetch captured from its own login-file snapshot (Codex's `account_id`, the id
-/// the usage API is called with). Cleared at the start of every report() run.
+/// the usage API is called with). The key is inserted even for a blank id: its presence marks the
+/// provider as one that captures an identity, so a blank label is treated as unverifiable.
+/// Cleared at the start of every report() run.
 fn note_cache_id(name: &str, d: &str, id: String) {
-    if !id.is_empty() {
-        if let Ok(mut m) = cache_ids().lock() {
-            m.insert(format!("{name}:{d}"), id);
-        }
+    if let Ok(mut m) = cache_ids().lock() {
+        m.insert(format!("{name}:{d}"), id);
     }
 }
 
-/// This run's captured identity for a row, if the provider has one beyond its label.
-fn row_cache_id(cache_key: &str) -> Option<String> {
-    cache_ids().lock().ok().and_then(|m| m.get(cache_key).cloned())
+/// This run's captured identity for a row, plus whether the provider captures one at all.
+fn row_cache_id(cache_key: &str) -> (Option<String>, bool) {
+    match cache_ids().lock() {
+        Ok(m) => (m.get(cache_key).cloned(), m.contains_key(cache_key)),
+        Err(_) => (None, false),
+    }
 }
 
 /// One account's printed row plus its cache update, from its fetch and the start-of-run cache.
@@ -2037,10 +2046,12 @@ fn row(
         Ok((account, limits, tickets)) => {
             let stale = row_is_stale(name, tickets);
             let fallback_tickets = tickets.is_none();
-            let id = row_cache_id(&cache_key);
+            let (id, id_expected) = row_cache_id(&cache_key);
             let account_v = Value::String(account.clone());
             // The same account's cache entry, if any (another login may have been saved under this dir since).
-            let cached = cache.get(&cache_key).filter(|c| same_account(c, Some(&account_v), id.as_deref()));
+            let cached = cache
+                .get(&cache_key)
+                .filter(|c| same_account(c, Some(&account_v), id.as_deref(), id_expected));
             // The Codex session-log fallback has no count: keep the last one rather than hide it.
             let tickets = match tickets {
                 Some(t) => json!(t),
@@ -3305,6 +3316,25 @@ mod tests {
         // …but a blank label against a legacy entry cannot be verified: the log's own numbers show
         let (provider, _) = row("Codex", p, &Ok((String::new(), log.clone(), None)), &legacy, now).unwrap();
         assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        // no account_id captured (blank id) and a blank label: a blank-label cache entry (possibly
+        // another account's) must NOT match — the log's own numbers and zero tickets show
+        auth("");
+        let mut blank = Map::new();
+        blank.insert(format!("Codex:{p}"), json!({"account": "", "fetched": now, "limits": [{"name": "Weekly", "used": 5, "resets": null}], "tickets": 9}));
+        let (provider, update) = row("Codex", p, &Ok((String::new(), log.clone(), None)), &blank, now).unwrap();
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        assert_eq!(provider["tickets"], json!(0));
+        assert!(update.is_none());
+        // a nonempty label still matches a legacy entry even when the id is blank this run
+        let (provider, _) = row("Codex", p, &Ok(("a@e".into(), log.clone(), None)), &legacy, now).unwrap();
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 80, "resets": null}]));
+        // providers with no identity mechanism keep matching blank-label entries (their label is
+        // legitimately empty): fx's cached ticket count survives a fallback row
+        auth("acc-1"); // restore
+        let mut fx_cache = Map::new();
+        fx_cache.insert("fx:/h/.fx".to_string(), json!({"account": "", "fetched": now, "limits": [{"name": "X", "used": 3, "resets": null}], "tickets": 4}));
+        let (provider, _) = row("fx", "/h/.fx", &Ok((String::new(), log.clone(), None)), &fx_cache, now).unwrap();
+        assert_eq!(provider["tickets"], json!(4));
         // an error row copies the cache entry but never leaks the cache-only id into the output
         auth("acc-1");
         let (provider, update) = row("Codex", p, &Err(Err::Other("HTTP Error 429: Too Many Requests".into())), &cache, now).unwrap();
