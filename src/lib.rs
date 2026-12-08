@@ -658,7 +658,9 @@ fn codex(d: &str) -> Fetch {
         return Err(Err::NotFound);
     };
     // The email is only the row's label: an odd or missing id_token must not lose the account
-    // (and with it the live fetch and the session-log fallback), so default it to "".
+    // (and with it the live fetch and the session-log fallback), so default it to "". The cache
+    // identity is the tokens' account_id instead (cache_id() reads it), so a blank label can't
+    // lose this account's cached limits.
     let email = key(tokens, "id_token").and_then(text).and_then(jwt).map_or_else(|_| String::new(), |j| str_of(j.get("email")));
     match codex_live(tokens) {
         Ok((limits, tickets)) => Ok((email, limits, Some(tickets))),
@@ -1858,7 +1860,10 @@ fn cache_merge(path: &str, updates: &Map<String, Value>) {
         let mut v = v.clone();
         // An update with no `tickets` (Codex session-log fallback) keeps the newest stored count,
         // but only the same account's: another login may have been saved under this dir since.
-        let stored = cache.get(k).filter(|c| c.get("account") == v.get("account")).and_then(|c| c.get("tickets"));
+        let stored = cache
+            .get(k)
+            .filter(|c| same_account(c, v.get("account"), v.get("id").and_then(Value::as_str)))
+            .and_then(|c| c.get("tickets"));
         if let (Some(o), Some(t)) = (v.as_object_mut(), stored) {
             o.entry("tickets").or_insert_with(|| t.clone());
         }
@@ -1974,6 +1979,33 @@ fn stale_limits(cache_entry: Option<&Value>, log_limits: Vec<Value>) -> Vec<Valu
         .unwrap_or(log_limits)
 }
 
+/// The same account's cache entry. When the row has a verifiable id (Codex's `account_id`, which a
+/// malformed `id_token` can't blank), match on it; older entries without an `id` fall back to the
+/// label — but an empty label proves nothing, so it matches nothing.
+fn same_account(c: &Value, account: Option<&Value>, id: Option<&str>) -> bool {
+    match id.filter(|i| !i.is_empty()) {
+        Some(id) => match c.get("id").and_then(Value::as_str) {
+            Some(cid) => cid == id,
+            None => {
+                matches!(account, Some(a) if a.is_string() && !a.as_str().unwrap_or("").is_empty()) && c.get("account") == account
+            }
+        },
+        None => c.get("account") == account,
+    }
+}
+
+/// The verifiable cache identity for a row, when the provider has one beyond its label: Codex's
+/// `account_id` (the id the usage API is called with), read from the login file the fetch read.
+/// Cache-only — never printed in the provider row. None = match by label only.
+fn cache_id(name: &str, d: &str) -> Option<String> {
+    if name != "Codex" {
+        return None;
+    }
+    let auth = read_json(&format!("{d}/auth.json")).ok()?;
+    let id = str_of(auth.get("tokens").and_then(|t| t.get("account_id")));
+    if id.is_empty() { None } else { Some(id) }
+}
+
 /// One account's printed row plus its cache update, from its fetch and the start-of-run cache.
 /// `None` = don't show the row at all (no login file). The update is `None` when the cache must be
 /// left alone: error rows (they only read it) and stale rows (see stale_limits).
@@ -1991,10 +2023,10 @@ fn row(
         Ok((account, limits, tickets)) => {
             let stale = row_is_stale(name, tickets);
             let fallback_tickets = tickets.is_none();
+            let id = cache_id(name, d);
+            let account_v = Value::String(account.clone());
             // The same account's cache entry, if any (another login may have been saved under this dir since).
-            let cached = cache
-                .get(&cache_key)
-                .filter(|c| c.get("account").and_then(Value::as_str) == Some(account.as_str()));
+            let cached = cache.get(&cache_key).filter(|c| same_account(c, Some(&account_v), id.as_deref()));
             // The Codex session-log fallback has no count: keep the last one rather than hide it.
             let tickets = match tickets {
                 Some(t) => json!(t),
@@ -2019,6 +2051,10 @@ fn row(
                 None
             } else {
                 let mut update = entry.clone();
+                if let Some(id) = id.as_deref().filter(|i| !i.is_empty()) {
+                    // Verifiable identity, stored in the cache only — the provider row above never carries it.
+                    update["id"] = json!(id);
+                }
                 if fallback_tickets {
                     // Let cache_merge keep the count another widget wrote since startup.
                     if let Some(o) = update.as_object_mut() {
@@ -3199,6 +3235,56 @@ mod tests {
         let update = update.unwrap();
         assert_eq!(update["fetched"], json!(now));
         assert!(update.get("tickets").is_none());
+    }
+
+    #[test]
+    fn codex_cache_identity_survives_malformed_id_token() {
+        // A malformed id_token blanks the email label, but tokens.account_id still identifies the
+        // account: the stale fallback row shows the same account's cached live limits, and the
+        // cache identity is never printed in the provider row.
+        let now = utc(2026, 12, 10, 0, 0);
+        let d = tmp("codex-id");
+        let p = d.to_str().unwrap();
+        let auth = |id: &str| fs::write(d.join("auth.json"), format!(r#"{{"tokens": {{"account_id": "{id}", "id_token": "not-a-jwt"}}}}"#)).unwrap();
+        let log = vec![json!({"name": "Weekly", "used": 40, "resets": null})];
+        let mut cache = Map::new();
+        cache.insert(
+            format!("Codex:{p}"),
+            json!({"account": "a@e", "id": "acc-1", "fetched": now - 300.0,
+                   "limits": [{"name": "Weekly", "used": 97, "resets": null}], "tickets": 2}),
+        );
+        auth("acc-1");
+        let (provider, update) = row("Codex", p, &Ok((String::new(), log.clone(), None)), &cache, now).unwrap();
+        assert_eq!(provider["stale"], json!(true));
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 97, "resets": null}])); // cached live numbers
+        assert_eq!(provider["tickets"], json!(2));
+        assert!(update.is_none());
+        assert!(provider.get("id").is_none(), "the identity is cache-only, never in the provider row");
+        // a different account_id under the same dir is not the same account
+        auth("acc-2");
+        let (provider, update) = row("Codex", p, &Ok((String::new(), log.clone(), None)), &cache, now).unwrap();
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        assert_eq!(provider["tickets"], json!(0));
+        assert!(update.is_none());
+        // a live fetch with a blank label still updates the cache, storing the id
+        auth("acc-1");
+        let (provider, update) = row("Codex", p, &Ok((String::new(), log.clone(), Some(5))), &cache, now).unwrap();
+        assert!(provider.get("stale").is_none());
+        assert!(provider.get("id").is_none());
+        let update = update.unwrap();
+        assert_eq!(update["id"], json!("acc-1"));
+        assert_eq!(update["account"], json!(""));
+        assert_eq!(update["fetched"], json!(now));
+        assert_eq!(update["tickets"], json!(5));
+        // a legacy entry without `id` still matches by label when the label is present…
+        let mut legacy = Map::new();
+        legacy.insert(format!("Codex:{p}"), json!({"account": "a@e", "fetched": now, "limits": [{"name": "Weekly", "used": 80, "resets": null}]}));
+        let (provider, _) = row("Codex", p, &Ok(("a@e".into(), log.clone(), None)), &legacy, now).unwrap();
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 80, "resets": null}]));
+        // …but a blank label against a legacy entry cannot be verified: the log's own numbers show
+        let (provider, _) = row("Codex", p, &Ok((String::new(), log.clone(), None)), &legacy, now).unwrap();
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
