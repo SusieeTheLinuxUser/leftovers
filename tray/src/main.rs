@@ -117,6 +117,11 @@ fn now() -> f64 {
         .map_or(0.0, |d| d.as_secs_f64())
 }
 
+/// UI points -> physical pixels: egui rects are in points, winit monitor bounds in pixels.
+fn to_physical(p: egui::Pos2, ppp: f32) -> egui::Pos2 {
+    egui::pos2(p.x * ppp, p.y * ppp)
+}
+
 /// The monitor holding `point_px` (physical pixels): its scale factor and its rect (x, y, w, h)
 /// in screen points, falling back to egui's `monitor_size` at the origin with `fallback_scale`.
 /// Monitors left of or above the primary sit at negative coordinates, so the popup's clamping
@@ -206,8 +211,13 @@ fn refresher(tx: Sender<Msg>, wake: Receiver<()>, ctx: egui::Context) {
             return;
         }
         // Queued "Refresh now" clicks collapse into the next fetch, not one full round each
-        // against every provider API.
-        while wake.try_recv().is_ok() {}
+        // against every provider API. A wake that arrived during the fetch (e.g. a Settings
+        // save wrote a new config) is recorded, not just drained: the loop then fetches again
+        // at once with the reloaded config instead of waiting a full interval.
+        let mut requested = false;
+        while wake.try_recv().is_ok() {
+            requested = true;
+        }
         if demo.is_some() && std::mem::take(&mut first) {
             let view = std::env::var("LEFTOVERS_TRAY_DEMO_VIEW").unwrap_or_default();
             let _ = tx.send(match view.as_str() {
@@ -218,6 +228,9 @@ fn refresher(tx: Sender<Msg>, wake: Receiver<()>, ctx: egui::Context) {
             });
         }
         ctx.request_repaint();
+        if requested {
+            continue; // a wake arrived during the fetch: reload the config and fetch again now
+        }
         let period = Duration::from_secs(cfg.refresh_minutes * 60);
         // Whether Instant counts time spent asleep depends on the OS; the wall clock does, so a
         // refresh that came due during a sleep runs at the next 30 s check after resuming.
@@ -863,8 +876,9 @@ impl eframe::App for App {
                     }
                 }
                 Msg::DblClick(click) => {
-                    // Windows sends DoubleClick after the two single Clicks, which toggled the
-                    // popup twice already: a double-click ends with the popup open.
+                    // Windows sends a double-click as DOWN, UP, DBLCLK, UP; the handler drops the
+                    // trailing UP's Click, so this arm leaves the popup open whether it started
+                    // open (first UP hid it) or closed (first UP showed it).
                     if !self.visible {
                         self.anchor = click.map(|(x, y)| egui::pos2(x as f32, y as f32));
                         self.cfg = config::load();
@@ -986,7 +1000,9 @@ impl eframe::App for App {
             // above the primary sit at negative coordinates, at their own scale — as command
             // points, like the popup's placement.
             let on = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min).unwrap_or(egui::Pos2::ZERO);
-            let (scale, rect) = monitor_at(app_frame, on, monitor, f64::from(cur_ppp));
+            // outer_rect is in UI points; monitor bounds are physical pixels — at 150% scaling
+            // the raw points would look up the wrong monitor.
+            let (scale, rect) = monitor_at(app_frame, to_physical(on, cur_ppp), monitor, f64::from(cur_ppp));
             let (mx, my, mw, mh) = rect.or(monitor.map(|m| (0.0, 0.0, m.x, m.y))).unwrap_or((0.0, 0.0, 1920.0, 1080.0));
             let corner = config::to_command_points(
                 ((mx + (mw - size.x) / 2.0).max(mx), (my + (mh - size.y) / 2.0).max(my)),
@@ -1064,6 +1080,10 @@ mod tray {
                     }
                 })));
             }
+            // Windows sends a double-click as DOWN, UP, DBLCLK, UP: the final UP arrives as
+            // another Click. Drop that one so it doesn't toggle the popup shut right after
+            // Msg::DblClick opened it — a double-click ends with the popup open.
+            let after_dbl_click = std::cell::Cell::new(false);
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
                 match e {
                     TrayIconEvent::Click {
@@ -1072,16 +1092,18 @@ mod tray {
                         position,
                         ..
                     } => {
+                        if after_dbl_click.replace(false) {
+                            return; // the trailing UP of a double-click
+                        }
                         let _ = tx.send(Msg::Toggle(Some((position.x, position.y))));
                         ctx.request_repaint();
                     }
-                    // Windows sends DoubleClick after the two single Clicks of a double-click;
-                    // Msg::DblClick makes the popup end up open instead of toggled twice shut.
                     TrayIconEvent::DoubleClick {
                         button: MouseButton::Left,
                         position,
                         ..
                     } => {
+                        after_dbl_click.set(true);
                         let _ = tx.send(Msg::DblClick(Some((position.x, position.y))));
                         ctx.request_repaint();
                     }
@@ -1132,6 +1154,14 @@ mod tray {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn ui_points_convert_to_physical_pixels() {
+        // 150% scaling: UI point 1400 is physical 2100, which lands on the secondary monitor
+        // (primary ends at physical x=1920), not back on the primary
+        assert_eq!(to_physical(egui::pos2(1400.0, 900.0), 1.5), egui::pos2(2100.0, 1350.0));
+        assert_eq!(to_physical(egui::pos2(10.0, 20.0), 1.0), egui::pos2(10.0, 20.0));
+    }
 
     #[test]
     fn row_fill_unknown_used_is_question_mark_not_full() {
