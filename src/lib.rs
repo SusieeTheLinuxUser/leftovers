@@ -7,11 +7,11 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, io};
 
@@ -659,8 +659,9 @@ fn codex(d: &str) -> Fetch {
     };
     // The email is only the row's label: an odd or missing id_token must not lose the account
     // (and with it the live fetch and the session-log fallback), so default it to "". The cache
-    // identity is the tokens' account_id instead (cache_id() reads it), so a blank label can't
-    // lose this account's cached limits.
+    // identity is the tokens' account_id instead, captured from this snapshot (not re-read
+    // later), so a blank label can't lose this account's cached limits.
+    note_cache_id("Codex", d, str_of(tokens.get("account_id")));
     let email = key(tokens, "id_token").and_then(text).and_then(jwt).map_or_else(|_| String::new(), |j| str_of(j.get("email")));
     match codex_live(tokens) {
         Ok((limits, tickets)) => Ok((email, limits, Some(tickets))),
@@ -1994,16 +1995,29 @@ fn same_account(c: &Value, account: Option<&Value>, id: Option<&str>) -> bool {
     }
 }
 
-/// The verifiable cache identity for a row, when the provider has one beyond its label: Codex's
-/// `account_id` (the id the usage API is called with), read from the login file the fetch read.
-/// Cache-only — never printed in the provider row. None = match by label only.
-fn cache_id(name: &str, d: &str) -> Option<String> {
-    if name != "Codex" {
-        return None;
+/// The verifiable cache identity each fetch captured from the login file it read, keyed by
+/// "Provider:dir" (see `note_cache_id`). row() looks these up after the fetches instead of
+/// re-reading the files, so a login swapped mid-run can't attach another account's id to this
+/// row's numbers. Cache-only — never printed in the provider row.
+static CACHE_IDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn cache_ids() -> &'static Mutex<HashMap<String, String>> {
+    CACHE_IDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record the id a fetch captured from its own login-file snapshot (Codex's `account_id`, the id
+/// the usage API is called with). Cleared at the start of every report() run.
+fn note_cache_id(name: &str, d: &str, id: String) {
+    if !id.is_empty() {
+        if let Ok(mut m) = cache_ids().lock() {
+            m.insert(format!("{name}:{d}"), id);
+        }
     }
-    let auth = read_json(&format!("{d}/auth.json")).ok()?;
-    let id = str_of(auth.get("tokens").and_then(|t| t.get("account_id")));
-    if id.is_empty() { None } else { Some(id) }
+}
+
+/// This run's captured identity for a row, if the provider has one beyond its label.
+fn row_cache_id(cache_key: &str) -> Option<String> {
+    cache_ids().lock().ok().and_then(|m| m.get(cache_key).cloned())
 }
 
 /// One account's printed row plus its cache update, from its fetch and the start-of-run cache.
@@ -2023,7 +2037,7 @@ fn row(
         Ok((account, limits, tickets)) => {
             let stale = row_is_stale(name, tickets);
             let fallback_tickets = tickets.is_none();
-            let id = cache_id(name, d);
+            let id = row_cache_id(&cache_key);
             let account_v = Value::String(account.clone());
             // The same account's cache entry, if any (another login may have been saved under this dir since).
             let cached = cache.get(&cache_key).filter(|c| same_account(c, Some(&account_v), id.as_deref()));
@@ -2074,6 +2088,8 @@ fn row(
             provider.extend(last.unwrap_or_else(|| {
                 json!({"account": "", "limits": []}).as_object().cloned().unwrap_or_default()
             }));
+            // The cache-only identity must never reach the widget/tray output (error rows included).
+            provider.remove("id");
             if let Some(ls) = provider.get_mut("limits").and_then(Value::as_array_mut) {
                 clamp_used(ls);
             }
@@ -2090,6 +2106,10 @@ pub fn report(skip: &HashSet<String>) -> Value {
     let cache_path = format!("{}/.cache/leftovers.json", home());
     let mut cache = cache_read(&cache_path);
     migrate_cache(&mut cache);
+    // This run's fetches repopulate the captured cache identities (note_cache_id).
+    if let Ok(mut m) = cache_ids().lock() {
+        m.clear();
+    }
     let mut result = vec![];
     let mut updates = Map::new();
     let mut tasks: Vec<Task> = vec![];
@@ -3245,7 +3265,8 @@ mod tests {
         let now = utc(2026, 12, 10, 0, 0);
         let d = tmp("codex-id");
         let p = d.to_str().unwrap();
-        let auth = |id: &str| fs::write(d.join("auth.json"), format!(r#"{{"tokens": {{"account_id": "{id}", "id_token": "not-a-jwt"}}}}"#)).unwrap();
+        // what codex() captures from its auth.json snapshot: the account_id, keyed by Provider:dir
+        let auth = |id: &str| note_cache_id("Codex", p, id.into());
         let log = vec![json!({"name": "Weekly", "used": 40, "resets": null})];
         let mut cache = Map::new();
         cache.insert(
@@ -3284,6 +3305,13 @@ mod tests {
         // …but a blank label against a legacy entry cannot be verified: the log's own numbers show
         let (provider, _) = row("Codex", p, &Ok((String::new(), log.clone(), None)), &legacy, now).unwrap();
         assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        // an error row copies the cache entry but never leaks the cache-only id into the output
+        auth("acc-1");
+        let (provider, update) = row("Codex", p, &Err(Err::Other("HTTP Error 429: Too Many Requests".into())), &cache, now).unwrap();
+        assert!(provider.get("id").is_none(), "no account identity in widget/tray output, error rows included");
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 97, "resets": null}]));
+        assert_eq!(provider["error"], "HTTP Error 429: Too Many Requests");
+        assert!(update.is_none());
         let _ = fs::remove_dir_all(&d);
     }
 
