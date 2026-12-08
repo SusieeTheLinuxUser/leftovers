@@ -295,7 +295,7 @@ pub fn install_and_restart(exe_url: &str, expected_sha256: &str) -> Result<(), S
         .call()
         .map_err(|_| "Couldn't download the update.".to_string())?;
     let mut file = std::fs::File::create(&new).map_err(|_| "Couldn't write next to the exe.".to_string())?;
-    let mut limited = res.body_mut().take(MAX_EXE_BYTES + 1);
+    let mut limited = res.body_mut().as_reader().take(MAX_EXE_BYTES + 1);
     let copied = std::io::copy(&mut limited, &mut file).map_err(|_| "Couldn't download the update.".to_string());
     let _ = file.flush();
     drop(file);
