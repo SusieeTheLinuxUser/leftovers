@@ -171,6 +171,13 @@ QtObject {
         const dupR = R([p("Codex", [l("Weekly", 98, null)]), p("Codex", [l("Weekly", 20, null)])], { [key]: 97 })
         eq(dupR.notify, [{ provider: "Codex", name: "Weekly" }], "duplicate keys notify once")
         eq(dupR.lastUsed[key], 20, "duplicate rows keep the lowest reading")
+        // a null reading is no measurement: it can't refill (null <= 50 is true in JS) and is not stored
+        const nullR = R([p("OpenCode", [l("Weekly", null, null)])], { "OpenCode|OpenCode@x|Weekly": 97 })
+        eq(nullR.notify, [], "null used does not notify")
+        eq(nullR.lastUsed["OpenCode|OpenCode@x|Weekly"], 97, "null used keeps the stored reading")
+        const nullReset = R([p("OpenCode", [l("Weekly", null, now - 10)])], { "OpenCode|OpenCode@x|Weekly": 97 })
+        eq(nullReset.notify, [], "null used past its reset does not notify either")
+        eq(nullReset.lastUsed["OpenCode|OpenCode@x|Weekly"], 97, "null used past its reset keeps the stored reading")
 
         Qt.quit()
     }

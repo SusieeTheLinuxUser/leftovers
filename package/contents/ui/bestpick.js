@@ -111,6 +111,8 @@ function refills(providers, lastUsed, nowSecs) {
             // A row with `error` shows cached numbers, not a new reading: only its passed reset counts
             // (two dirs with the same email would otherwise flip the history between fresh and cached).
             if (p.error && !reset) continue
+            // An unknown `used` (null: no measurement) is not a reading; it neither notifies nor replaces history.
+            if (typeof l.used !== "number" || !isFinite(l.used)) continue
             const used = reset ? 0 : l.used
             // `told`: a second row with the same key (same email in two dirs) must not notify again
             if (lastUsed[key] >= 95 && used <= 50 && !told[key]) {

@@ -1506,18 +1506,18 @@ fn fx_dirs() -> Vec<String> {
 fn fx_limits(out: &str) -> Result<Vec<Value>, Err> {
     let mut balance = None;
     let mut used = None;
-    let mut reported = None;
+    let mut cli_error = false; // a raw `[credits] error: …` line: its text is untrusted
+    let mut no_data = false;
     for line in out.lines() {
         let Some(rest) = line.strip_prefix("[credits] ") else { continue };
         if let Some(msg) = rest.strip_prefix("error:") {
-            let msg = msg.trim();
-            if !msg.is_empty() {
-                reported = Some(msg.to_string());
+            if !msg.trim().is_empty() {
+                cli_error = true;
             }
             continue;
         }
         if rest.trim() == "no data returned by gateway" {
-            reported = Some("no data returned by gateway".into());
+            no_data = true;
             continue;
         }
         let Some((k, v)) = rest.split_once('=') else { continue };
@@ -1528,8 +1528,13 @@ fn fx_limits(out: &str) -> Result<Vec<Value>, Err> {
         }
     }
     let (Some(balance), Some(used)) = (balance, used) else {
-        if let Some(msg) = reported {
-            return other(msg);
+        // The gateway's own `error:` text can hold anything (a token in its message) and the card
+        // shows `error` unblurred, so it never becomes the error text: only the fixed literal does.
+        if no_data {
+            return other("no data returned by gateway");
+        }
+        if cli_error {
+            return other("fx credits failed");
         }
         return Err(if balance.is_none() { Err::Missing("balance".into()) } else { Err::Missing("used".into()) });
     };
@@ -1709,15 +1714,19 @@ fn openrouter_dirs() -> Vec<String> {
 
 /// Error text that is safe to show on the card and print to stderr. Parser messages (num(), text(),
 /// ts(), ts_str(), …) quote the reply's values, which can hold an email or token, and so can a CLI's
-/// own error line, so only known-safe messages get through; everything else reads as
-/// "unexpected value in the reply".
+/// own error line, so only complete known-safe messages get through; everything else reads as
+/// "unexpected value in the reply". Affix checks are deliberately NOT used: a raw message that
+/// merely ends with " timed out" (e.g. fx's `[credits] error: … timed out`) would pass them. The
+/// one prefix kept is http_err's own format, built only from the status code and its canonical
+/// reason — never from reply data.
 fn clean_other(m: &str) -> String {
-    let safe = m.starts_with("HTTP Error ") // http_err: status + canonical reason only
-        || m.starts_with("updates after next ")
-        || m.ends_with(" timed out")
+    let safe = m.starts_with("HTTP Error ")
         || matches!(
             m,
-            "fx CLI not found" | "fx credits failed" | "no data returned by gateway"
+            "updates after next claude use" | "updates after next codex use" | "updates after next grok use"
+                | "updates after next kiro-cli use" | "updates after next hermes use"
+                | "updates after next opencode use" | "updates after next Antigravity use"
+                | "fx timed out" | "fx CLI not found" | "fx credits failed" | "no data returned by gateway"
                 | "crashed while reading the reply" | "Antigravity CLI didn't answer"
                 | "Antigravity sent no quota numbers" | "output too large"
         );
@@ -3058,6 +3067,11 @@ mod tests {
         assert_eq!(why("Grok Build", &ts(Some(&json!(42))).unwrap_err()), "unexpected value in the reply");
         assert_eq!(why("Grok Build", &ts_str("not a date user@example.com").unwrap_err()), "unexpected value in the reply");
         assert_eq!(why("fx", &Err::Other("[credits] error: gateway said token xai-secret".into())), "unexpected value in the reply");
+        // affixes are not trusted either: a raw message merely ending with " timed out" or starting
+        // with a safe-looking prefix is still cleaned (CodeRabbit regression case)
+        assert_eq!(why("fx", &Err::Other("request using sk-demo-secret timed out".into())), "unexpected value in the reply");
+        assert_eq!(why("Codex", &Err::Other("updates after next evil use".into())), "unexpected value in the reply");
+        assert_eq!(clean_other("request using sk-demo-secret timed out"), "unexpected value in the reply");
         // a serde type error quotes the value it rejected ("invalid type: string \"xai-secret\"…")
         assert_eq!(why("fx", &Err::from(serde_json::from_str::<u32>("\"xai-secret\"").unwrap_err())), "unexpected value in the reply");
         // known-safe messages pass through unchanged
@@ -3448,12 +3462,18 @@ mod tests {
     fn fx_reports_cli_failure() {
         assert_eq!(
             fx_limits("[credits] error: failed to fetch credits from gateway\n"),
-            Err(Err::Other("failed to fetch credits from gateway".into()))
+            Err(Err::Other("fx credits failed".into()))
         );
         assert_eq!(
             fx_limits("[credits] no data returned by gateway\n"),
             Err(Err::Other("no data returned by gateway".into()))
         );
+        // regression: a token-bearing gateway message that merely ends with " timed out" must not
+        // survive into what why() shows on the card — the raw `error:` text never becomes the error
+        let e: Err = fx_limits("[credits] error: request using sk-demo-secret timed out\n").unwrap_err();
+        assert_eq!(e, Err::Other("fx credits failed".into()));
+        assert_eq!(why("fx", &e), "fx credits failed");
+        assert!(!why("fx", &e).contains("sk-demo-secret"));
         // numbers still win when an error line is printed next to them
         assert!(fx_limits("[credits] error: boom\n[credits] balance=1\n[credits] used=0\n").is_ok());
 
