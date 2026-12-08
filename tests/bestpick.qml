@@ -140,6 +140,45 @@ QtObject {
         const allZ = BestPick.allLimits([p("M", [l("API", 0, now - 10)])], now * 1000)
         eq(BestPick.lowest(allZ), allZ[0], "numeric zero after a reset stays eligible")
 
+        // stale rows (the Codex session-log fallback) reach the panel list but are never picked
+        const allS = BestPick.allLimits([p("Codex", [l("Weekly", 40, null)], { stale: true }), p("B", [l("Monthly", 60, null)])], now * 1000)
+        eq(allS.map(x => !!x.stale), [true, false], "allLimits carries the stale flag")
+        eq(BestPick.lowest(allS), allS[1], "panel pick skips stale rows")
+        eq(BestPick.lowest(BestPick.allLimits([p("Codex", [l("Weekly", 40, null)], { stale: true })], now * 1000)), null, "only stale rows -> no panel row")
+
+        // the tooltip's left text: a null used is "unknown", never "100% left" (100 - null = 100)
+        eq(BestPick.leftText(l("Weekly", null, null)), "unknown", "null used -> unknown")
+        eq(BestPick.leftText(l("Vibe", null, null, { value: "no budget" })), "no budget", "a value label wins over unknown")
+        eq(BestPick.leftText(l("Weekly", 97, null)), "3% left", "numeric used -> % left")
+        eq(BestPick.leftText(l("Credits", 42, null, { value: "$3.00 left" })), "$3.00 left", "a value label wins")
+
+        // the refill scan (main.qml's notifyRefills calls this): a stale row can never fire "refilled"
+        const R = (providers, last) => BestPick.refills(providers, last, now)
+        const key = "Codex|Codex@x|Weekly"
+        const staleR = R([p("Codex", [l("Weekly", 40, null)], { stale: true })], { [key]: 97 })
+        eq(staleR.notify, [], "stale row does not notify")
+        eq(staleR.lastUsed[key], 97, "stale row keeps the stored reading")
+        const fresh = R([p("Codex", [l("Weekly", 40, null)])], { [key]: 97 })
+        eq(fresh.notify, [{ provider: "Codex", name: "Weekly" }], "97 -> 40 refills once")
+        eq(fresh.lastUsed[key], 40, "the new reading is stored")
+        const errR = R([p("Codex", [l("Weekly", 40, null)], { error: "HTTP Error 429: Too Many Requests" })], { [key]: 97 })
+        eq(errR.notify, [], "error row without a passed reset does not notify")
+        eq(errR.lastUsed[key], 97, "error row keeps the stored reading")
+        const errReset = R([p("Codex", [l("Weekly", 97, now - 10)], { error: "rate limited" })], { [key]: 97 })
+        eq(errReset.notify, [{ provider: "Codex", name: "Weekly" }], "error row with a passed reset notifies")
+        eq(errReset.lastUsed[key], 0, "a passed reset stores 0")
+        eq(R([], { [key]: 97 }).lastUsed[key], 97, "a missing provider keeps its keys")
+        const dupR = R([p("Codex", [l("Weekly", 98, null)]), p("Codex", [l("Weekly", 20, null)])], { [key]: 97 })
+        eq(dupR.notify, [{ provider: "Codex", name: "Weekly" }], "duplicate keys notify once")
+        eq(dupR.lastUsed[key], 20, "duplicate rows keep the lowest reading")
+        // a null reading is no measurement: it can't refill (null <= 50 is true in JS) and is not stored
+        const nullR = R([p("OpenCode", [l("Weekly", null, null)])], { "OpenCode|OpenCode@x|Weekly": 97 })
+        eq(nullR.notify, [], "null used does not notify")
+        eq(nullR.lastUsed["OpenCode|OpenCode@x|Weekly"], 97, "null used keeps the stored reading")
+        const nullReset = R([p("OpenCode", [l("Weekly", null, now - 10)])], { "OpenCode|OpenCode@x|Weekly": 97 })
+        eq(nullReset.notify, [], "null used past its reset does not notify either")
+        eq(nullReset.lastUsed["OpenCode|OpenCode@x|Weekly"], 97, "null used past its reset keeps the stored reading")
+
         Qt.quit()
     }
 }

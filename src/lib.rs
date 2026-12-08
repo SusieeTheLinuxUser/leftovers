@@ -1506,18 +1506,18 @@ fn fx_dirs() -> Vec<String> {
 fn fx_limits(out: &str) -> Result<Vec<Value>, Err> {
     let mut balance = None;
     let mut used = None;
-    let mut reported = None;
+    let mut cli_error = false; // a raw `[credits] error: …` line: its text is untrusted
+    let mut no_data = false;
     for line in out.lines() {
         let Some(rest) = line.strip_prefix("[credits] ") else { continue };
         if let Some(msg) = rest.strip_prefix("error:") {
-            let msg = msg.trim();
-            if !msg.is_empty() {
-                reported = Some(msg.to_string());
+            if !msg.trim().is_empty() {
+                cli_error = true;
             }
             continue;
         }
         if rest.trim() == "no data returned by gateway" {
-            reported = Some("no data returned by gateway".into());
+            no_data = true;
             continue;
         }
         let Some((k, v)) = rest.split_once('=') else { continue };
@@ -1528,8 +1528,13 @@ fn fx_limits(out: &str) -> Result<Vec<Value>, Err> {
         }
     }
     let (Some(balance), Some(used)) = (balance, used) else {
-        if let Some(msg) = reported {
-            return other(msg);
+        // The gateway's own `error:` text can hold anything (a token in its message) and the card
+        // shows `error` unblurred, so it never becomes the error text: only the fixed literal does.
+        if no_data {
+            return other("no data returned by gateway");
+        }
+        if cli_error {
+            return other("fx credits failed");
         }
         return Err(if balance.is_none() { Err::Missing("balance".into()) } else { Err::Missing("used".into()) });
     };
@@ -1707,22 +1712,43 @@ fn openrouter_dirs() -> Vec<String> {
     vec!["openrouter".into()] // one account, found by openrouter_key()
 }
 
+/// Error text that is safe to show on the card and print to stderr. Parser messages (num(), text(),
+/// ts(), ts_str(), …) quote the reply's values, which can hold an email or token, and so can a CLI's
+/// own error line, so only complete known-safe messages get through; everything else reads as
+/// "unexpected value in the reply". Affix checks are deliberately NOT used: a raw message that
+/// merely ends with " timed out" (e.g. fx's `[credits] error: … timed out`) would pass them. The
+/// one prefix kept is http_err's own format, built only from the status code and its canonical
+/// reason — never from reply data.
+fn clean_other(m: &str) -> String {
+    let safe = m.starts_with("HTTP Error ")
+        || matches!(
+            m,
+            "updates after next claude use" | "updates after next codex use" | "updates after next grok use"
+                | "updates after next kiro-cli use" | "updates after next hermes use"
+                | "updates after next opencode use" | "updates after next Antigravity use"
+                | "fx timed out" | "fx CLI not found" | "fx credits failed" | "no data returned by gateway"
+                | "crashed while reading the reply" | "Antigravity CLI didn't answer"
+                | "Antigravity sent no quota numbers" | "output too large"
+        );
+    if safe { m.to_string() } else { "unexpected value in the reply".into() }
+}
+
 /// Short error text for the widget; a bare missing key would just print the key.
 fn why(name: &str, e: &Err) -> String {
     match e {
         Err::Missing(k) => format!("{name} changed its usage page (no {k})"),
-        Err::Other(m) => m.clone(),
+        // The stdout `error` is shown unblurred on the card and in the tray, so it gets the same
+        // cleaning as stderr: no raw reply values (an email or token) in it.
+        Err::Other(m) => clean_other(m),
         Err::NotFound => "No such file or directory".into(),
     }
 }
 
-/// For stderr diagnostics: the error kind only. Parser messages (num(), ts_str()) quote the reply's
-/// values, which can hold an email or token, so only key names and HTTP statuses get through.
+/// For stderr diagnostics: the error kind only, via the same safe-message rule as the card.
 fn diag(e: &Err) -> String {
     match e {
         Err::Missing(k) => format!("no {k}"),
-        Err::Other(m) if m.starts_with("HTTP Error ") => m.clone(),
-        Err::Other(_) => "unexpected value in the reply".into(),
+        Err::Other(m) => clean_other(m),
         Err::NotFound => "not found".into(),
     }
 }
@@ -1878,6 +1904,86 @@ fn joined(name: &'static str, d: &str, row: std::thread::Result<(&'static str, S
     row.unwrap_or_else(|_| (name, d.to_string(), other("crashed while reading the reply")))
 }
 
+/// The limits a stale (session-log) row shows: the same account's cached limits when the cache
+/// entry is a live fetch (it carries `fetched`), else the log's own numbers. Either way the stale
+/// row is never written back to the cache, so it cannot overwrite a newer live entry — the session
+/// logs on disk are its own persistence.
+fn stale_limits(cache_entry: Option<&Value>, log_limits: Vec<Value>) -> Vec<Value> {
+    cache_entry
+        .filter(|c| c.get("fetched").and_then(Value::as_f64).is_some())
+        .and_then(|c| c.get("limits").and_then(Value::as_array).cloned())
+        .unwrap_or(log_limits)
+}
+
+/// One account's printed row plus its cache update, from its fetch and the start-of-run cache.
+/// `None` = don't show the row at all (no login file). The update is `None` when the cache must be
+/// left alone: error rows (they only read it) and stale rows (see stale_limits).
+fn row(
+    name: &'static str,
+    d: &str,
+    fetched: &Fetch,
+    cache: &Map<String, Value>,
+    now: f64,
+) -> Option<(Value, Option<Value>)> {
+    let cache_key = format!("{name}:{d}");
+    let mut provider = Map::new();
+    provider.insert("name".into(), name.into());
+    match fetched {
+        Ok((account, limits, tickets)) => {
+            let stale = row_is_stale(name, tickets);
+            let fallback_tickets = tickets.is_none();
+            // The same account's cache entry, if any (another login may have been saved under this dir since).
+            let cached = cache
+                .get(&cache_key)
+                .filter(|c| c.get("account").and_then(Value::as_str) == Some(account.as_str()));
+            // The Codex session-log fallback has no count: keep the last one rather than hide it.
+            let tickets = match tickets {
+                Some(t) => json!(t),
+                None => cached.and_then(|c| c.get("tickets")).cloned().unwrap_or(json!(0)),
+            };
+            let limits = if stale { stale_limits(cached, limits.clone()) } else { limits.clone() };
+            let no_plan = limits.is_empty();
+            let entry = json!({"account": account, "limits": limits, "tickets": tickets});
+            provider.extend(entry.as_object().cloned().unwrap_or_default());
+            // No limits at all (e.g. the plan lapsed): say so instead of an empty card. Cache keeps [] so
+            // an old bar never comes back as "last known numbers".
+            if no_plan {
+                provider.insert("error".into(), "no active plan".into());
+            }
+            // Session-log numbers are from the last CLI run, not this fetch: say so, so the widget can
+            // leave the row out of its picks and refill checks (fresh rows stay eligible).
+            if stale {
+                provider.insert("stale".into(), json!(true));
+            }
+            let update = if stale {
+                None
+            } else {
+                let mut update = entry.clone();
+                if fallback_tickets {
+                    // Let cache_merge keep the count another widget wrote since startup.
+                    if let Some(o) = update.as_object_mut() {
+                        o.remove("tickets");
+                    }
+                }
+                // Marks the entry as a live fetch, which stale_limits looks for.
+                update["fetched"] = json!(now);
+                Some(update)
+            };
+            Some((Value::Object(provider), update))
+        }
+        Err(Err::NotFound) => None, // not installed / not an account dir: just don't show it
+        Err(e) => {
+            // Usage endpoints rate-limit (429); last good numbers still count down correctly.
+            let last = cache.get(&cache_key).and_then(Value::as_object).cloned();
+            provider.extend(last.unwrap_or_else(|| {
+                json!({"account": "", "limits": []}).as_object().cloned().unwrap_or_default()
+            }));
+            provider.insert("error".into(), why(name, e).into());
+            Some((Value::Object(provider), None))
+        }
+    }
+}
+
 /// Fetch every account (minus `skip`), merge the cache, and return the JSON the widget draws.
 pub fn report(skip: &HashSet<String>) -> Value {
     type Task = (&'static str, String, fn(&str) -> Fetch);
@@ -1913,59 +2019,16 @@ pub fn report(skip: &HashSet<String>) -> Value {
         handles.into_iter().zip(&tasks).map(|(h, (name, d, _))| h.map_or_else(|row| row, |h| joined(name, d, h.join()))).collect()
     });
     for (name, d, fetched) in fetched {
-        {
-            let cache_key = format!("{name}:{d}");
-            let mut provider = Map::new();
-            provider.insert("name".into(), name.into());
-            match fetched {
-                Ok((account, limits, tickets)) => {
-                    let fallback_tickets = tickets.is_none();
-                    let stale = row_is_stale(name, &tickets);
-                    // The Codex session-log fallback has no count: keep the last one rather than hide it.
-                    let tickets = tickets.map_or_else(
-                        || {
-                            let same = |c: &&Value| c.get("account").and_then(Value::as_str) == Some(account.as_str());
-                            cache.get(&cache_key).filter(same).and_then(|c| c.get("tickets")).cloned().unwrap_or(json!(0))
-                        },
-                        Value::from,
-                    );
-                    let no_plan = limits.is_empty();
-                    let entry = json!({"account": account, "limits": limits, "tickets": tickets});
-                    provider.extend(entry.as_object().cloned().unwrap_or_default());
-                    // No limits at all (e.g. the plan lapsed): say so instead of an empty card. Cache keeps [] so
-                    // an old bar never comes back as "last known numbers".
-                    if no_plan {
-                        provider.insert("error".into(), "no active plan".into());
-                    }
-                    // Session-log numbers are from the last CLI run, not this fetch: say so, so
-                    // the widget can leave the row out of its "best pick" (fresh rows stay eligible).
-                    if stale {
-                        provider.insert("stale".into(), json!(true));
-                    }
-                    let mut update = entry.clone();
-                    if fallback_tickets {
-                        // Let cache_merge keep the count another widget wrote since startup.
-                        if let Some(o) = update.as_object_mut() {
-                            o.remove("tickets");
-                        }
-                    }
-                    updates.insert(cache_key.clone(), update);
-                    cache.insert(cache_key, entry);
-                }
-                Err(Err::NotFound) => continue, // not installed / not an account dir: just don't show it
-                Err(e) => {
-                    // Usage endpoints rate-limit (429); last good numbers still count down correctly.
-                    let last = cache.get(&cache_key).and_then(Value::as_object).cloned();
-                    provider.extend(last.unwrap_or_else(|| {
-                        json!({"account": "", "limits": []}).as_object().cloned().unwrap_or_default()
-                    }));
-                    provider.insert("error".into(), why(name, &e).into());
-                }
-            }
+        let cache_key = format!("{name}:{d}");
+        if let Some((mut provider, update)) = row(name, &d, &fetched, &cache, now()) {
             if let Some(limits) = provider.get_mut("limits") {
                 refill_passed(limits, now());
             }
-            result.push(Value::Object(provider));
+            if let Some(update) = update {
+                updates.insert(cache_key.clone(), update.clone());
+                cache.insert(cache_key, update);
+            }
+            result.push(provider);
         }
     }
     cache_merge(&cache_path, &updates);
@@ -2189,7 +2252,8 @@ mod tests {
             "Grok Build changed its usage page (no creditUsagePercent)"
         );
         assert_eq!(why("Grok Build", &Err::Missing(String::new())), "Grok Build changed its usage page (no )");
-        assert_eq!(why("Codex", &Err::Other("login expired".into())), "login expired");
+        // an Err::Other that isn't a known-safe message is cleaned, not passed through
+        assert_eq!(why("Codex", &Err::Other("login expired".into())), "unexpected value in the reply");
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
         assert_eq!(skipped(&a(&["limits.py", "--skip", "Grok,Codex"])), set(&["Grok Build", "Codex"]));
@@ -2921,6 +2985,114 @@ mod tests {
         assert!(!row_is_stale("OpenCode", &None));
     }
 
+    #[test]
+    fn stale_row_prefers_live_cache_and_never_writes_it() {
+        let now = utc(2026, 12, 10, 0, 0);
+        let d = "/h/.codex";
+        let log = vec![json!({"name": "Weekly", "used": 40, "resets": null})];
+        // a live fetch was cached (carries `fetched`), then the live fetch fails and the session log
+        // has older numbers: the row shows the cached ones, marked stale, and the cache is untouched
+        let mut cache = Map::new();
+        cache.insert(
+            format!("Codex:{d}"),
+            json!({"account": "a@e", "fetched": now - 300.0,
+                   "limits": [{"name": "Weekly", "used": 97, "resets": null}], "tickets": 2}),
+        );
+        let (provider, update) = row("Codex", d, &Ok(("a@e".to_string(), log.clone(), None)), &cache, now).unwrap();
+        assert_eq!(provider["stale"], json!(true));
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 97, "resets": null}])); // the cached live numbers
+        assert_eq!(provider["tickets"], json!(2)); // the cached count is kept for display
+        assert!(update.is_none(), "a stale row must not overwrite the cache");
+        // a legacy cache entry without `fetched` is not a live one: the log's own numbers show
+        let mut legacy = Map::new();
+        legacy.insert(format!("Codex:{d}"), json!({"account": "a@e", "limits": [{"name": "Weekly", "used": 55, "resets": null}]}));
+        let (provider, update) = row("Codex", d, &Ok(("a@e".to_string(), log.clone(), None)), &legacy, now).unwrap();
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        assert!(update.is_none());
+        // without any cache entry the log's numbers show, still stale and still not cached
+        let (provider, update) = row("Codex", d, &Ok(("a@e".to_string(), log.clone(), None)), &Map::new(), now).unwrap();
+        assert_eq!(provider["stale"], json!(true));
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        assert_eq!(provider["tickets"], json!(0));
+        assert!(update.is_none());
+        // a different account under the same dir does not count as the same cache entry
+        let (provider, update) = row("Codex", d, &Ok(("b@e".to_string(), log.clone(), None)), &cache, now).unwrap();
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        assert_eq!(provider["tickets"], json!(0));
+        assert!(update.is_none());
+        // a live fetch writes an update carrying `fetched` (and its ticket count)
+        let (provider, update) = row("Codex", d, &Ok(("a@e".to_string(), log.clone(), Some(3))), &cache, now).unwrap();
+        assert!(provider.get("stale").is_none());
+        let update = update.unwrap();
+        assert_eq!(update["fetched"], json!(now));
+        assert_eq!(update["tickets"], json!(3));
+        assert_eq!(update["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        // every other provider's fresh Ok carries `fetched` too, and drops its absent ticket count
+        // so cache_merge keeps the stored one
+        let (_, update) = row("fx", "/h/.fx", &Ok((String::new(), log.clone(), None)), &Map::new(), now).unwrap();
+        let update = update.unwrap();
+        assert_eq!(update["fetched"], json!(now));
+        assert!(update.get("tickets").is_none());
+    }
+
+    #[test]
+    fn error_row_reads_cache_and_writes_nothing() {
+        let mut cache = Map::new();
+        cache.insert(
+            "Claude:/h/.claude".to_string(),
+            json!({"account": "a@e", "fetched": 5, "limits": [{"name": "Weekly", "used": 10, "resets": null}], "tickets": 0}),
+        );
+        let (provider, update) =
+            row("Claude", "/h/.claude", &Err(Err::Other("HTTP Error 429: Too Many Requests".into())), &cache, 0.0).unwrap();
+        assert_eq!(provider["error"], "HTTP Error 429: Too Many Requests");
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 10, "resets": null}]));
+        assert!(update.is_none());
+        // no cache entry: the default empty row, still nothing written
+        let (provider, update) = row("Claude", "/h/.claude", &Err(Err::Other("boom".into())), &Map::new(), 0.0).unwrap();
+        assert_eq!(
+            provider,
+            json!({"name": "Claude", "account": "", "limits": [], "error": "unexpected value in the reply"})
+        );
+        assert!(update.is_none());
+        // no login file: no row at all
+        assert!(row("Claude", "/h/.claude", &Err(Err::NotFound), &Map::new(), 0.0).is_none());
+    }
+
+    #[test]
+    fn error_text_never_quotes_reply_values() {
+        // the stdout `error` (shown unblurred on the card and in the tray) is cleaned like stderr:
+        // a parser message quoting a reply value must not leak it (an email or a token)
+        assert_eq!(why("Grok Build", &text(&json!({"token": "xai-secret"})).unwrap_err()), "unexpected value in the reply");
+        assert_eq!(why("Grok Build", &num(&json!("xai-secret")).unwrap_err()), "unexpected value in the reply");
+        assert_eq!(why("Grok Build", &ts(Some(&json!(42))).unwrap_err()), "unexpected value in the reply");
+        assert_eq!(why("Grok Build", &ts_str("not a date user@example.com").unwrap_err()), "unexpected value in the reply");
+        assert_eq!(why("fx", &Err::Other("[credits] error: gateway said token xai-secret".into())), "unexpected value in the reply");
+        // affixes are not trusted either: a raw message merely ending with " timed out" or starting
+        // with a safe-looking prefix is still cleaned (CodeRabbit regression case)
+        assert_eq!(why("fx", &Err::Other("request using sk-demo-secret timed out".into())), "unexpected value in the reply");
+        assert_eq!(why("Codex", &Err::Other("updates after next evil use".into())), "unexpected value in the reply");
+        assert_eq!(clean_other("request using sk-demo-secret timed out"), "unexpected value in the reply");
+        // a serde type error quotes the value it rejected ("invalid type: string \"xai-secret\"…")
+        assert_eq!(why("fx", &Err::from(serde_json::from_str::<u32>("\"xai-secret\"").unwrap_err())), "unexpected value in the reply");
+        // known-safe messages pass through unchanged
+        for m in [
+            "HTTP Error 429: Too Many Requests",
+            "updates after next codex use",
+            "fx timed out",
+            "fx CLI not found",
+            "fx credits failed",
+            "no data returned by gateway",
+            "crashed while reading the reply",
+            "Antigravity CLI didn't answer",
+            "Antigravity sent no quota numbers",
+            "output too large",
+        ] {
+            assert_eq!(why("Codex", &Err::Other(m.into())), m, "{m}");
+            assert_eq!(diag(&Err::Other(m.into())), m, "{m}");
+        }
+        assert_eq!(diag(&num(&json!({"email": "a@b.c"})).unwrap_err()), "unexpected value in the reply");
+    }
+
     // ---- the new providers' parsers ----
 
     #[test]
@@ -3290,12 +3462,18 @@ mod tests {
     fn fx_reports_cli_failure() {
         assert_eq!(
             fx_limits("[credits] error: failed to fetch credits from gateway\n"),
-            Err(Err::Other("failed to fetch credits from gateway".into()))
+            Err(Err::Other("fx credits failed".into()))
         );
         assert_eq!(
             fx_limits("[credits] no data returned by gateway\n"),
             Err(Err::Other("no data returned by gateway".into()))
         );
+        // regression: a token-bearing gateway message that merely ends with " timed out" must not
+        // survive into what why() shows on the card — the raw `error:` text never becomes the error
+        let e: Err = fx_limits("[credits] error: request using sk-demo-secret timed out\n").unwrap_err();
+        assert_eq!(e, Err::Other("fx credits failed".into()));
+        assert_eq!(why("fx", &e), "fx credits failed");
+        assert!(!why("fx", &e).contains("sk-demo-secret"));
         // numbers still win when an error line is printed next to them
         assert!(fx_limits("[credits] error: boom\n[credits] balance=1\n[credits] used=0\n").is_ok());
 

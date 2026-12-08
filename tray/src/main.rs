@@ -504,6 +504,10 @@ fn panel(
                 };
                 ui.label(RichText::new(format!("{pre}{err}")).small().weak());
             }
+            if p["stale"].as_bool().unwrap_or(false) {
+                // the session-log fallback: numbers from the last CLI run, not this refresh
+                ui.label(RichText::new("from the last CLI run · not this refresh").small().weak());
+            }
             let tickets = p["tickets"].as_i64().unwrap_or(0);
             for (j, l) in limits.iter().enumerate() {
                 bar(ui, l, if j == 0 { tickets } else { 0 }, tint, now);
@@ -618,32 +622,45 @@ fn pin_tip(ui: &mut Ui, error: Option<&str>) -> Option<Act> {
     act
 }
 
+/// What a limit row's label and bar fill show: (remaining %, low, right-hand label). A null `used`
+/// is no measurement: "?" with an empty bar, never a full one — Bar.qml shows the same.
+fn row_fill(l: &Value, now: f64) -> (f64, bool, String) {
+    let used = l["used"].as_f64();
+    let resets = l["resets"].as_f64().filter(|r| *r != 0.0);
+    let secs = resets.map_or(0.0, |r| r - now);
+    let reset_passed = resets.is_some() && secs <= 0.0;
+    let unknown = used.is_none();
+    let remaining = if unknown {
+        0.0
+    } else if reset_passed {
+        100.0
+    } else {
+        (100.0 - used.unwrap_or(0.0)).clamp(0.0, 100.0)
+    };
+    let low = !unknown && remaining < WARN_LEFT;
+    // A numeric bar whose reset has passed is full again: drop the stale saved value
+    // (e.g. "$0.00 left") and show the percentage, same decision as the fill.
+    let label = match l["value"].as_str().filter(|s| !s.is_empty()) {
+        Some(s) if !(used.is_some() && reset_passed) => s.to_string(),
+        _ if unknown => "?".into(),
+        _ if remaining <= 0.0 => "empty".into(),
+        _ => format!("{}%", (remaining + 0.5).floor()),
+    };
+    let label = if low { format!("{label} !") } else { label };
+    (remaining, low, label)
+}
+
 /// One limit row, like Bar.qml: label, 🎟, countdown, pace hint, "N days left", % or value, then the bar.
 fn bar(ui: &mut Ui, l: &Value, tickets: i64, tint: Color32, now: f64) {
-    let used = l["used"].as_f64().unwrap_or(0.0); // Bar.qml's `real used` reads a null as 0 too
     let resets = l["resets"].as_f64().filter(|r| *r != 0.0);
     let window = l["window"].as_f64();
     let secs = resets.map_or(0.0, |r| r - now);
-    let remaining = if resets.is_some() && secs <= 0.0 {
-        100.0
-    } else {
-        (100.0 - used).clamp(0.0, 100.0)
-    };
-    let low = remaining < WARN_LEFT;
+    let (remaining, low, value) = row_fill(l, now);
     let pace = logic::pace(l["used"].as_f64(), resets, window, now);
     let v = ui.visuals().clone();
     ui.horizontal(|ui| {
         ui.label(RichText::new(l["name"].as_str().unwrap_or("")).color(v.weak_text_color()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // A numeric bar whose reset has passed is full again: drop the stale saved value
-            // (e.g. "$0.00 left") and show the percentage, same decision as the fill above.
-            let reset_passed = resets.is_some() && secs <= 0.0;
-            let value = match l["value"].as_str().filter(|s| !s.is_empty()) {
-                Some(s) if !(l["used"].as_f64().is_some() && reset_passed) => s.to_string(),
-                _ if remaining <= 0.0 => "empty".into(),
-                _ => format!("{}%", (remaining + 0.5).floor()),
-            };
-            let value = if low { format!("{value} !") } else { value };
             ui.label(RichText::new(value).strong().color(if low {
                 v.error_fg_color
             } else {
@@ -1015,5 +1032,35 @@ mod tray {
             }
         }
         tray_icon::Icon::from_rgba(rgba, w, h).expect("32×32 RGBA is a valid icon")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn row_fill_unknown_used_is_question_mark_not_full() {
+        // a null `used` (OpenCode's percent null, Mistral's "no budget") is no measurement:
+        // "?" with an empty bar, never 100% / a full bar — even past its reset
+        let l = json!({"name": "Weekly", "used": null, "resets": 100.0});
+        let (remaining, low, label) = row_fill(&l, 50.0);
+        assert_eq!((remaining, low, label.as_str()), (0.0, false, "?"));
+        let (remaining, _, label) = row_fill(&l, 200.0); // reset passed: still unknown, not full
+        assert_eq!((remaining, label.as_str()), (0.0, "?"));
+        // a `value` label still wins (Mistral's "no budget" line)
+        let l = json!({"name": "Vibe", "used": null, "resets": 100.0, "value": "no budget"});
+        assert_eq!(row_fill(&l, 50.0).2, "no budget");
+        // numeric used behaves as before
+        let l = json!({"name": "Weekly", "used": 97.0, "resets": 100.0});
+        let (remaining, low, label) = row_fill(&l, 50.0);
+        assert_eq!((remaining, low, label.as_str()), (3.0, true, "3% !"));
+        let (remaining, low, label) = row_fill(&l, 200.0); // reset passed: full again
+        assert_eq!((remaining, low, label.as_str()), (100.0, false, "100%"));
+        // a passed reset drops a stale saved value, like the widget
+        let l = json!({"name": "Credits", "used": 100.0, "resets": 100.0, "value": "$0.00 left"});
+        assert_eq!(row_fill(&l, 200.0).2, "100%");
+        assert_eq!(row_fill(&l, 50.0).2, "$0.00 left !");
     }
 }
