@@ -1,6 +1,7 @@
 //! `leftovers-tray`: a tray icon whose tooltip is the best-pick line. A left click opens a small
 //! popup with the Plasma widget's bars, pace markers and best pick; a right click opens the menu
-//! (Refresh now, Settings…, Start with Windows, About, Quit). Built for Windows (macOS later); on
+//! (Refresh now, Settings…, Start with Windows, About, Open on GitHub, Quit). Built for Windows
+//! (macOS later); on
 //! Linux there is no tray, so the popup just opens (handy for development).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -34,6 +35,8 @@ enum Msg {
     Show,
     Settings,
     About,
+    /// The repo in the system's default browser.
+    OpenGitHub,
     PinTip,
     #[cfg(windows)]
     Autostart,
@@ -799,6 +802,7 @@ impl eframe::App for App {
                     self.show(ctx, View::Settings(draft));
                 }
                 Msg::About => self.show(ctx, View::About),
+                Msg::OpenGitHub => open(URL),
                 Msg::PinTip => self.show(ctx, View::PinTip),
                 #[cfg(windows)]
                 Msg::Autostart => self.toggle_autostart(),
@@ -939,10 +943,11 @@ mod tray {
         /// None when the OS refuses the icon; the popup then opens at once, and closing it quits.
         pub fn new(tx: Sender<Msg>, ctx: egui::Context) -> Option<Self> {
             let item = |text: &str| MenuItem::new(text, true, None);
-            let (refresh, settings, about, quit) = (
+            let (refresh, settings, about, github, quit) = (
                 item("Refresh now"),
                 item("Settings…"),
                 item("About"),
+                item("Open on GitHub"),
                 item("Quit"),
             );
             #[allow(unused_mut)] // only Windows adds the autostart item
@@ -950,6 +955,7 @@ mod tray {
                 (refresh.id().clone(), || Msg::Refresh),
                 (settings.id().clone(), || Msg::Settings),
                 (about.id().clone(), || Msg::About),
+                (github.id().clone(), || Msg::OpenGitHub),
                 (quit.id().clone(), || Msg::Quit),
             ];
             let sep = PredefinedMenuItem::separator();
@@ -970,6 +976,7 @@ mod tray {
                 #[cfg(windows)]
                 &autostart,
                 &about,
+                &github,
                 &sep,
                 &quit,
             ])

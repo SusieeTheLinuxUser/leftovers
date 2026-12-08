@@ -84,7 +84,7 @@ Debug the data side with `target/release/leftovers` (it prints the JSON the widg
    **About → Show pin tip** later.
 4. Hover the icon for the best-pick line. Left-click it for the card: the same bars, pace markers and best pick as
    the Plasma widget (click outside it or press Esc to close). Right-click for **Refresh now**, **Settings…**,
-   **Start with Windows**, **About** and **Quit**.
+   **Start with Windows**, **About**, **Open on GitHub** and **Quit**.
    Only one copy runs at a time: starting the exe again opens the card of the one already running.
 
 **Settings…** sets account names, which providers to show and in what order, and how often to refresh (1–60
