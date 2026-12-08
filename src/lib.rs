@@ -919,8 +919,6 @@ fn antigravity_group_name(group: &str) -> String {
 }
 
 /// `antigravity usage --json`: one bar per enabled bucket, named after its group like the API path.
-/// An empty result (no groups, or every bucket disabled) is an error like the API path's, so the
-/// caller falls back to the API instead of wiping the cache with "no active plan".
 fn antigravity_cli_limits(out: &str) -> Result<Vec<Value>, Err> {
     let v: Value = serde_json::from_str(out)?;
     if key(&v, "status")?.as_str() != Some("SUCCESS") {
@@ -951,11 +949,6 @@ fn antigravity_cli_limits(out: &str) -> Result<Vec<Value>, Err> {
             }
             limits.push(l);
         }
-    }
-    if limits.is_empty() {
-        // An Ok with [] would say "no active plan" and wipe the cache; the API path refuses exactly
-        // this, so error here too and let antigravity_cli_usage fall back to the API.
-        return other("the CLI reply has no quota buckets");
     }
     Ok(limits)
 }
@@ -2594,13 +2587,11 @@ mod tests {
         assert!(antigravity_cli_limits("not json").is_err());
         assert!(antigravity_cli_limits(r#"{"status":"SUCCESS"}"#).is_err());
         assert!(antigravity_cli_limits(r#"{"status":"SUCCESS","command":{"data":{}}}"#).is_err());
-        // malformed buckets is an error too (not "no plan"); an empty bucket list is an error as
-        // well, so antigravity_cli_usage falls back to the API instead of wiping the cache
+        // malformed buckets is an error too (not "no plan"); an empty list is fine
         let groups = |b: &str| format!(r#"{{"status":"SUCCESS","command":{{"data":{{"groups":[{{"name":"Gemini Models"{b}}}]}}}}}}"#);
         assert!(antigravity_cli_limits(&groups(r#","buckets":{}"#)).is_err());
         assert!(antigravity_cli_limits(&groups("")).is_err());
-        assert!(antigravity_cli_limits(&groups(r#","buckets":[]"#)).is_err());
-        assert!(antigravity_cli_limits(r#"{"status":"SUCCESS","command":{"data":{"groups":[]}}}"#).is_err());
+        assert_eq!(antigravity_cli_limits(&groups(r#","buckets":[]"#)).unwrap(), Vec::<Value>::new());
     }
 
     #[test]
