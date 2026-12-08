@@ -29,6 +29,9 @@ enum Msg {
     Tick,
     /// Show or hide the popup; the click position in physical pixels, when there is one.
     Toggle(Option<(f64, f64)>),
+    /// A double-click on the tray icon. Windows sends it after the two single Clicks, which
+    /// toggled the popup twice already, so it must end with the popup open, not closed.
+    DblClick(Option<(f64, f64)>),
     /// The exe was launched again: show the popup (or bring an open dialog to the front).
     #[cfg(windows)]
     Show,
@@ -150,13 +153,26 @@ fn monitor_at(
 /// A URL or `ms-settings:` page in the system's default handler.
 fn open(target: &str) {
     let cmd = if cfg!(windows) {
-        "explorer.exe"
+        explorer_exe()
     } else if cfg!(target_os = "macos") {
-        "open"
+        "open".to_string()
     } else {
-        "xdg-open"
+        "xdg-open".to_string()
     };
     let _ = std::process::Command::new(cmd).arg(target).spawn();
+}
+
+/// `%SystemRoot%\explorer.exe`. A bare `explorer.exe` would let Windows search the tray's own
+/// folder first, so an `explorer.exe` dropped next to it (e.g. in Downloads) would run instead.
+fn explorer_exe() -> String {
+    format!("{}\\explorer.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()))
+}
+
+/// Auto-show the pin tip only when tray.json is missing or parses: with a broken file the tip
+/// could never be closed (its close path needs `load_checked()` to save the dismissal), so it
+/// must not come up on every start.
+fn pin_tip_file_ok(path: &std::path::Path) -> bool {
+    config::load_checked_from(path).is_ok()
 }
 
 /// Fetches every `refresh_minutes`, or at once on `Msg::Refresh` and after Settings are saved.
@@ -189,6 +205,9 @@ fn refresher(tx: Sender<Msg>, wake: Receiver<()>, ctx: egui::Context) {
         if tx.send(msg).is_err() {
             return;
         }
+        // Queued "Refresh now" clicks collapse into the next fetch, not one full round each
+        // against every provider API.
+        while wake.try_recv().is_ok() {}
         if demo.is_some() && std::mem::take(&mut first) {
             let view = std::env::var("LEFTOVERS_TRAY_DEMO_VIEW").unwrap_or_default();
             let _ = tx.send(match view.as_str() {
@@ -238,6 +257,8 @@ struct App {
     hidden_at: Option<Instant>,
     /// Where the popup goes, in physical pixels (None: the monitor's bottom-right corner).
     anchor: Option<egui::Pos2>,
+    /// The content size the popup was last fitted to, so logic() can place it before showing.
+    last_size: egui::Vec2,
     /// A dialog is centred once when it opens, then stays where the user drags it.
     placed: bool,
     save_error: Option<String>,
@@ -249,6 +270,9 @@ struct App {
 
 impl App {
     fn new(ctx: &egui::Context, #[cfg(windows)] instance: leftovers_tray::win::Instance) -> Self {
+        // Ctrl+= must not zoom the window: place() computes with the unzoomed size, so a zoomed
+        // one would push the popup over the taskbar.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let (tx, rx) = mpsc::channel();
         let (wake, wake_rx) = mpsc::channel();
         {
@@ -279,7 +303,7 @@ impl App {
         let demo = std::env::var_os("LEFTOVERS_TRAY_DEMO").is_some(); // the refresher opens it
         if !has_tray && !demo {
             let _ = tx.send(Msg::Toggle(None)); // no tray to click: just show it
-        } else if cfg!(windows) && has_tray && !demo && !cfg.pin_tip_dismissed {
+        } else if cfg!(windows) && has_tray && !demo && !cfg.pin_tip_dismissed && pin_tip_file_ok(&config::path()) {
             let _ = tx.send(Msg::PinTip); // first run: new tray icons hide under ^
         }
         Self {
@@ -294,6 +318,7 @@ impl App {
             focused_once: false,
             hidden_at: None,
             anchor: None,
+            last_size: egui::vec2(WIDTH, 200.0),
             placed: false,
             save_error: None,
             has_tray,
@@ -314,8 +339,44 @@ impl App {
         }
     }
 
+    /// The popup's OuterPosition command (points in the current window's ppp) for the current
+    /// anchor and a content `size`. Shared by ui() (after the content is drawn) and logic()
+    /// (before the popup is shown, with the last known size, so it doesn't flash at its old spot).
+    fn panel_pos(
+        &self,
+        app_frame: &eframe::Frame,
+        size: egui::Vec2,
+        monitor: Option<egui::Vec2>,
+        cur_ppp: f32,
+    ) -> Option<egui::Pos2> {
+        // The anchor is in physical pixels: convert it with the scale of the monitor that holds
+        // the icon, not the one the hidden window last sat on. No click (a second launch, the
+        // demo): the primary monitor, whose origin is (0, 0).
+        let p = self.anchor.unwrap_or(egui::Pos2::ZERO);
+        let (target_scale, mrect) = monitor_at(app_frame, p, monitor, f64::from(cur_ppp));
+        let s = target_scale as f32;
+        // the work area (monitor minus taskbar), physical too: same scale
+        #[cfg(windows)]
+        let work = leftovers_tray::win::work_area(p.x as i32, p.y as i32)
+            .map(|(x, y, w, h)| (x as f32 / s, y as f32 / s, w as f32 / s, h as f32 / s));
+        #[cfg(not(windows))]
+        let work: Option<config::Rect> = None;
+        let click = match self.anchor {
+            Some(p) => egui::pos2(p.x / s, p.y / s),
+            // its bottom-right corner, inside the work area so the taskbar stays clear
+            None => work.or(mrect).map_or(egui::pos2(8.0, 8.0), |(x, y, w, h)| {
+                egui::pos2(x + w - 1.0, y + h - 1.0)
+            }),
+        };
+        let (x, y) = config::place((click.x, click.y), (size.x, size.y), mrect, work);
+        // egui-winit multiplies OuterPosition by the CURRENT window's ppp to get physical
+        // pixels, so hand it command points in that scale, not the target monitor's
+        let cmd = config::to_command_points((x, y), target_scale, cur_ppp);
+        Some(egui::pos2(cmd.0, cmd.1))
+    }
+
     /// Switch the window to `view`: the popup is borderless and on top, a dialog is a normal window.
-    fn show(&mut self, ctx: &egui::Context, view: View) {
+    fn show(&mut self, ctx: &egui::Context, app_frame: &eframe::Frame, view: View) {
         let (title, dialog) = match view {
             View::Panel => ("Leftovers", false),
             View::Settings(_) => ("Leftovers settings", true),
@@ -329,6 +390,14 @@ impl App {
         } else {
             WindowLevel::AlwaysOnTop
         }));
+        // Place the popup before it becomes visible (with the last known size), so it doesn't
+        // flash at its old position for a frame before ui() moves it.
+        if matches!(view, View::Panel) {
+            let monitor = ctx.input(|i| i.viewport().monitor_size);
+            if let Some(pos) = self.panel_pos(app_frame, self.last_size, monitor, ctx.pixels_per_point()) {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+            }
+        }
         self.view = view;
         self.placed = false;
         self.save_error = None;
@@ -740,7 +809,7 @@ fn bar(ui: &mut Ui, l: &Value, tickets: i64, tint: Color32, now: f64) {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, app_frame: &mut eframe::Frame) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Data(providers) => {
@@ -769,14 +838,14 @@ impl eframe::App for App {
                 Msg::Show => {
                     self.anchor = None; // no click: the corner of the screen
                     self.cfg = config::load();
-                    self.show(ctx, View::Panel);
+                    self.show(ctx, app_frame, View::Panel);
                 }
                 Msg::Tick => {
                     #[cfg(any(windows, target_os = "macos"))]
                     self.refresh_tooltip();
                 }
                 // A tray click while a dialog is open just brings the dialog back to the front.
-                Msg::Toggle(_) if self.visible && !matches!(self.view, View::Panel) => {
+                Msg::Toggle(_) | Msg::DblClick(_) if self.visible && !matches!(self.view, View::Panel) => {
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
                 Msg::Toggle(click) => {
@@ -790,16 +859,25 @@ impl eframe::App for App {
                         // scale of the monitor holding the icon
                         self.anchor = click.map(|(x, y)| egui::pos2(x as f32, y as f32));
                         self.cfg = config::load();
-                        self.show(ctx, View::Panel);
+                        self.show(ctx, app_frame, View::Panel);
+                    }
+                }
+                Msg::DblClick(click) => {
+                    // Windows sends DoubleClick after the two single Clicks, which toggled the
+                    // popup twice already: a double-click ends with the popup open.
+                    if !self.visible {
+                        self.anchor = click.map(|(x, y)| egui::pos2(x as f32, y as f32));
+                        self.cfg = config::load();
+                        self.show(ctx, app_frame, View::Panel);
                     }
                 }
                 Msg::Settings => {
                     self.cfg = config::load();
                     let draft = Draft::new(&self.cfg, &self.providers);
-                    self.show(ctx, View::Settings(draft));
+                    self.show(ctx, app_frame, View::Settings(draft));
                 }
-                Msg::About => self.show(ctx, View::About),
-                Msg::PinTip => self.show(ctx, View::PinTip),
+                Msg::About => self.show(ctx, app_frame, View::About),
+                Msg::PinTip => self.show(ctx, app_frame, View::PinTip),
                 #[cfg(windows)]
                 Msg::Autostart => self.toggle_autostart(),
                 Msg::Refresh => {
@@ -838,13 +916,17 @@ impl eframe::App for App {
         // second launch, the demo): the primary monitor, whose origin is (0, 0).
         let p = self.anchor.unwrap_or(egui::Pos2::ZERO);
         let (target_scale, mrect) = monitor_at(app_frame, p, monitor, f64::from(cur_ppp));
-        let s = target_scale as f32;
         // the work area (monitor minus taskbar), physical too: same scale
         #[cfg(windows)]
-        let work = leftovers_tray::win::work_area(p.x as i32, p.y as i32)
-            .map(|(x, y, w, h)| (x as f32 / s, y as f32 / s, w as f32 / s, h as f32 / s));
+        let work = {
+            let s = target_scale as f32;
+            leftovers_tray::win::work_area(p.x as i32, p.y as i32)
+                .map(|(x, y, w, h)| (x as f32 / s, y as f32 / s, w as f32 / s, h as f32 / s))
+        };
         #[cfg(not(windows))]
         let work: Option<config::Rect> = None;
+        #[cfg(not(windows))]
+        let _ = target_scale; // only the work-area conversion above needs the scale
         let mut max_h = monitor.map_or(800.0, |m| m.y * 0.8);
         if let (true, Some((_, _, _, h))) = (is_panel, work.or(mrect)) {
             max_h = max_h.min(h - 16.0); // place() keeps 8 points inside the work area
@@ -882,37 +964,36 @@ impl eframe::App for App {
             Some(Act::Close) => self.close(&ctx),
             Some(Act::Save) => self.save(&ctx),
             Some(Act::Open(target)) => open(target),
-            Some(Act::PinTip) => self.show(&ctx, View::PinTip),
+            Some(Act::PinTip) => self.show(&ctx, app_frame, View::PinTip),
             None => {}
         }
         // Fit the window to the content, then place it: the popup next to the click, a dialog centred.
         let size = egui::vec2(WIDTH, shown.response.rect.height().min(max_h).ceil());
+        self.last_size = size;
         let inner = ctx.input(|i| i.viewport().inner_rect).map(|r| r.size());
         if inner.is_none_or(|s| (s - size).length() > 1.0) {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         }
         if is_panel {
-            let click = match self.anchor {
-                Some(p) => egui::pos2(p.x / s, p.y / s),
-                // its bottom-right corner, inside the work area so the taskbar stays clear
-                None => work.or(mrect).map_or(egui::pos2(8.0, 8.0), |(x, y, w, h)| {
-                    egui::pos2(x + w - 1.0, y + h - 1.0)
-                }),
-            };
-            let (x, y) = config::place((click.x, click.y), (size.x, size.y), mrect, work);
-            // egui-winit multiplies OuterPosition by the CURRENT window's ppp to get physical
-            // pixels, so hand it command points in that scale, not the target monitor's
-            let cmd = config::to_command_points((x, y), target_scale, cur_ppp);
-            let cmd = egui::pos2(cmd.0, cmd.1);
-            let outer = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min);
-            if outer.is_none_or(|p| (p - cmd).length() > 1.0) {
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(cmd));
+            if let Some(cmd) = self.panel_pos(app_frame, size, monitor, cur_ppp) {
+                let outer = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min);
+                if outer.is_none_or(|p| (p - cmd).length() > 1.0) {
+                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(cmd));
+                }
             }
         } else if !self.placed {
-            if let Some(m) = monitor {
-                let corner = ((m - size) / 2.0).max(egui::Vec2::ZERO);
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(corner.to_pos2()));
-            }
+            // Centre the dialog inside the rect of the monitor it is on — monitors left of or
+            // above the primary sit at negative coordinates, at their own scale — as command
+            // points, like the popup's placement.
+            let on = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min).unwrap_or(egui::Pos2::ZERO);
+            let (scale, rect) = monitor_at(app_frame, on, monitor, f64::from(cur_ppp));
+            let (mx, my, mw, mh) = rect.or(monitor.map(|m| (0.0, 0.0, m.x, m.y))).unwrap_or((0.0, 0.0, 1920.0, 1080.0));
+            let corner = config::to_command_points(
+                ((mx + (mw - size.x) / 2.0).max(mx), (my + (mh - size.y) / 2.0).max(my)),
+                scale,
+                cur_ppp,
+            );
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(corner.0, corner.1)));
             self.placed = true;
         }
         ctx.request_repaint_after(Duration::from_secs(30)); // countdowns
@@ -984,15 +1065,27 @@ mod tray {
                 })));
             }
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-                if let TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    position,
-                    ..
-                } = e
-                {
-                    let _ = tx.send(Msg::Toggle(Some((position.x, position.y))));
-                    ctx.request_repaint();
+                match e {
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        position,
+                        ..
+                    } => {
+                        let _ = tx.send(Msg::Toggle(Some((position.x, position.y))));
+                        ctx.request_repaint();
+                    }
+                    // Windows sends DoubleClick after the two single Clicks of a double-click;
+                    // Msg::DblClick makes the popup end up open instead of toggled twice shut.
+                    TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        position,
+                        ..
+                    } => {
+                        let _ = tx.send(Msg::DblClick(Some((position.x, position.y))));
+                        ctx.request_repaint();
+                    }
+                    _ => {}
                 }
             }));
             let icon = TrayIconBuilder::new()
@@ -1062,5 +1155,35 @@ mod tests {
         let l = json!({"name": "Credits", "used": 100.0, "resets": 100.0, "value": "$0.00 left"});
         assert_eq!(row_fill(&l, 200.0).2, "100%");
         assert_eq!(row_fill(&l, 50.0).2, "$0.00 left !");
+    }
+
+    #[test]
+    fn pin_tip_auto_show_needs_a_readable_config() {
+        let d = std::env::temp_dir().join(format!("leftovers-pintip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("tray.json");
+        // missing file (first run) or a parseable one: the tip may auto-show
+        assert!(pin_tip_file_ok(&path));
+        std::fs::write(&path, r#"{"refresh_minutes": 5}"#).unwrap();
+        assert!(pin_tip_file_ok(&path));
+        // a broken file (e.g. a trailing comma): no auto-show, or the tip could never be closed
+        std::fs::write(&path, r#"{"refresh_minutes": 5,}"#).unwrap();
+        assert!(!pin_tip_file_ok(&path));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn explorer_is_resolved_by_system_root() {
+        // no other test reads SystemRoot; save and restore around the change
+        let saved = std::env::var_os("SystemRoot");
+        std::env::remove_var("SystemRoot");
+        assert_eq!(explorer_exe(), r"C:\Windows\explorer.exe");
+        std::env::set_var("SystemRoot", r"D:\Win");
+        assert_eq!(explorer_exe(), r"D:\Win\explorer.exe");
+        match saved {
+            Some(v) => std::env::set_var("SystemRoot", v),
+            None => std::env::remove_var("SystemRoot"),
+        }
     }
 }

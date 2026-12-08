@@ -7,6 +7,8 @@ use std::ptr;
 type Handle = *mut c_void;
 
 const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const EVENT_MODIFY_STATE: u32 = 0x0002;
 const INFINITE: u32 = u32::MAX;
 const WAIT_OBJECT_0: u32 = 0;
 const ASFW_ANY: u32 = u32::MAX;
@@ -40,6 +42,7 @@ struct MonitorInfo {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateEventW(attrs: *const c_void, manual: i32, initial: i32, name: *const u16) -> Handle;
+    fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
     fn SetEvent(event: Handle) -> i32;
     fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
     fn GetLastError() -> u32;
@@ -69,14 +72,32 @@ pub fn claim(name: &str) -> Option<Instance> {
     let name = wide(name);
     // SAFETY: a NUL-terminated name; null attributes = default security. Auto-reset, unsignalled.
     let h = unsafe { CreateEventW(ptr::null(), 0, 0, name.as_ptr()) };
-    // SAFETY: plain calls; GetLastError is read right after CreateEventW, on the same thread.
-    if !h.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        unsafe {
-            AllowSetForegroundWindow(ASFW_ANY); // this launch owns the foreground right now
-            SetEvent(h);
+    if !h.is_null() {
+        // SAFETY: plain calls; GetLastError is read right after CreateEventW, on the same thread.
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                AllowSetForegroundWindow(ASFW_ANY); // this launch owns the foreground right now
+                SetEvent(h);
+            }
+            return None;
         }
-        return None;
+        return Some(Instance(h));
     }
+    // CreateEventW failed (h is null), so GetLastError is meaningful. When the event exists but
+    // this user may not open it — an elevated copy created it in Local\ with a restrictive DACL —
+    // signal it through a minimal handle anyway, so there is still exactly one tray, and exit.
+    // SAFETY: a NUL-terminated name; the handle is intentionally leaked, the process exits at once.
+    if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+        let h = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+        if !h.is_null() {
+            unsafe {
+                AllowSetForegroundWindow(ASFW_ANY);
+                SetEvent(h);
+            }
+            return None;
+        }
+    }
+    // nothing to wait on: run unguarded
     Some(Instance(h))
 }
 
