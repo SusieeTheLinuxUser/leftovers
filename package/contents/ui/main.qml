@@ -199,9 +199,10 @@ PlasmoidItem {
                 root.lastGood = Date.now()
                 root.notifyRefills()
             } catch (e) {
-                // 126/127: the shell couldn't run the binary (missing, or built for another CPU).
+                // 126/127: the shell couldn't run the binary — missing (a source install that
+                // skipped `install -Dm755`), or built for another CPU.
                 root.failure = [126, 127].includes(data["exit code"])
-                    ? "Leftovers' helper can't run here: the store package only has an x86_64 Linux build. Build it from source: github.com/SusieeTheLinuxUser/leftovers"
+                    ? `Leftovers' helper can't run at ${root.helper} (missing, or built for another CPU). Build it from source: github.com/SusieeTheLinuxUser/leftovers`
                     : `Leftovers' helper failed: ${data.stderr.trim() || "no output"}`
                 console.warn("leftovers:", data.stderr)
             }

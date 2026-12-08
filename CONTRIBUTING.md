@@ -16,13 +16,14 @@ kpackagetool6 -t Plasma/Applet -i package   # -u to upgrade
 Lint and run the tests before opening a PR:
 
 ```sh
-CARGO_BUILD_JOBS=2 nice -n 19 cargo clippy --all-targets -- -D warnings && cargo test
+CARGO_BUILD_JOBS=2 nice -n 19 cargo clippy --all-targets -- -D warnings && cargo test && cargo test -p leftovers-tray
 qmllint package/contents/ui/*.qml   # must print nothing
-QT_QPA_PLATFORM=offscreen QT_FORCE_STDERR_LOGGING=1 QT_LOGGING_RULES="*.debug=true;qt.*.debug=false" qml tests/order.qml   # every line must say PASS (qml from Qt 6, e.g. /usr/lib/qt6/bin/qml)
-QT_QPA_PLATFORM=offscreen QT_FORCE_STDERR_LOGGING=1 QT_LOGGING_RULES="*.debug=true;qt.*.debug=false" qml tests/bestpick.qml   # same, for the best-pick ranking
+for t in order bestpick names pace; do  # every line must say PASS (qml from Qt 6, e.g. /usr/lib/qt6/bin/qml)
+  QT_QPA_PLATFORM=offscreen QT_FORCE_STDERR_LOGGING=1 QT_LOGGING_RULES="*.debug=true;qt.*.debug=false" qml tests/$t.qml
+done
 ```
 
-CI (`.github/workflows/build.yml`) checks every PR and push to `main`: it runs clippy with warnings denied, `cargo test`, a static musl release build, and packages the `.plasmoid`.
+CI (`.github/workflows/build.yml`) checks every PR and push to `main`: it runs clippy with warnings denied, `cargo test` (helper and tray), a static musl release build, and packages the `.plasmoid`. Its `windows` job does the same plus a release build on `windows-latest` and screenshots of the tray's four views.
 
 ## Branches
 
