@@ -70,18 +70,57 @@ function fmt(secs) {
 // The panel's flat row list: every limit of every provider, with provider/account attached. A reset
 // that already passed counts as unused, like the helper's refill_passed — but only for a numeric
 // `used`; a nonnumeric one (no measurement, e.g. an unknown budget) stays null so lowest() skips it
-// instead of reading 100 - null as 100%.
+// instead of reading 100 - null as 100%. The provider's `stale` flag (the session-log fallback) is
+// carried onto the row so lowest() can skip it too.
 function allLimits(providers, nowMs) {
     const out = []
     for (const p of providers)
         for (const l of p.limits)
-            out.push(Object.assign({ provider: p.name, account: p.account }, l,
+            out.push(Object.assign({ provider: p.name, account: p.account, stale: !!p.stale }, l,
                 l.resets && l.resets * 1000 <= nowMs && typeof l.used === "number" ? { used: 0 } : {}))
     return out
 }
 
-// The panel shows whichever limit is closest to running out; `extra` limits and nonnumeric `used`
-// rows can't be ranked.
+// The panel shows whichever limit is closest to running out; `extra` limits, nonnumeric `used` rows
+// and `stale` rows (numbers from the last CLI run, not this fetch) can't be ranked.
 function lowest(all) {
-    return all.filter(l => !l.extra && typeof l.used === "number").reduce((a, b) => (!a || b.used > a.used ? b : a), null)
+    return all.filter(l => !l.extra && !l.stale && typeof l.used === "number").reduce((a, b) => (!a || b.used > a.used ? b : a), null)
+}
+
+// The tooltip's right-hand text for a limit: its `value` when it has one, else "% left" — a
+// nonnumeric `used` (an unknown budget) reads as "unknown", never as 100% left (100 - null = 100).
+function leftText(l) {
+    if (l.value) return l.value
+    if (typeof l.used !== "number" || !isFinite(l.used)) return "unknown"
+    return `${Math.round(Math.max(0, 100 - l.used))}% left`
+}
+
+// The refill scan after each good parse: a limit key "provider|account|name" that was >=95% used at
+// the last fetch and is now <=50% (or whose `resets` passed) refilled. Rows with `error` show cached
+// numbers, not a fresh reading: only a passed reset counts for them. `stale` rows (the Codex
+// session-log fallback) are never a fresh reading either: skipped whole, so they can't fire a
+// "refilled" notification. Returns { notify: [{provider, name}], lastUsed } — duplicates keep their
+// lowest reading, and keys survive a fetch where the provider is missing.
+function refills(providers, lastUsed, nowSecs) {
+    const out = Object.assign({}, lastUsed), told = {}, seen = {}, notify = []
+    for (const p of providers) {
+        if (p.stale) continue
+        for (const l of p.limits) {
+            const key = `${p.name}|${p.account}|${l.name}`
+            const reset = l.resets && l.resets <= nowSecs
+            // A row with `error` shows cached numbers, not a new reading: only its passed reset counts
+            // (two dirs with the same email would otherwise flip the history between fresh and cached).
+            if (p.error && !reset) continue
+            const used = reset ? 0 : l.used
+            // `told`: a second row with the same key (same email in two dirs) must not notify again
+            if (lastUsed[key] >= 95 && used <= 50 && !told[key]) {
+                told[key] = true
+                notify.push({ provider: p.name, name: l.name })
+            }
+            // Duplicates keep their lowest reading, so 20 then 98 doesn't store 98 and re-notify every fetch.
+            out[key] = seen[key] ? Math.min(out[key], used) : used
+            seen[key] = true
+        }
+    }
+    return { notify: notify, lastUsed: out }
 }

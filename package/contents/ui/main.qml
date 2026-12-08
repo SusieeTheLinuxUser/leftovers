@@ -40,7 +40,8 @@ PlasmoidItem {
     readonly property var all: BestPick.allLimits(providers, now)
     // The panel shows whichever limit is closest to running out. `extra` ones (a single model's bucket,
     // like a launch promo) leave the other models usable, so they don't count; neither does a limit whose
-    // `used` is not a number (no measurement, e.g. an unknown budget: 100 - null would read as 100%).
+    // `used` is not a number (no measurement, e.g. an unknown budget: 100 - null would read as 100%), nor a
+    // `stale` row (the session-log fallback, not this fetch).
     readonly property var lowest: BestPick.lowest(all)
     readonly property real lowestLeft: lowest ? Math.max(0, 100 - lowest.used) : 0
     // The pace marker on the panel's own bar (pace.js); null when the picked limit has no window.
@@ -141,27 +142,14 @@ PlasmoidItem {
     // keys are kept when a provider drops out for a fetch, so its refill still counts when it comes back.
     property var lastUsed: ({})
     // A limit that was (nearly) used up and is now at most half used refilled: say so once.
+    // The scan is BestPick.refills (tested there); `stale` rows (the Codex session-log fallback) are
+    // skipped in it, so they can never fire a "refilled" notification.
     function notifyRefills() {
-        const out = Object.assign({}, lastUsed), told = {}, seen = {}, nowSecs = Date.now() / 1000
-        for (const p of providers) {
-            for (const l of p.limits) {
-                const key = `${p.name}|${p.account}|${l.name}`
-                const reset = l.resets && l.resets <= nowSecs
-                // A row with `error` shows cached numbers, not a new reading: only its passed reset counts
-                // (two dirs with the same email would otherwise flip the history between fresh and cached).
-                if (p.error && !reset) continue
-                const used = reset ? 0 : l.used
-                // `told`: a second row with the same key (same email in two dirs) must not notify again
-                if (Plasmoid.configuration.notifyRefills && lastUsed[key] >= 95 && used <= 50 && !told[key]) {
-                    told[key] = true
-                    refill.createObject(root, { title: `${p.name} is back!`, text: `${l.name} refilled` }).sendEvent()
-                }
-                // Duplicates keep their lowest reading, so 20 then 98 doesn't store 98 and re-notify every fetch.
-                out[key] = seen[key] ? Math.min(out[key], used) : used
-                seen[key] = true
-            }
-        }
-        lastUsed = out
+        const r = BestPick.refills(providers, lastUsed, Date.now() / 1000)
+        if (Plasmoid.configuration.notifyRefills)
+            for (const n of r.notify)
+                refill.createObject(root, { title: `${n.provider} is back!`, text: `${n.name} refilled` }).sendEvent()
+        lastUsed = r.lastUsed
     }
     Component {
         id: refill
@@ -195,7 +183,8 @@ PlasmoidItem {
         const nm = Names.lookup(accountNames, l.provider, l.account)
         const pc = Plasmoid.configuration.showPaceMarker ? Pace.state(l.used, l.resets, l.window, now / 1000) : null
         const hint = pc === "under" ? " (under pace)" : pc === "over" ? " (over pace)" : ""
-        return `${l.provider}${nm ? ` ${nm}` : ""}${root.reveal && l.account ? ` (${l.account})` : ""} ${l.name}: ${l.value || `${Math.round(Math.max(0, 100 - l.used))}% left`}${hint}`
+        // leftText: a nonnumeric `used` (an unknown budget) reads as "unknown", never "100% left"
+        return `${l.provider}${nm ? ` ${nm}` : ""}${root.reveal && l.account ? ` (${l.account})` : ""} ${l.name}: ${BestPick.leftText(l)}${hint}`
     }).join("\n")
 
     P5Support.DataSource {
@@ -497,6 +486,14 @@ PlasmoidItem {
                     Text {
                         visible: !!provider.account.error
                         text: (provider.account.limits.length ? "last known numbers · " : "") + provider.account.error
+                        color: root.dim
+                        font: Kirigami.Theme.smallFont
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
+                    Text {  // the session-log fallback: numbers from the last CLI run, not this refresh
+                        visible: !!provider.account.stale
+                        text: "from the last CLI run · not this refresh"
                         color: root.dim
                         font: Kirigami.Theme.smallFont
                         wrapMode: Text.Wrap

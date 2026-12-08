@@ -6,7 +6,7 @@ import org.kde.kirigami as Kirigami
 ColumnLayout {
     id: bar
     property string label
-    property real used
+    property var used  // null = no measurement (e.g. OpenCode's percent null): shown as "?", never a full bar
     property var resets  // epoch seconds, null while the window hasn't started
     property color tint
     property int tickets  // free resets the provider gave you
@@ -24,9 +24,12 @@ ColumnLayout {
     property bool showMarker: true  // the "Show pace marker" config toggle
 
     readonly property real secs: resets ? resets - now / 1000 : 0
+    // No measurement (a null `used`, e.g. OpenCode's percent null or Mistral's "no budget"):
+    // unknown — 100 - null would read as 100% left and a full bar.
+    readonly property bool unknown: typeof used !== "number" || !isFinite(used)
     // A reset that already passed means the numbers are stale until the next fetch: treat as full.
-    readonly property real remaining: resets && secs <= 0 ? 100 : Math.max(0, Math.min(100, 100 - used))
-    readonly property bool low: remaining < warnLeft
+    readonly property real remaining: unknown ? 0 : resets && secs <= 0 ? 100 : Math.max(0, Math.min(100, 100 - used))
+    readonly property bool low: !unknown && remaining < warnLeft
     // Counts the end day itself: an offer that ends at midnight tonight has "1 day left".
     readonly property int daysLeft: ends ? Math.ceil((ends - now / 1000) / 86400) : 0
     // White on a dark card, dark on a light one: the line follows the text color's brightness.
@@ -84,7 +87,7 @@ ColumnLayout {
             font: Kirigami.Theme.smallFont
         }
         Text {
-            text: (bar.value || (bar.remaining <= 0 ? "empty" : `${Math.round(bar.remaining)}%`)) + (bar.low ? " !" : "")
+            text: (bar.value || (bar.unknown ? "?" : bar.remaining <= 0 ? "empty" : `${Math.round(bar.remaining)}%`)) + (bar.low ? " !" : "")
             color: bar.low ? bar.negative : bar.fg
             font.weight: Font.DemiBold
             font.features: { "tnum": 1 }
