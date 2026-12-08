@@ -1,13 +1,13 @@
 //! `leftovers-tray`: a tray icon whose tooltip is the best-pick line. A left click opens a small
 //! popup with the Plasma widget's bars, pace markers and best pick; a right click opens the menu
-//! (Refresh now, Settings…, Start with Windows, About, Open on GitHub, Quit). Built for Windows
-//! (macOS later); on
-//! Linux there is no tray, so the popup just opens (handy for development).
+//! (Refresh now, Settings…, Start with Windows, About, Open on GitHub, Check for updates…, Quit).
+//! Built for Windows (macOS later); on Linux there is no tray, so the popup just opens (handy
+//! for development).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use eframe::egui::{self, Color32, RichText, Sense, Ui, ViewportCommand, WindowLevel};
 use leftovers_tray::settings::Draft;
-use leftovers_tray::{config, logic};
+use leftovers_tray::{config, logic, update};
 use serde_json::Value;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -37,6 +37,16 @@ enum Msg {
     About,
     /// The repo in the system's default browser.
     OpenGitHub,
+    /// The tray's "Check for updates…": check GitHub once, off the UI thread.
+    CheckUpdates,
+    /// The release check came back.
+    UpdateCheckDone(update::Check),
+    /// Windows only: the verified new exe is in place and started; quit so only it runs.
+    #[cfg(windows)]
+    UpdateInstalled,
+    /// Windows only: the install was refused or rolled back; (plain message, release page).
+    #[cfg(windows)]
+    UpdateInstallFailed(String, String),
     PinTip,
     #[cfg(windows)]
     Autostart,
@@ -49,15 +59,30 @@ enum View {
     Panel,
     Settings(Draft),
     About,
+    Update(UpdateState),
     PinTip,
+}
+
+/// The "Check for updates…" dialog's state.
+enum UpdateState {
+    Checking,
+    #[cfg_attr(not(windows), allow(dead_code))] // the install itself is Windows-only
+    Downloading(Box<update::Release>),
+    Done(update::Check),
+    /// The install was refused or rolled back: a plain message plus the release page link.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Failed { msg: String, page: String },
 }
 
 /// A button the dialogs' UI code reports back, handled once the frame is drawn.
 enum Act {
     Close,
     Save,
-    Open(&'static str),
+    Open(String),
     PinTip,
+    /// Windows only: download, verify and swap in the offered release, then restart.
+    #[cfg(windows)]
+    Install,
 }
 
 fn main() -> eframe::Result {
@@ -65,10 +90,13 @@ fn main() -> eframe::Result {
     // already ran it) asks the running one to open its popup and exits, instead of adding a
     // second icon that doubles every provider request.
     #[cfg(windows)]
-    let Some(instance) = leftovers_tray::win::claim(r"Local\LeftoversTray") else {
+    let Some(instance) = claim_instance() else {
         repoint_autostart(); // a moved copy started while the old one runs still takes over
         return Ok(());
     };
+    // An install renamed the previous exe aside; clean the leftover up now that it's gone.
+    #[cfg(windows)]
+    leftovers_tray::update::remove_old_exe();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Leftovers")
@@ -98,6 +126,23 @@ fn main() -> eframe::Result {
         leftovers_tray::win::error_box("Leftovers couldn't start", &e.to_string());
     }
     result
+}
+
+/// The single-instance event. A launch marked `LEFTOVERS_TRAY_UPDATING` (started by the old exe
+/// during an install) retries briefly: the old process is still exiting when it starts.
+#[cfg(windows)]
+fn claim_instance() -> Option<leftovers_tray::win::Instance> {
+    let mut left = if std::env::var_os("LEFTOVERS_TRAY_UPDATING").is_some() { 50 } else { 1 };
+    loop {
+        if let Some(i) = leftovers_tray::win::claim(r"Local\LeftoversTray") {
+            return Some(i);
+        }
+        left -= 1;
+        if left == 0 {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(200)); // 50 × 200 ms = 10 s
+    }
 }
 
 /// The exe may have moved since "Start with Windows" was ticked: point an enabled Run value at
@@ -226,6 +271,7 @@ fn refresher(tx: Sender<Msg>, wake: Receiver<()>, ctx: egui::Context) {
 }
 
 struct App {
+    tx: Sender<Msg>,
     rx: Receiver<Msg>,
     wake: Sender<()>,
     providers: Vec<Value>,
@@ -286,6 +332,7 @@ impl App {
             let _ = tx.send(Msg::PinTip); // first run: new tray icons hide under ^
         }
         Self {
+            tx,
             rx,
             wake,
             providers: vec![],
@@ -323,6 +370,7 @@ impl App {
             View::Panel => ("Leftovers", false),
             View::Settings(_) => ("Leftovers settings", true),
             View::About => ("About Leftovers", true),
+            View::Update(_) => ("Check for updates", true),
             View::PinTip => ("Keep Leftovers visible", true),
         };
         ctx.send_viewport_cmd(ViewportCommand::Title(title.into()));
@@ -420,6 +468,39 @@ impl App {
         if let Some(t) = &self.tray {
             t.set_autostart(autostart::enabled(RUN_NAME)); // the real state, even if reg failed
         }
+    }
+
+    /// "Install and restart" (Windows): download and verify off the UI thread, then swap the
+    /// exe and start the new version. Without a published checksum the install is refused.
+    #[cfg(windows)]
+    fn start_install(&mut self, ctx: &egui::Context) {
+        let View::Update(UpdateState::Done(update::Check::Newer(rel))) = &self.view else {
+            return;
+        };
+        let rel = (**rel).clone();
+        let (url, sha) = match (&rel.exe_url, &rel.exe_sha256) {
+            (Some(u), Some(s)) => (u.clone(), s.clone()),
+            _ => {
+                self.view = View::Update(UpdateState::Failed {
+                    msg: "This release has no SHA256SUMS, so it can't be installed automatically."
+                        .into(),
+                    page: rel.page_url.clone(),
+                });
+                ctx.request_repaint();
+                return;
+            }
+        };
+        self.view = View::Update(UpdateState::Downloading(Box::new(rel.clone())));
+        ctx.request_repaint();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || match update::install_and_restart(&url, &sha) {
+            Ok(()) => {
+                let _ = tx.send(Msg::UpdateInstalled);
+            }
+            Err(msg) => {
+                let _ = tx.send(Msg::UpdateInstallFailed(msg, rel.page_url));
+            }
+        });
     }
 
     fn quit(&mut self) -> ! {
@@ -593,7 +674,7 @@ fn about(ui: &mut Ui) -> Option<Act> {
     ui.label("How much of each AI plan you have left, like the Plasma widget.");
     ui.label(RichText::new("Tested on a real Windows PC.").weak());
     if ui.link(URL).clicked() {
-        act = Some(Act::Open(URL));
+        act = Some(Act::Open(URL.to_string()));
     }
     ui.add_space(6.0);
     if ui.button("Show pin tip").clicked() {
@@ -616,9 +697,68 @@ fn pin_tip(ui: &mut Ui, error: Option<&str>) -> Option<Act> {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         if ui.button("Open taskbar settings").clicked() {
-            act = Some(Act::Open("ms-settings:taskbar"));
+            act = Some(Act::Open("ms-settings:taskbar".to_string()));
         }
         if ui.button("Got it").clicked() {
+            act = Some(Act::Close);
+        }
+    });
+    act
+}
+
+/// The "Check for updates…" dialog: progress while the off-thread work runs, then the outcome.
+fn update_dialog(ui: &mut Ui, st: &UpdateState, current: &str) -> Option<Act> {
+    let mut act = None;
+    ui.heading("Check for updates");
+    match st {
+        UpdateState::Checking => {
+            ui.label("Checking GitHub for a newer Windows release…");
+        }
+        UpdateState::Downloading(rel) => {
+            ui.label(format!("Downloading {}…", rel.tag));
+        }
+        UpdateState::Done(update::Check::UpToDate(v)) => {
+            ui.label(format!("You're on the latest version ({v})."));
+        }
+        UpdateState::Done(update::Check::Newer(rel)) => {
+            ui.label(format!("Version {} is available (you have {current}).", rel.tag));
+            if ui.link(rel.page_url.as_str()).clicked() {
+                act = Some(Act::Open(rel.page_url.clone()));
+            }
+            #[cfg(windows)]
+            if rel.exe_url.is_none() || rel.exe_sha256.is_none() {
+                ui.label(
+                    RichText::new(
+                        "This release publishes no SHA256SUMS, so it can't be installed \
+                         automatically — get it from the release page.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            }
+        }
+        UpdateState::Done(update::Check::Err(msg)) => {
+            ui.colored_label(ui.visuals().error_fg_color, msg);
+        }
+        UpdateState::Failed { msg, page } => {
+            ui.colored_label(ui.visuals().error_fg_color, msg);
+            if ui.link(page.as_str()).clicked() {
+                act = Some(Act::Open(page.clone()));
+            }
+        }
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let installable = matches!(
+            st,
+            UpdateState::Done(update::Check::Newer(rel))
+                if rel.exe_url.is_some() && rel.exe_sha256.is_some()
+        );
+        #[cfg(windows)]
+        if installable && ui.button("Install and restart").clicked() {
+            act = Some(Act::Install);
+        }
+        if ui.button(if installable { "Cancel" } else { "OK" }).clicked() {
             act = Some(Act::Close);
         }
     });
@@ -803,6 +943,29 @@ impl eframe::App for App {
                 }
                 Msg::About => self.show(ctx, View::About),
                 Msg::OpenGitHub => open(URL),
+                Msg::CheckUpdates => {
+                    self.show(ctx, View::Update(UpdateState::Checking));
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(Msg::UpdateCheckDone(update::check()));
+                    });
+                }
+                Msg::UpdateCheckDone(result) => {
+                    // the dialog was closed meanwhile: drop the result instead of reopening it
+                    if let View::Update(st) = &mut self.view {
+                        *st = UpdateState::Done(result);
+                        ctx.request_repaint();
+                    }
+                }
+                #[cfg(windows)]
+                Msg::UpdateInstalled => self.quit(),
+                #[cfg(windows)]
+                Msg::UpdateInstallFailed(msg, page) => {
+                    if matches!(self.view, View::Update(_)) {
+                        self.view = View::Update(UpdateState::Failed { msg, page });
+                        ctx.request_repaint();
+                    }
+                }
                 Msg::PinTip => self.show(ctx, View::PinTip),
                 #[cfg(windows)]
                 Msg::Autostart => self.toggle_autostart(),
@@ -878,6 +1041,7 @@ impl eframe::App for App {
                         }
                         View::Settings(d) => settings(ui, d, self.save_error.as_deref()),
                         View::About => about(ui),
+                        View::Update(st) => update_dialog(ui, st, env!("CARGO_PKG_VERSION")),
                         View::PinTip => pin_tip(ui, self.save_error.as_deref()),
                     }
                 });
@@ -885,8 +1049,10 @@ impl eframe::App for App {
         match act {
             Some(Act::Close) => self.close(&ctx),
             Some(Act::Save) => self.save(&ctx),
-            Some(Act::Open(target)) => open(target),
+            Some(Act::Open(target)) => open(&target),
             Some(Act::PinTip) => self.show(&ctx, View::PinTip),
+            #[cfg(windows)]
+            Some(Act::Install) => self.start_install(&ctx),
             None => {}
         }
         // Fit the window to the content, then place it: the popup next to the click, a dialog centred.
@@ -943,11 +1109,12 @@ mod tray {
         /// None when the OS refuses the icon; the popup then opens at once, and closing it quits.
         pub fn new(tx: Sender<Msg>, ctx: egui::Context) -> Option<Self> {
             let item = |text: &str| MenuItem::new(text, true, None);
-            let (refresh, settings, about, github, quit) = (
+            let (refresh, settings, about, github, updates, quit) = (
                 item("Refresh now"),
                 item("Settings…"),
                 item("About"),
                 item("Open on GitHub"),
+                item("Check for updates…"),
                 item("Quit"),
             );
             #[allow(unused_mut)] // only Windows adds the autostart item
@@ -956,6 +1123,7 @@ mod tray {
                 (settings.id().clone(), || Msg::Settings),
                 (about.id().clone(), || Msg::About),
                 (github.id().clone(), || Msg::OpenGitHub),
+                (updates.id().clone(), || Msg::CheckUpdates),
                 (quit.id().clone(), || Msg::Quit),
             ];
             let sep = PredefinedMenuItem::separator();
@@ -977,6 +1145,7 @@ mod tray {
                 &autostart,
                 &about,
                 &github,
+                &updates,
                 &sep,
                 &quit,
             ])

@@ -84,13 +84,18 @@ Debug the data side with `target/release/leftovers` (it prints the JSON the widg
    **About → Show pin tip** later.
 4. Hover the icon for the best-pick line. Left-click it for the card: the same bars, pace markers and best pick as
    the Plasma widget (click outside it or press Esc to close). Right-click for **Refresh now**, **Settings…**,
-   **Start with Windows**, **About**, **Open on GitHub** and **Quit**.
+   **Start with Windows**, **About**, **Open on GitHub**, **Check for updates…** and **Quit**.
    Only one copy runs at a time: starting the exe again opens the card of the one already running.
 
 **Settings…** sets account names, which providers to show and in what order, and how often to refresh (1–60
 minutes, 5 by default). **Save** applies them at once, no restart. They live in
 `%USERPROFILE%\.config\leftovers\tray.json`. **Start with Windows** adds the app to your sign-in apps (no admin needed). If you move the
 exe later, run it once from its new place and Start with Windows follows it.
+
+**Check for updates…** is manual only — nothing checks on its own. It asks GitHub for the newest `win-v*` prerelease (plain `v*` tags are the
+Plasma widget's). If one is newer than the running exe, it offers to install it: the download is verified against the release's `SHA256SUMS`
+first (a missing checksum or mismatch is refused), then the exe is swapped in at the same path and restarted, so **Start with Windows** keeps
+working. The previous exe is kept as `leftovers-tray.old.exe` and deleted on the next start.
 
 It reads the same logins as on Linux, under your user profile (`%USERPROFILE%\.claude`, `.codex`, `.grok`,
 `.vibe`, `.local\share\opencode`, …) and shares the cache file. Not on Windows yet: Mistral keys kept only in the

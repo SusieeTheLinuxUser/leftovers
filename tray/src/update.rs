@@ -1,0 +1,440 @@
+//! "Check for updates…": a manual check of GitHub's `win-v*` prereleases (plain `v*` tags are
+//! Plasma widget releases and are ignored), and on Windows installing a verified new exe over
+//! the running one. The check never runs on its own — only from the tray menu — and the network
+//! work happens off the UI thread; only this module's pure functions are unit-tested, no real
+//! update is ever run in CI.
+
+use serde_json::Value;
+use std::time::Duration;
+
+/// The Windows releases, newest first.
+pub const RELEASES_URL: &str =
+    "https://api.github.com/repos/SusieeTheLinuxUser/leftovers/releases?per_page=30";
+/// GitHub's API refuses requests without a User-Agent.
+pub const USER_AGENT: &str = "leftovers-tray";
+/// The release asset the installer downloads (also a line in SHA256SUMS).
+pub const EXE_ASSET: &str = "leftovers-tray.exe";
+/// The release asset holding `<sha256>  <file>` lines.
+pub const SUMS_ASSET: &str = "SHA256SUMS";
+/// The name the running exe is renamed to during an install, next to the exe.
+#[cfg(windows)]
+pub const OLD_EXE: &str = "leftovers-tray.old.exe";
+/// Hard cap on a downloaded exe, so a broken reply can't fill the disk.
+#[cfg(windows)]
+const MAX_EXE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// One identifier of a pre-release (`0.1.0-alpha.2`): numeric ones compare numerically
+/// (alpha.2 < alpha.10), alphanumeric ones lexically, and numeric < alphanumeric.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreId {
+    Num(u64),
+    Str(String),
+}
+
+/// A parsed `0.1.0-alpha.2` version (the part of a tag after `win-v`), ordered like semver:
+/// a pre-release sorts before the release itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Version {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<PreId>,
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch)) {
+            Ordering::Equal => {}
+            o => return o,
+        }
+        match (self.pre.is_empty(), other.pre.is_empty()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater, // 0.1.0 > 0.1.0-alpha
+            (false, true) => Ordering::Less,
+            (false, false) => {
+                for (a, b) in self.pre.iter().zip(&other.pre) {
+                    let o = match (a, b) {
+                        (PreId::Num(x), PreId::Num(y)) => x.cmp(y),
+                        (PreId::Str(x), PreId::Str(y)) => x.cmp(y),
+                        (PreId::Num(_), PreId::Str(_)) => Ordering::Less,
+                        (PreId::Str(_), PreId::Num(_)) => Ordering::Greater,
+                    };
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                self.pre.len().cmp(&other.pre.len())
+            }
+        }
+    }
+}
+
+/// Parses `0.1.0-alpha.2` (a leading `v` and `+build` metadata are tolerated). None when malformed.
+pub fn parse_version(s: &str) -> Option<Version> {
+    let s = s.strip_prefix('v').unwrap_or(s);
+    let s = s.split('+').next().unwrap_or(s);
+    let (core, pre) = match s.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (s, None),
+    };
+    let mut nums = [0u64; 3];
+    let mut n = 0;
+    for part in core.split('.') {
+        if n == 3 || part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        nums[n] = part.parse().ok()?;
+        n += 1;
+    }
+    if n == 0 {
+        return None;
+    }
+    let pre = match pre {
+        None => Vec::new(),
+        Some(p) => {
+            let mut v = Vec::new();
+            for id in p.split('.') {
+                if id.is_empty() {
+                    return None;
+                }
+                v.push(if id.bytes().all(|b| b.is_ascii_digit()) {
+                    PreId::Num(id.parse().ok()?)
+                } else {
+                    PreId::Str(id.to_string())
+                });
+            }
+            v
+        }
+    };
+    Some(Version { major: nums[0], minor: nums[1], patch: nums[2], pre })
+}
+
+/// The running tray's version, from its manifest.
+pub fn current_version() -> Version {
+    parse_version(env!("CARGO_PKG_VERSION")).expect("the manifest version is valid semver")
+}
+
+/// A `win-v*` release picked from the API's list.
+#[derive(Clone, Debug)]
+pub struct Release {
+    /// The full tag, e.g. `win-v0.1.0-alpha.2`.
+    pub tag: String,
+    pub version: Version,
+    /// The release's page (html_url).
+    pub page_url: String,
+    /// The exe asset's download URL, when it is on an allowed host.
+    pub exe_url: Option<String>,
+    /// The exe's expected SHA-256 from SHA256SUMS, once fetched.
+    pub exe_sha256: Option<String>,
+    /// The SHA256SUMS asset's download URL, when it is on an allowed host.
+    sums_url: Option<String>,
+}
+
+/// The newest non-draft release whose tag starts with `win-v` (`v*` tags are the widget's).
+/// `releases` is the parsed API array. Asset URLs off GitHub's hosts are dropped.
+pub fn pick_release(releases: &Value) -> Option<Release> {
+    let mut best: Option<Release> = None;
+    for r in releases.as_array()? {
+        if r["draft"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let tag = r["tag_name"].as_str().unwrap_or("");
+        let Some(rest) = tag.strip_prefix("win-v") else { continue };
+        let Some(version) = parse_version(rest) else { continue };
+        if best.as_ref().is_some_and(|b| b.version >= version) {
+            continue;
+        }
+        let asset = |name: &str| {
+            r["assets"]
+                .as_array()?
+                .iter()
+                .find(|a| a["name"].as_str() == Some(name))
+                .and_then(|a| a["browser_download_url"].as_str())
+                .filter(|u| allowed_download_host(u))
+                .map(str::to_string)
+        };
+        best = Some(Release {
+            tag: tag.to_string(),
+            version,
+            page_url: r["html_url"].as_str().unwrap_or("").to_string(),
+            exe_url: asset(EXE_ASSET),
+            exe_sha256: None,
+            sums_url: asset(SUMS_ASSET),
+        });
+    }
+    best
+}
+
+/// Only release downloads from GitHub's own hosts over HTTPS are accepted.
+pub fn allowed_download_host(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or(host); // userinfo
+    let host = host.split(':').next().unwrap_or(host); // port
+    ["github.com", "objects.githubusercontent.com"].iter().any(|h| {
+        host == *h || host.ends_with(&format!(".{h}"))
+    })
+}
+
+/// The `<sha256>  leftovers-tray.exe` line of a SHA256SUMS file (a leading `*` on the name is
+/// the binary marker). None when the file isn't listed or the hash isn't 64 hex digits.
+pub fn parse_sha256sums(text: &str, file: &str) -> Option<String> {
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(hash), Some(name)) = (parts.next(), parts.next()) else { continue };
+        let name = name.strip_prefix('*').unwrap_or(name);
+        if name == file && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The downloaded bytes match the published checksum (case-insensitive hex).
+pub fn verify_sha256(data: &[u8], expected: &str) -> bool {
+    sha256_hex(data) == expected.to_ascii_lowercase()
+}
+
+/// What the off-thread check found. `Err` texts are fixed, user-safe sentences — never a raw
+/// reply body.
+pub enum Check {
+    UpToDate(String),
+    Newer(Box<Release>),
+    Err(String),
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .build()
+        .into()
+}
+
+/// GET with the tray's User-Agent; errors become plain sentences.
+fn get(url: &str) -> Result<String, String> {
+    let mut res = agent()
+        .get(url)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|e| match e {
+            ureq::Error::StatusCode(c) => format!("GitHub replied with an error (HTTP {c})."),
+            _ => "Couldn't reach GitHub.".to_string(),
+        })?;
+    res.body_mut()
+        .read_to_string()
+        .map_err(|_| "Couldn't read GitHub's reply.".to_string())
+}
+
+/// The manual check: fetch the releases, pick the newest `win-v*`, compare with the running
+/// version, and when it is newer fetch SHA256SUMS for the exe's checksum.
+pub fn check() -> Check {
+    let text = match get(RELEASES_URL) {
+        Ok(t) => t,
+        Err(e) => return Check::Err(e),
+    };
+    let json: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return Check::Err("GitHub's reply wasn't understood.".into()),
+    };
+    let Some(mut rel) = pick_release(&json) else {
+        return Check::Err("No Windows release found on GitHub yet.".into());
+    };
+    if rel.version <= current_version() {
+        return Check::UpToDate(env!("CARGO_PKG_VERSION").to_string());
+    }
+    // A newer release: attach its checksum when it publishes one (a failed fetch just leaves
+    // exe_sha256 None, and the installer then refuses).
+    if let Some(url) = rel.sums_url.clone() {
+        if let Ok(text) = get(&url) {
+            rel.exe_sha256 = parse_sha256sums(&text, EXE_ASSET);
+        }
+    }
+    Check::Newer(Box::new(rel))
+}
+
+/// Deletes a leftover `leftovers-tray.old.exe` next to the running exe (left by an install).
+/// Best effort: the previous process may still hold the file while it exits.
+#[cfg(windows)]
+pub fn remove_old_exe() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let _ = std::fs::remove_file(dir.join(OLD_EXE));
+        }
+    }
+}
+
+/// Downloads the new exe, verifies it against `expected_sha256`, swaps it in over the running
+/// exe (which Windows allows to be renamed while running) and starts it. Any failure rolls
+/// back to the old exe. The exe keeps its path, so "Start with Windows" still points at it.
+#[cfg(windows)]
+pub fn install_and_restart(exe_url: &str, expected_sha256: &str) -> Result<(), String> {
+    use std::io::{Read, Write};
+    if !allowed_download_host(exe_url) {
+        return Err("The download URL isn't on GitHub — refused.".into());
+    }
+    let exe = std::env::current_exe().map_err(|_| "Couldn't locate the running exe.".to_string())?;
+    let dir = exe.parent().ok_or("The running exe has no directory.".to_string())?;
+    let old = dir.join(OLD_EXE);
+    let new = dir.join("leftovers-tray.new.exe");
+    // 1. Download over HTTPS to a temp name next to the exe, capped in size.
+    let mut res = agent()
+        .get(exe_url)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|_| "Couldn't download the update.".to_string())?;
+    let mut file = std::fs::File::create(&new).map_err(|_| "Couldn't write next to the exe.".to_string())?;
+    let mut limited = res.body_mut().take(MAX_EXE_BYTES + 1);
+    let copied = std::io::copy(&mut limited, &mut file).map_err(|_| "Couldn't download the update.".to_string());
+    let _ = file.flush();
+    drop(file);
+    match copied {
+        Ok(n) if n <= MAX_EXE_BYTES => {}
+        _ => {
+            let _ = std::fs::remove_file(&new);
+            return Err("Couldn't download the update.".into());
+        }
+    }
+    // 2. Verify the SHA-256 against the release's SHA256SUMS before touching anything.
+    let mut data = Vec::new();
+    let hash = std::fs::File::open(&new)
+        .and_then(|mut f| f.read_to_end(&mut data))
+        .map(|_| sha256_hex(&data))
+        .map_err(|_| "Couldn't read the downloaded file.".to_string());
+    match hash {
+        Ok(h) if h == expected_sha256.to_ascii_lowercase() => {}
+        _ => {
+            let _ = std::fs::remove_file(&new);
+            return Err("The download's checksum doesn't match SHA256SUMS — nothing was installed.".into());
+        }
+    }
+    // 3. Swap: rename the running exe aside, move the new one into its place.
+    let _ = std::fs::remove_file(&old);
+    if std::fs::rename(&exe, &old).is_err() {
+        let _ = std::fs::remove_file(&new);
+        return Err("Couldn't move the running exe aside.".into());
+    }
+    if std::fs::rename(&new, &exe).is_err() {
+        let _ = std::fs::rename(&old, &exe); // roll back
+        return Err("Couldn't move the new exe into place — the old one was restored.".into());
+    }
+    // 4. Start the new version; the caller quits this one. The env marker makes the new
+    //    process wait out this one's exit before claiming the single-instance event.
+    match std::process::Command::new(&exe).env("LEFTOVERS_TRAY_UPDATING", "1").spawn() {
+        Ok(_) => Ok(()),
+        Err(_) => {
+            let _ = std::fs::rename(&exe, &new);
+            let _ = std::fs::rename(&old, &exe); // roll back
+            Err("The new version was installed but couldn't start — the old one was restored.".into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn version_pre_release_numbers_compare_numerically() {
+        // alpha.2 < alpha.10 (a string compare would get this wrong)
+        assert!(parse_version("0.1.0-alpha.2").unwrap() < parse_version("0.1.0-alpha.10").unwrap());
+        assert!(parse_version("0.1.0-alpha.10").unwrap() > parse_version("0.1.0-alpha.2").unwrap());
+        // pre-release < release; numeric < alphanumeric; shorter pre list < longer
+        assert!(parse_version("0.1.0-alpha").unwrap() < parse_version("0.1.0").unwrap());
+        assert!(parse_version("0.1.0-alpha.1").unwrap() < parse_version("0.1.0-alpha.2").unwrap());
+        assert!(parse_version("0.1.0-alpha.2").unwrap() < parse_version("0.1.0-beta").unwrap());
+        assert!(parse_version("0.1.0-beta.2").unwrap() < parse_version("0.1.0-beta.11").unwrap());
+        assert!(parse_version("0.1.0-beta").unwrap() < parse_version("0.1.0-rc.1").unwrap());
+        assert!(parse_version("0.1.0").unwrap() == parse_version("v0.1.0+build.7").unwrap());
+        assert!(parse_version("0.2.0").unwrap() > parse_version("0.1.9").unwrap());
+        assert_eq!(parse_version("0.1.0-alpha.2"), parse_version("0.1.0-alpha.2"));
+        assert!(parse_version("0.1").is_some());
+        assert!(parse_version("").is_none());
+        assert!(parse_version("0.1.x").is_none());
+        assert!(parse_version("0.1.0-").is_none());
+        // the running version parses
+        assert!(parse_version(env!("CARGO_PKG_VERSION")).is_some());
+    }
+
+    #[test]
+    fn pick_release_takes_the_newest_win_v_tag_only() {
+        let releases = json!([
+            {"tag_name": "v0.12.0", "html_url": "https://github.com/x/leftovers/releases/tag/v0.12.0",
+             "assets": []},
+            {"tag_name": "win-v0.1.0-alpha.1", "html_url": "https://github.com/x/leftovers/releases/tag/win-v0.1.0-alpha.1",
+             "assets": [{"name": "leftovers-tray.exe", "browser_download_url": "https://github.com/x/leftovers/releases/download/win-v0.1.0-alpha.1/leftovers-tray.exe"},
+                        {"name": "SHA256SUMS", "browser_download_url": "https://objects.githubusercontent.com/sums"}]},
+            {"tag_name": "win-v0.1.0-alpha.10", "html_url": "https://github.com/x/leftovers/releases/tag/win-v0.1.0-alpha.10",
+             "assets": [{"name": "leftovers-tray.exe", "browser_download_url": "https://github.com/x/leftovers/releases/download/win-v0.1.0-alpha.10/leftovers-tray.exe"}]},
+            {"tag_name": "win-v0.1.0-alpha.2", "draft": true, "html_url": "", "assets": []},
+            {"tag_name": "win-vnonsense", "html_url": "", "assets": []}
+        ]);
+        let rel = pick_release(&releases).expect("a win-v release");
+        assert_eq!(rel.tag, "win-v0.1.0-alpha.10"); // alpha.10 > alpha.1, drafts and v* ignored
+        assert_eq!(rel.page_url, "https://github.com/x/leftovers/releases/tag/win-v0.1.0-alpha.10");
+        assert_eq!(rel.exe_url.as_deref(), Some("https://github.com/x/leftovers/releases/download/win-v0.1.0-alpha.10/leftovers-tray.exe"));
+        assert!(rel.exe_sha256.is_none()); // filled in by check() after fetching SHA256SUMS
+        assert!(pick_release(&json!([{"tag_name": "v0.12.0", "assets": []}])).is_none());
+        assert!(pick_release(&json!([])).is_none());
+        assert!(pick_release(&json!({"not": "an array"})).is_none());
+    }
+
+    #[test]
+    fn pick_release_drops_asset_urls_off_github() {
+        let releases = json!([{"tag_name": "win-v0.2.0", "html_url": "https://github.com/x/leftovers/releases/tag/win-v0.2.0",
+            "assets": [{"name": "leftovers-tray.exe", "browser_download_url": "https://evil.example.com/leftovers-tray.exe"}]}]);
+        let rel = pick_release(&releases).unwrap();
+        assert!(rel.exe_url.is_none());
+    }
+
+    #[test]
+    fn download_hosts_must_be_github_over_https() {
+        assert!(allowed_download_host("https://github.com/SusieeTheLinuxUser/leftovers/releases/download/win-v0.1.0/leftovers-tray.exe"));
+        assert!(allowed_download_host("https://objects.githubusercontent.com/github-production-release-asset/abc/leftovers-tray.exe"));
+        assert!(!allowed_download_host("http://github.com/x/leftovers-tray.exe")); // no plain http
+        assert!(!allowed_download_host("https://evil.example.com/github.com/x"));
+        assert!(!allowed_download_host("https://github.com.evil.example.com/x"));
+        assert!(!allowed_download_host("https://evilgithub.com/x"));
+        assert!(!allowed_download_host("https://raw.githubusercontent.com/x/y"));
+        assert!(!allowed_download_host("ftp://github.com/x"));
+        assert!(!allowed_download_host("not a url"));
+    }
+
+    #[test]
+    fn sha256sums_line_is_found_with_or_without_binary_marker() {
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let sums = format!("{hash}  leftovers-tray.exe\n{hash} *leftovers-tray-0.1.0-windows-x64.zip\n");
+        assert_eq!(parse_sha256sums(&sums, "leftovers-tray.exe").as_deref(), Some(hash));
+        assert_eq!(parse_sha256sums(&sums, "leftovers-tray-0.1.0-windows-x64.zip").as_deref(), Some(hash));
+        assert!(parse_sha256sums(&sums, "other.exe").is_none());
+        assert!(parse_sha256sums("tooshort  leftovers-tray.exe", "leftovers-tray.exe").is_none());
+        assert!(parse_sha256sums("zzzz  leftovers-tray.exe", "leftovers-tray.exe").is_none());
+        assert!(parse_sha256sums("", "leftovers-tray.exe").is_none());
+    }
+
+    #[test]
+    fn sha256_verify_matches_known_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(verify_sha256(b"abc", "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"));
+        assert!(!verify_sha256(b"abd", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    }
+}
