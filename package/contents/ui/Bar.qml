@@ -16,7 +16,6 @@ ColumnLayout {
     property color dim: Kirigami.Theme.disabledTextColor  // same, for the dimmed labels
     property color negative: Kirigami.Theme.negativeTextColor
     property color negativeFill: Kirigami.Theme.negativeTextColor  // the bar fill needs only 3:1
-    property color neutral: Kirigami.Theme.neutralTextColor
     property real now: Date.now()
     property var marker: null  // pace marker position, fraction of the bar width (pace.js); null = none
     property string pace: ""  // "under" | "on" | "over" — the hint next to the countdown (pace.js)

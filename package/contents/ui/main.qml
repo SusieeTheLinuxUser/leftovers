@@ -517,7 +517,6 @@ PlasmoidItem {
                             dim: root.dim
                             negative: root.negative
                             negativeFill: root.negativeFill
-                            neutral: root.neutral
                             now: root.now
                             showMarker: Plasmoid.configuration.showPaceMarker
                             marker: Pace.marker(modelData.resets, modelData.window, root.now / 1000)
