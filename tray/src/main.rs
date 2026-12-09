@@ -1015,7 +1015,11 @@ impl eframe::App for App {
         }
         // Fit the window to the content, then place it: the popup next to the click, a dialog centred.
         let size = egui::vec2(WIDTH, shown.response.rect.height().min(max_h).ceil());
-        self.last_size = size;
+        // Only the popup's fitted size is remembered for pre-placing it in show(); a dialog's
+        // size must not replace it (a tall Settings window would misplace the next popup).
+        if is_panel {
+            self.last_size = size;
+        }
         let inner = ctx.input(|i| i.viewport().inner_rect).map(|r| r.size());
         if inner.is_none_or(|s| (s - size).length() > 1.0) {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
