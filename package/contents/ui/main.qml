@@ -512,7 +512,6 @@ PlasmoidItem {
                             tint: provider.fill
                             tickets: index === 0 ? provider.account.tickets || 0 : 0  // once per account
                             value: modelData.value || ""
-                            ends: modelData.ends || null
                             warnLeft: Plasmoid.configuration.warnLeft
                             fg: root.fg
                             dim: root.dim

@@ -910,7 +910,7 @@ fn row_fill(l: &Value, now: f64) -> (f64, bool, String) {
     (remaining, low, label)
 }
 
-/// One limit row, like Bar.qml: label, 🎟, countdown, pace hint, "N days left", % or value, then the bar.
+/// One limit row, like Bar.qml: label, 🎟, countdown, pace hint, % or value, then the bar.
 fn bar(ui: &mut Ui, l: &Value, tickets: i64, tint: Color32, now: f64) {
     let resets = l["resets"].as_f64().filter(|r| *r != 0.0);
     let window = l["window"].as_f64();
@@ -926,21 +926,6 @@ fn bar(ui: &mut Ui, l: &Value, tickets: i64, tint: Color32, now: f64) {
             } else {
                 v.text_color()
             }));
-            if let Some(ends) = l["ends"].as_f64() {
-                let days = ((ends - now) / 86400.0).ceil();
-                if days > 0.0 {
-                    let text = if days == 1.0 {
-                        "1 day left".into()
-                    } else {
-                        format!("{days} days left")
-                    };
-                    ui.label(RichText::new(text).small().color(if days <= 7.0 {
-                        v.warn_fg_color
-                    } else {
-                        v.weak_text_color()
-                    }));
-                }
-            }
             match pace {
                 Some(logic::Pace::Over) => {
                     ui.label(RichText::new("↑").small().color(v.error_fg_color))
