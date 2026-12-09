@@ -141,7 +141,9 @@ impl Release {
     /// Why the release can't be installed automatically, when it can't (None when it can):
     /// no exe asset, no SHA256SUMS published, or the checksums couldn't be downloaded.
     pub fn no_checksum_reason(&self) -> Option<&'static str> {
-        if self.exe_sha256.is_some() {
+        // installable only when both the exe URL and its checksum exist: a checksum alone
+        // (exe asset missing or off-host) must not read as "nothing to say"
+        if self.exe_url.is_some() && self.exe_sha256.is_some() {
             return None;
         }
         Some(if self.exe_url.is_none() {
@@ -239,14 +241,60 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
-/// The exe download gets its own budget: `timeout_global` also covers reading the body, so a
-/// large exe on a slow connection needs more than the 15 s the metadata calls get.
-#[cfg(windows)]
-fn download_agent() -> ureq::Agent {
+/// An agent that follows no redirects itself: `get_checked` validates every hop against the
+/// host allowlist first (GitHub's asset URLs redirect to objects.githubusercontent.com).
+fn no_redirect_agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(300)))
+        .timeout_global(Some(timeout))
+        .max_redirects(0)
         .build()
         .into()
+}
+
+/// Resolves a redirect `location` against the URL it came from. None when it can't be made
+/// absolute (the host check refuses such a hop anyway).
+fn redirect_target(current: &str, location: &str) -> Option<String> {
+    if location.starts_with("https://") || location.starts_with("http://") {
+        Some(location.to_string()) // http is kept here; allowed_download_host refuses it
+    } else if let Some(rest) = current.strip_prefix("https://") {
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if let Some(p) = location.strip_prefix('/') {
+            Some(format!("https://{host}/{p}"))
+        } else {
+            let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            Some(format!("https://{host}/{dir}/{location}"))
+        }
+    } else {
+        None
+    }
+}
+
+/// GET `url`, following redirects manually: every hop must pass the host allowlist, so an
+/// allowed start URL can't be redirected off GitHub or down to plain HTTP.
+fn get_checked(a: &ureq::Agent, url: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let mut url = url.to_string();
+    for _ in 0..10 {
+        if !allowed_download_host(&url) {
+            return Err("The download URL isn't on GitHub — refused.".to_string());
+        }
+        let res = a
+            .get(&url)
+            .header("User-Agent", USER_AGENT)
+            .call()
+            .map_err(|e| match e {
+                ureq::Error::StatusCode(c) => format!("GitHub replied with an error (HTTP {c})."),
+                _ => "Couldn't reach GitHub.".to_string(),
+            })?;
+        if (300..400).contains(&res.status().as_u16()) {
+            let Some(loc) = res.headers().get("location").and_then(|v| v.to_str().ok()) else {
+                return Err("GitHub sent a redirect without a location.".into());
+            };
+            url = redirect_target(&url, loc).ok_or("GitHub sent a bad redirect.".to_string())?;
+            continue;
+        }
+        return Ok(res);
+    }
+    Err("Too many redirects.".to_string())
 }
 
 /// GET with the tray's User-Agent; errors become plain sentences.
@@ -282,10 +330,14 @@ pub fn check() -> Check {
         return Check::UpToDate(env!("CARGO_PKG_VERSION").to_string());
     }
     // A newer release: attach its checksum when it publishes one (a failed fetch just leaves
-    // exe_sha256 None, and the installer then refuses).
+    // exe_sha256 None, and the installer then refuses). The sums download follows redirects
+    // only through the host-checked get_checked.
     if let Some(url) = rel.sums_url.clone() {
-        if let Ok(text) = get(&url) {
-            rel.exe_sha256 = parse_sha256sums(&text, EXE_ASSET);
+        let a = no_redirect_agent(Duration::from_secs(15));
+        if let Ok(mut res) = get_checked(&a, &url) {
+            if let Ok(text) = res.body_mut().read_to_string() {
+                rel.exe_sha256 = parse_sha256sums(&text, EXE_ASSET);
+            }
         }
     }
     Check::Newer(Box::new(rel))
@@ -315,12 +367,11 @@ pub fn install_and_restart(exe_url: &str, expected_sha256: &str) -> Result<(), S
     let dir = exe.parent().ok_or("The running exe has no directory.".to_string())?;
     let old = dir.join(OLD_EXE);
     let new = dir.join("leftovers-tray.new.exe");
-    // 1. Download over HTTPS to a temp name next to the exe, capped in size.
-    let mut res = download_agent()
-        .get(exe_url)
-        .header("User-Agent", USER_AGENT)
-        .call()
-        .map_err(|_| "Couldn't download the update.".to_string())?;
+    // 1. Download over HTTPS to a temp name next to the exe, capped in size. The 300 s budget
+    //    matters because timeout_global also covers reading the body; redirects are followed
+    //    manually so every hop passes the host allowlist.
+    let a = no_redirect_agent(Duration::from_secs(300));
+    let mut res = get_checked(&a, exe_url)?;
     let mut file = std::fs::File::create(&new).map_err(|_| "Couldn't write next to the exe.".to_string())?;
     let mut limited = res.body_mut().as_reader().take(MAX_EXE_BYTES + 1);
     let copied = std::io::copy(&mut limited, &mut file).map_err(|_| "Couldn't download the update.".to_string());
@@ -463,5 +514,54 @@ mod tests {
         );
         assert!(verify_sha256(b"abc", "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"));
         assert!(!verify_sha256(b"abd", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    }
+
+    #[test]
+    fn redirect_target_resolves_absolute_and_relative_locations() {
+        let cur = "https://github.com/x/leftovers/releases/download/win-v0.2.0/leftovers-tray.exe";
+        assert_eq!(
+            redirect_target(cur, "https://objects.githubusercontent.com/asset"),
+            Some("https://objects.githubusercontent.com/asset".into())
+        );
+        // plain http survives resolution; the allowlist refuses it on the next hop
+        let hop = redirect_target(cur, "http://evil.example.com/x").unwrap();
+        assert!(!allowed_download_host(&hop));
+        assert_eq!(
+            redirect_target(cur, "/other/file"),
+            Some("https://github.com/other/file".into())
+        );
+        assert_eq!(
+            redirect_target(cur, "file"),
+            Some("https://github.com/x/leftovers/releases/download/win-v0.2.0/file".into())
+        );
+        assert!(redirect_target("notaurl", "/x").is_none());
+    }
+
+    #[test]
+    fn no_checksum_reason_needs_both_exe_url_and_checksum() {
+        let base = Release {
+            tag: "win-v0.2.0".into(),
+            version: parse_version("0.2.0").unwrap(),
+            page_url: "https://github.com/x/leftovers/releases/tag/win-v0.2.0".into(),
+            exe_url: Some(
+                "https://github.com/x/leftovers/releases/download/win-v0.2.0/leftovers-tray.exe"
+                    .into(),
+            ),
+            exe_sha256: None,
+            sums_url: Some(
+                "https://github.com/x/leftovers/releases/download/win-v0.2.0/SHA256SUMS".into(),
+            ),
+        };
+        // sums published but its download failed
+        assert_eq!(base.no_checksum_reason(), Some("Its SHA256SUMS couldn't be downloaded"));
+        // checksum present but no exe URL: still not installable, and now says why
+        let no_exe = Release { exe_url: None, exe_sha256: Some("ab".repeat(32)), ..base.clone() };
+        assert_eq!(no_exe.no_checksum_reason(), Some("This release has no exe download on GitHub"));
+        // both present: installable, no reason
+        let ok = Release { exe_sha256: Some("ab".repeat(32)), ..base.clone() };
+        assert!(ok.no_checksum_reason().is_none());
+        // no sums asset at all
+        let no_sums = Release { sums_url: None, ..base };
+        assert_eq!(no_sums.no_checksum_reason(), Some("This release publishes no SHA256SUMS"));
     }
 }

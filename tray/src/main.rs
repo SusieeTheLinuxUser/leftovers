@@ -955,6 +955,8 @@ impl eframe::App for App {
                 }
                 Msg::About => self.show(ctx, View::About),
                 Msg::OpenGitHub => open(URL),
+                // an install is running: keep its Downloading view, don't start another check
+                Msg::CheckUpdates if self.installing => {}
                 Msg::CheckUpdates => {
                     self.show(ctx, View::Update(UpdateState::Checking));
                     let (tx, ctx) = (self.tx.clone(), ctx.clone());
@@ -965,12 +967,14 @@ impl eframe::App for App {
                 }
                 Msg::UpdateCheckDone(result) => {
                     // the dialog was closed meanwhile: drop the result instead of reopening it;
-                    // and don't clobber a download in progress
-                    if let View::Update(st) = &mut self.view {
-                        if !matches!(st, UpdateState::Downloading(_)) {
-                            *st = UpdateState::Done(result);
+                    // and while an install runs, don't clobber its Downloading view
+                    if !self.installing {
+                        if let View::Update(st) = &mut self.view {
+                            if !matches!(st, UpdateState::Downloading(_)) {
+                                *st = UpdateState::Done(result);
+                            }
+                            ctx.request_repaint();
                         }
-                        ctx.request_repaint();
                     }
                 }
                 #[cfg(windows)]
