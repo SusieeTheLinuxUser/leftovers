@@ -84,6 +84,7 @@ fn main() -> eframe::Result {
         "leftovers-tray",
         options,
         Box::new(move |cc| {
+            symbol_fonts(&cc.egui_ctx);
             Ok(Box::new(App::new(
                 &cc.egui_ctx,
                 #[cfg(windows)]
@@ -115,6 +116,20 @@ fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// egui's default Proportional chain is just Ubuntu-Light, which has no ↑ ↓ ↻ ⚠ 🎟 — they
+/// drew as empty boxes on Windows. The bundled emoji fonts (egui's `monochrome_emoji_fonts`
+/// feature) cover ⚠ 🎟 ↻; Hack has the arrows, so it goes right after Ubuntu-Light: text
+/// stays Ubuntu, only the missing glyphs fall through to it.
+fn symbol_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        if !family.iter().any(|f| f == "Hack") {
+            family.insert(family.len().min(1), "Hack".to_owned());
+        }
+    }
+    ctx.set_fonts(fonts);
 }
 
 /// The monitor holding `point_px` (physical pixels): its scale factor and its rect (x, y, w, h)
@@ -861,26 +876,39 @@ impl eframe::App for App {
         let mut act = None;
         let shown = frame.show(ui, |ui| {
             ui.set_width(WIDTH - 2.0 * frame.inner_margin.leftf() - 2.0);
-            egui::ScrollArea::vertical()
-                .max_height(max_h - 40.0)
-                .show(ui, |ui| {
-                    act = match &mut self.view {
-                        View::Panel => {
-                            panel(
-                                ui,
-                                &self.providers,
-                                &self.cfg,
-                                self.loaded,
-                                self.failed,
-                                now,
-                            );
-                            None
-                        }
-                        View::Settings(d) => settings(ui, d, self.save_error.as_deref()),
-                        View::About => about(ui),
-                        View::PinTip => pin_tip(ui, self.save_error.as_deref()),
-                    }
-                });
+            // Lay the content out at the full height the screen allows, not at the window's
+            // current height: the window is resized to the content below, and a window that
+            // starts small could otherwise never grow (the dialogs stayed at the startup
+            // size and scrolled). The scroll area stays as the cap for taller content.
+            let avail = ui.available_rect_before_wrap();
+            ui.scope_builder(
+                egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                    avail.min,
+                    egui::vec2(avail.width(), max_h - 40.0),
+                )),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(max_h - 40.0)
+                        .show(ui, |ui| {
+                            act = match &mut self.view {
+                                View::Panel => {
+                                    panel(
+                                        ui,
+                                        &self.providers,
+                                        &self.cfg,
+                                        self.loaded,
+                                        self.failed,
+                                        now,
+                                    );
+                                    None
+                                }
+                                View::Settings(d) => settings(ui, d, self.save_error.as_deref()),
+                                View::About => about(ui),
+                                View::PinTip => pin_tip(ui, self.save_error.as_deref()),
+                            }
+                        });
+                },
+            );
         });
         match act {
             Some(Act::Close) => self.close(&ctx),
@@ -1046,6 +1074,20 @@ mod tray {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn symbol_glyphs_resolve_in_proportional() {
+        // ↑ ↓ ↻ ⚠ 🎟 drew as empty boxes: Ubuntu-Light has none of them. symbol_fonts() must
+        // make every one resolve in the Proportional family (Hack + the bundled emoji fonts).
+        let ctx = egui::Context::default();
+        symbol_fonts(&ctx);
+        ctx.fonts_mut(|f| {
+            let fid = egui::FontId::new(14.0, egui::FontFamily::Proportional);
+            for c in ['↑', '↓', '↻', '⚠', '🎟'] {
+                assert!(f.has_glyph(&fid, c), "{c} has no glyph in Proportional");
+            }
+        });
+    }
 
     #[test]
     fn row_fill_unknown_used_is_question_mark_not_full() {
