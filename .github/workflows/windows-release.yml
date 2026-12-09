@@ -31,11 +31,14 @@ jobs:
           zip="leftovers-tray-${GITHUB_REF_NAME#win-}-windows-x64.zip"
           cp target/release/leftovers-tray.exe .
           7z a "$zip" leftovers-tray.exe LICENSE
+          # The bare exe + its checksums let "Check for updates…" verify a download before installing.
+          sha256sum leftovers-tray.exe "$zip" > SHA256SUMS
           cat > notes.md <<'EOF'
           **Tested on a real Windows PC.** Bug reports are very welcome.
 
           - Unzip and run `leftovers-tray.exe`. Windows SmartScreen will warn that the app is from an unknown publisher (the exe isn't code-signed): click **More info → Run anyway**.
-          - Left-click the tray icon for the bars, pace markers and best pick; right-click for Refresh now, Settings… (names, order, which providers, refresh interval), Start with Windows, About, Open on GitHub and Quit. Hover it for the best-pick line.
+          - Left-click the tray icon for the bars, pace markers and best pick; right-click for Refresh now, Settings… (names, order, which providers, refresh interval), Start with Windows, About, Open on GitHub, Check for updates… and Quit. Hover it for the best-pick line.
+          - **Check for updates…** (manual only) asks GitHub for the newest `win-v*` prerelease. When one is newer, it downloads the bare exe, verifies its SHA-256 against the release's `SHA256SUMS`, swaps it in over the running one and restarts.
           - It reads the same logins as the Linux widget, under your user profile (`%USERPROFILE%\.claude`, `.codex`, …). See the README's Windows section.
           EOF
-          gh release create "$GITHUB_REF_NAME" "$zip" --prerelease --title "Leftovers for Windows ${GITHUB_REF_NAME#win-}" --notes-file notes.md
+          gh release create "$GITHUB_REF_NAME" "$zip" leftovers-tray.exe SHA256SUMS --prerelease --title "Leftovers for Windows ${GITHUB_REF_NAME#win-}" --notes-file notes.md

@@ -45,6 +45,7 @@ unsafe extern "system" {
     fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
     fn SetEvent(event: Handle) -> i32;
     fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
+    fn CloseHandle(handle: Handle) -> i32;
     fn GetLastError() -> u32;
 }
 
@@ -72,15 +73,18 @@ pub fn claim(name: &str) -> Option<Instance> {
     let name = wide(name);
     // SAFETY: a NUL-terminated name; null attributes = default security. Auto-reset, unsignalled.
     let h = unsafe { CreateEventW(ptr::null(), 0, 0, name.as_ptr()) };
-    if !h.is_null() {
-        // SAFETY: plain calls; GetLastError is read right after CreateEventW, on the same thread.
-        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            unsafe {
-                AllowSetForegroundWindow(ASFW_ANY); // this launch owns the foreground right now
-                SetEvent(h);
-            }
-            return None;
+    // SAFETY: plain calls; GetLastError is read right after CreateEventW, on the same thread.
+    if !h.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            AllowSetForegroundWindow(ASFW_ANY); // this launch owns the foreground right now
+            SetEvent(h);
+            // This launch exits (or retries after the owner exits): don't let this handle
+            // keep the event alive past its owner, or a retry would never see it free.
+            CloseHandle(h);
         }
+        return None;
+    }
+    if !h.is_null() {
         return Some(Instance(h));
     }
     // CreateEventW failed (h is null), so GetLastError is meaningful. When the event exists but
@@ -106,6 +110,17 @@ impl Instance {
     pub fn wait(&self) -> bool {
         // SAFETY: a valid event handle, never closed while the process runs.
         !self.0.is_null() && unsafe { WaitForSingleObject(self.0, INFINITE) } == WAIT_OBJECT_0
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // SAFETY: a valid event handle owned by this process. Closing it on drop releases the
+        // single-instance event as soon as the holder is gone — e.g. when a failed run_native
+        // drops the creator closure before App::new, so a restored exe can claim immediately.
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+        }
     }
 }
 
