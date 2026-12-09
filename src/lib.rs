@@ -3726,11 +3726,20 @@ mod tests {
             let start = Instant::now();
             (cmd_run("cmd", &["/C", "ping", "-n", "100000", "127.0.0.7"], Duration::from_secs(10)), start.elapsed())
         });
-        assert!(until(1, 20), "the grandchild never started");
+        let started = until(1, 20);
         let (res, elapsed) = run.join().unwrap();
+        // the cap itself is readiness evidence: cmd only outlives the deadline while the ping holds
+        // the pipe, so a probe slower than the cap can miss the process after the kill
+        assert!(started || elapsed >= Duration::from_secs(10), "the grandchild never started");
         assert_eq!(res.unwrap_err(), Err::Other("cmd timed out".into()));
         assert!(elapsed < Duration::from_secs(20), "{elapsed:?}"); // the 10 s cap plus kill overhead, never the grandchild's run
-        assert!(until(0, 30), "the grandchild survived the timeout");
+        let gone = until(0, 30);
+        if !gone {
+            // independent cleanup: a regressed tree kill must not leak the marked ping on the runner
+            let _ = cmd_stdout_status("powershell", &["-NoProfile", "-Command",
+                "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'PING.EXE' -and $_.CommandLine -like '*127.0.0.7*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"]);
+        }
+        assert!(gone, "the grandchild survived the timeout");
     }
 
     #[test]
