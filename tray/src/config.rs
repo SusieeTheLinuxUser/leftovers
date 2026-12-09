@@ -213,21 +213,24 @@ pub fn place(
     work: Option<Rect>,
 ) -> (f32, f32) {
     let ((cx, cy), (w, h)) = (click, size);
+    // half-open rects (pixels run 0..w-1): a click exactly on a monitor's right/bottom edge belongs
+    // to the next one, like monitor_at's bounds
     let Some((mx, my, mw, mh)) =
-        monitor.filter(|(x, y, rw, rh)| cx >= *x && cx <= x + rw && cy >= *y && cy <= y + rh)
+        monitor.filter(|(x, y, rw, rh)| cx >= *x && cx < x + rw && cy >= *y && cy < y + rh)
     else {
         return (cx - w / 2.0, cy - h - 12.0); // above the click
     };
     let (ax, ay, aw, ah) = work.unwrap_or((mx, my, mw, mh));
     let (above, below) = ((cx - w / 2.0, cy - h - 12.0), (cx - w / 2.0, cy + 12.0));
     let (right_of, left_of) = ((cx + 12.0, cy - h / 2.0), (cx - w - 12.0, cy - h / 2.0));
-    let (x, y) = if cy > ay + ah {
+    // the work area's right/bottom edge is outside it too (half-open): a click there is beside the taskbar
+    let (x, y) = if cy >= ay + ah {
         above
     } else if cy < ay {
         below
     } else if cx < ax {
         right_of
-    } else if cx > ax + aw {
+    } else if cx >= ax + aw {
         left_of
     } else {
         // nearest monitor edge; min_by keeps the first of equal ones, so bottom wins ties
@@ -558,5 +561,12 @@ mod tests {
             ),
             (1520.0, 8.0)
         );
+        // half-open edges: a click exactly on the work area's right/bottom edge is outside it
+        // (beside the taskbar), not inside; a click on the monitor's right edge is not on it
+        assert_eq!(
+            place((1872.0, 1000.0), size, m, Some((0.0, 0.0, 1872.0, 1080.0))),
+            (1500.0, 772.0) // left_of, clamped into the work area
+        );
+        assert_eq!(place((1920.0, 500.0), size, m, m), (1740.0, 188.0)); // not on this monitor: unclamped above the click
     }
 }
