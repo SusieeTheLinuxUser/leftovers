@@ -191,21 +191,16 @@ pub fn pick_release(releases: &Value) -> Option<Release> {
     best
 }
 
-/// Only release downloads from GitHub's own hosts over HTTPS are accepted. Asset downloads
-/// redirect to release-assets.githubusercontent.com (or objects.githubusercontent.com); other
-/// *.githubusercontent.com hosts (e.g. raw, which serves user content) stay refused.
+/// Only release downloads from exactly these GitHub hosts over HTTPS are accepted. Asset
+/// downloads redirect to release-assets.githubusercontent.com (or objects.githubusercontent.com);
+/// suffix matching is deliberately not used, so api.github.com / gist.github.com /
+/// raw.githubusercontent.com (user content) and look-alike hosts stay refused.
 pub fn allowed_download_host(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else { return false };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = host.rsplit('@').next().unwrap_or(host); // userinfo
     let host = host.split(':').next().unwrap_or(host); // port
-    [
-        "github.com",
-        "objects.githubusercontent.com",
-        "release-assets.githubusercontent.com",
-    ]
-    .iter()
-    .any(|h| host == *h || host.ends_with(&format!(".{h}")))
+    ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"].contains(&host)
 }
 
 /// The `<sha256>  leftovers-tray.exe` line of a SHA256SUMS file (a leading `*` on the name is
@@ -523,6 +518,10 @@ mod tests {
         assert!(!allowed_download_host("https://github.com.evil.example.com/x"));
         assert!(!allowed_download_host("https://evilgithub.com/x"));
         assert!(!allowed_download_host("https://raw.githubusercontent.com/x/y"));
+        // exact hostnames only: no subdomains (api/gist serve other content), no look-alikes
+        assert!(!allowed_download_host("https://api.github.com/x"));
+        assert!(!allowed_download_host("https://gist.github.com/x"));
+        assert!(!allowed_download_host("https://objects.githubusercontent.com.evil.example.com/x"));
         assert!(!allowed_download_host("ftp://github.com/x"));
         assert!(!allowed_download_host("not a url"));
     }

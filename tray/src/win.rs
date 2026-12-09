@@ -92,6 +92,17 @@ impl Instance {
     }
 }
 
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // SAFETY: a valid event handle owned by this process. Closing it on drop releases the
+        // single-instance event as soon as the holder is gone — e.g. when a failed run_native
+        // drops the creator closure before App::new, so a restored exe can claim immediately.
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
 /// The work area (screen minus taskbar and docked bars) of the monitor holding the physical
 /// point (x, y), as (x, y, w, h) in physical pixels. None when no monitor holds the point.
 pub fn work_area(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
