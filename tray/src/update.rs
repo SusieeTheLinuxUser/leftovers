@@ -191,15 +191,21 @@ pub fn pick_release(releases: &Value) -> Option<Release> {
     best
 }
 
-/// Only release downloads from GitHub's own hosts over HTTPS are accepted.
+/// Only release downloads from GitHub's own hosts over HTTPS are accepted. Asset downloads
+/// redirect to release-assets.githubusercontent.com (or objects.githubusercontent.com); other
+/// *.githubusercontent.com hosts (e.g. raw, which serves user content) stay refused.
 pub fn allowed_download_host(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else { return false };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = host.rsplit('@').next().unwrap_or(host); // userinfo
     let host = host.split(':').next().unwrap_or(host); // port
-    ["github.com", "objects.githubusercontent.com"].iter().any(|h| {
-        host == *h || host.ends_with(&format!(".{h}"))
-    })
+    [
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    ]
+    .iter()
+    .any(|h| host == *h || host.ends_with(&format!(".{h}")))
 }
 
 /// The `<sha256>  leftovers-tray.exe` line of a SHA256SUMS file (a leading `*` on the name is
@@ -242,7 +248,7 @@ fn agent() -> ureq::Agent {
 }
 
 /// An agent that follows no redirects itself: `get_checked` validates every hop against the
-/// host allowlist first (GitHub's asset URLs redirect to objects.githubusercontent.com).
+/// host allowlist first (GitHub's asset URLs redirect to release-assets.githubusercontent.com).
 fn no_redirect_agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
@@ -488,6 +494,22 @@ mod tests {
         assert!(!allowed_download_host("https://raw.githubusercontent.com/x/y"));
         assert!(!allowed_download_host("ftp://github.com/x"));
         assert!(!allowed_download_host("not a url"));
+    }
+
+    #[test]
+    fn github_asset_redirect_to_release_assets_passes_but_raw_is_refused() {
+        // a github.com asset URL redirects to release-assets.githubusercontent.com: the hop must pass
+        let start = "https://github.com/SusieeTheLinuxUser/leftovers/releases/download/win-v0.1.0-alpha.1/leftovers-tray.exe";
+        let hop = redirect_target(
+            start,
+            "https://release-assets.githubusercontent.com/12345/abc/leftovers-tray.exe?sp=r&st=2026-12-08",
+        )
+        .unwrap();
+        assert!(allowed_download_host(&hop), "release-assets host must be allowed: {hop}");
+        assert!(allowed_download_host("https://release-assets.githubusercontent.com/1/x"));
+        // raw.githubusercontent.com serves user content, and a look-alike host must not pass
+        assert!(!allowed_download_host("https://raw.githubusercontent.com/u/r/main/evil.exe"));
+        assert!(!allowed_download_host("https://release-assets.githubusercontent.com.evil.example.com/x"));
     }
 
     #[test]
