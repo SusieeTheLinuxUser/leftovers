@@ -785,6 +785,18 @@ fn codex_log_line(line: &str) -> Result<Option<Vec<Value>>, Err> {
 // ---------- Grok ----------
 
 fn grok(d: &str) -> Fetch {
+    match grok_proxy(d) {
+        Ok(f) => Ok(f),
+        // the grok CLI's login is stale (or gone): the Cursor dashboard serves the same
+        // current-period usage to cursor-agent's login — a read-only status call, no Grok spend
+        Err(e) => match cursor_usage() {
+            Ok(f) => Ok(f),
+            Err(_) => Err(e), // no cursor login either: report the original grok error (cache shows)
+        },
+    }
+}
+
+fn grok_proxy(d: &str) -> Fetch {
     // One entry per login; the most recently refreshed one is the account grok is using.
     let file = read_json(&format!("{d}/auth.json"))?;
     let Some(auth) = grok_active(&file)? else { return other("max() arg is an empty sequence") };
@@ -795,6 +807,82 @@ fn grok(d: &str) -> Fetch {
     let bearer = format!("Bearer {}", text(key(auth, "key")?)?);
     let data = get("https://cli-chat-proxy.grok.com/v1/billing?format=credits", &[("Authorization", &bearer)])?;
     Ok((str_of(auth.get("email")), grok_limits(key(&data, "config")?)?, None))
+}
+
+/// cursor-agent's saved login file (`~/.config/cursor/auth.json` on Linux/macOS,
+/// `%APPDATA%\Cursor\auth.json` on Windows). Read-only: the token is never refreshed here.
+fn cursor_auth_file() -> String {
+    if cfg!(windows) {
+        format!("{}/Cursor/auth.json", env::var("APPDATA").unwrap_or_else(|_| home().to_string()))
+    } else {
+        format!("{}/.config/cursor/auth.json", home())
+    }
+}
+
+/// The access token the Cursor dashboard API takes: `CURSOR_AUTH_TOKEN`, else cursor-agent's
+/// saved login, else a `CURSOR_API_KEY` traded for one (like @cursor/sdk does). NotFound when none.
+fn cursor_token() -> Result<String, Err> {
+    if let Some(t) = env::var("CURSOR_AUTH_TOKEN").ok().filter(|t| !t.is_empty()) {
+        return Ok(t);
+    }
+    if let Ok(auth) = read_json(&cursor_auth_file()) {
+        if let Ok(t) = key(&auth, "accessToken").and_then(text) {
+            if !t.is_empty() {
+                return Ok(t.to_string());
+            }
+        }
+    }
+    if let Some(k) = env::var("CURSOR_API_KEY").ok().filter(|k| !k.is_empty()) {
+        let bearer = format!("Bearer {k}");
+        let data = post_json("https://api2.cursor.sh/auth/exchange_user_api_key", &[("Authorization", bearer.as_str())], &json!({}))?;
+        return Ok(text(key(&data, "accessToken")?)?.to_string());
+    }
+    Err(Err::NotFound)
+}
+
+/// The Cursor dashboard's current-period usage — the same read-only call T3 Code's cursor
+/// provider makes (`POST /aiserver.v1.DashboardService/GetCurrentPeriodUsage`, the CLI's own
+/// headers). Grok Build's weekly allowance is the plan's usage for the billing cycle.
+fn cursor_usage() -> Fetch {
+    let token = cursor_token()?;
+    let bearer = format!("Bearer {token}");
+    let data = post_json(
+        "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage",
+        &[
+            ("Authorization", bearer.as_str()),
+            ("connect-protocol-version", "1"),
+            ("x-cursor-client-type", "cli"),
+        ],
+        &json!({}),
+    )?;
+    Ok((String::new(), cursor_limits(&data)?, None))
+}
+
+/// `GetCurrentPeriodUsage`'s reply -> one bar for the billing cycle (Grok Build's weekly
+/// allowance): `resets` = billingCycleEnd and `window` = the cycle's length, so the bar shows
+/// the countdown and gets a pace marker. The used percent is the plan's total (auto/Grok models
+/// included); the API-only percent is pay-as-you-go and is not this bar.
+fn cursor_limits(data: &Value) -> Result<Vec<Value>, Err> {
+    let plan = key(data, "planUsage")?;
+    let used = plan
+        .get("totalPercentUsed")
+        .and_then(Value::as_f64)
+        .or_else(|| plan.get("autoPercentUsed").and_then(Value::as_f64))
+        .ok_or_else(|| Err::Missing("planUsage percent".into()))?;
+    let start = reset_secs(data.get("billingCycleStart"));
+    let end = reset_secs(data.get("billingCycleEnd"));
+    let resets = end.filter(|e| *e > 0.0);
+    let mut l = json!({"name": "Weekly", "used": used, "resets": resets});
+    if let (Some(s), Some(e)) = (start, end) {
+        if e > s {
+            let w = (e - s) as i64;
+            if !(6 * 86400..=8 * 86400).contains(&w) {
+                l["name"] = json!("Monthly"); // not a week-long cycle
+            }
+            l["window"] = json!(w); // the cycle length itself, for the pace marker
+        }
+    }
+    Ok(vec![l])
 }
 
 /// The login grok is using: the entry with the latest expiry. Compared as instants, not text —
@@ -1243,48 +1331,6 @@ fn mistral_key() -> Option<String> {
     None
 }
 
-/// FREE/INDIVIDUAL/EDU/TEAM (from /v1/billing/subscription or the whoami cache) -> display label.
-fn mistral_plan_name(raw: &str) -> String {
-    match raw.to_uppercase().as_str() {
-        "FREE" => "Free".to_string(),
-        "INDIVIDUAL" => "Pro".to_string(),
-        "EDU" => "Student".to_string(),
-        "TEAM" => "Team".to_string(),
-        _ => raw.to_string(),
-    }
-}
-
-/// The newest cached "chat" whoami entry's raw plan_name, when no API key is readable (OIDC login).
-fn mistral_whoami_plan(cache: &Value) -> Option<String> {
-    let mut best: Option<(&Value, f64)> = None;
-    for entry in cache.as_object().into_iter().flat_map(Map::values) {
-        let Some(payload) = entry.get("payload") else { continue };
-        if payload.get("plan_type").and_then(Value::as_str) != Some("chat") {
-            continue;
-        }
-        let stored = entry.get("stored_at_timestamp").and_then(Value::as_f64).unwrap_or(0.0);
-        if best.is_none_or(|(_, s)| stored > s) {
-            best = Some((payload, stored));
-        }
-    }
-    best.map(|(p, _)| str_of(p.get("plan_name")))
-}
-
-/// The plan line (extra): the plan name, plus the user-made free-offer end date when set.
-fn mistral_plan_row(plan: &str, free_until: Option<&str>, now: f64) -> Value {
-    let label = mistral_plan_name(plan);
-    // `ends` (epoch secs, only while the offer still runs) lets the widget count the days down.
-    let (value, ends) = match free_until.map(str::trim).and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()) {
-        Some(date) => {
-            // the free period ends at the END of that date (next day 00:00 UTC)
-            let end = date.succ_opt().and_then(|d| d.and_hms_opt(0, 0, 0)).map(|t| t.and_utc().timestamp() as f64).filter(|&e| e > now);
-            (if end.is_some() { format!("free until {}", date.format("%b %-d")) } else { "free period over".to_string() }, end)
-        }
-        None => ("active".to_string(), None),
-    };
-    json!({"name": format!("{label} plan"), "used": 0, "resets": null, "value": value, "ends": ends, "extra": true})
-}
-
 /// ISO 4217 -> the symbol the billing page shows; anything else keeps its code.
 fn currency_symbol(code: &str) -> String {
     match code {
@@ -1297,9 +1343,9 @@ fn currency_symbol(code: &str) -> String {
 }
 
 /// The two monthly money budgets of `GET /v1/billing/budget` — the billing page's "Included Vibe
-/// usage" / "Included API usage" meters — plus the plan line. Each budget's `usage_percentage` is
-/// 0-100 of `initial_budget` in `currency`, resetting at `reset_at` (the 1st of the next month).
-fn mistral_limits(budget: &Value, plan: Option<&str>, free_until: Option<&str>, now: f64) -> Result<Vec<Value>, Err> {
+/// usage" / "Included API usage" meters. Each budget's `usage_percentage` is 0-100 of
+/// `initial_budget` in `currency`, resetting at `reset_at` (the 1st of the next month).
+fn mistral_limits(budget: &Value, now: f64) -> Result<Vec<Value>, Err> {
     let mut out = vec![];
     for (k, name) in [("vibe_budget", "Vibe"), ("api_budget", "API")] {
         let d = key(budget, k)?;
@@ -1331,50 +1377,33 @@ fn mistral_limits(budget: &Value, plan: Option<&str>, free_until: Option<&str>, 
             }
         }
     }
-    out.push(mistral_plan_row(plan.unwrap_or("Mistral"), free_until, now));
     Ok(out)
 }
 
-/// The plan name from /v1/billing/subscription, else Vibe's whoami cache.
-fn mistral_plan(headers: &[(&str, &str)]) -> Option<String> {
-    get("https://api.mistral.ai/v1/billing/subscription", headers).ok()
-        .and_then(|s| s.get("plan_name").and_then(Value::as_str).map(str::to_string))
-        .or_else(|| read_json(&format!("{}/.vibe/whoami_cache.json", home())).ok().and_then(|c| mistral_whoami_plan(&c)))
-}
-
 fn mistral(_: &str) -> Fetch {
-    let free_until = fs::read_to_string(format!("{}/.config/leftovers/mistral_free_until", home())).ok();
     let Some(key) = mistral_key() else {
-        // OIDC login: no API key for the billing API, Vibe's whoami cache still names the plan
-        let cache = read_json(&format!("{}/.vibe/whoami_cache.json", home()))?;
-        return match mistral_whoami_plan(&cache) {
-            Some(label) => Ok((String::new(), vec![mistral_plan_row(&label, free_until.as_deref(), now())], None)),
-            None => Err(Err::NotFound),
-        };
+        // OIDC login: no API key, and the billing API is the only source of the Vibe/API bars
+        return Err(Err::NotFound);
     };
     let bearer = format!("Bearer {key}");
     let headers = [("Authorization", bearer.as_str())];
-    // Documented in Mistral's public OpenAPI spec (tag beta.billing: billing_api_public_get_budget /
-    // billing_api_public_get_subscription): a standard API key is enough. The console's own
-    // admin.mistral.ai routes need a browser session; the Admin API is Enterprise-only.
+    // Documented in Mistral's public OpenAPI spec (tag beta.billing: billing_api_public_get_budget):
+    // a standard API key is enough. The console's own admin.mistral.ai routes need a browser
+    // session; the Admin API is Enterprise-only.
     let budget = match request("https://api.mistral.ai/v1/billing/budget", &headers, None) {
         Ok(body) => serde_json::from_str::<Value>(&body)?,
         Err(ureq::Error::StatusCode(403)) => {
-            // the key lacks see_org_inference_usage: no meters, but the plan line can still show
-            return match mistral_plan(&headers) {
-                Some(p) => Ok((String::new(), vec![mistral_plan_row(&p, free_until.as_deref(), now())], None)),
-                None => Err(http_err(ureq::Error::StatusCode(403))),
-            };
+            // the key lacks see_org_inference_usage: no meters to show
+            return Err(Err::NotFound);
         }
         Err(e) => return Err(http_err(e)),
     };
     // The fallback reset must be tied to the instant the usage was measured, so `now` is read right
-    // after the budget reply and before the subscription request: a fetch crossing midnight UTC on
-    // the 1st must neither give the new period's measurement an already-passed reset (refill_passed
-    // would zero it) nor the old period's usage a reset one month too late.
+    // after the budget reply: a fetch crossing midnight UTC on the 1st must neither give the new
+    // period's measurement an already-passed reset (refill_passed would zero it) nor the old
+    // period's usage a reset one month too late.
     let now = now();
-    let plan = mistral_plan(&headers);
-    Ok((String::new(), mistral_limits(&budget, plan.as_deref(), free_until.as_deref(), now)?, None))
+    Ok((String::new(), mistral_limits(&budget, now)?, None))
 }
 
 fn mistral_dirs() -> Vec<String> {
@@ -2407,6 +2436,39 @@ mod tests {
         );
         live["currentPeriod"]["type"] = json!("USAGE_PERIOD_TYPE_MONTHLY");
         assert_eq!(grok_limits(&live).unwrap()[0]["name"], "Credits");
+    }
+
+    #[test]
+    fn cursor_dashboard_usage() {
+        // GetCurrentPeriodUsage's reply for a Grok Build week (Dec 5 18:59:33 UTC -> Dec 12, epoch ms):
+        // one Weekly bar with the cycle end as reset and the cycle length as window (pace marker)
+        let data = json!({
+            "billingCycleStart": 1796497173000i64,
+            "billingCycleEnd": 1797101973000i64,
+            "planUsage": {"totalPercentUsed": 42.0, "autoPercentUsed": 41.5, "apiPercentUsed": 0.5}
+        });
+        assert_eq!(
+            cursor_limits(&data).unwrap(),
+            vec![json!({"name": "Weekly", "used": 42.0, "resets": 1797101973.0, "window": 604800})]
+        );
+        // total missing: the auto percent is the fallback; apiPercentUsed (pay-as-you-go) is never this bar
+        let auto = json!({"billingCycleStart": 1796497173000i64, "billingCycleEnd": 1797101973000i64, "planUsage": {"autoPercentUsed": 17.25}});
+        assert_eq!(cursor_limits(&auto).unwrap()[0]["used"], json!(17.25));
+        // a month-long cycle names the bar Monthly, still with the cycle as its window
+        let month = json!({"billingCycleStart": 1796083200000i64, "billingCycleEnd": 1798761600000i64, "planUsage": {"totalPercentUsed": 8}});
+        let l = &cursor_limits(&month).unwrap()[0];
+        assert_eq!(l["name"], json!("Monthly"));
+        assert_eq!(l["window"], json!(2678400));
+        assert_eq!(l["resets"], json!(1798761600.0));
+        // no cycle bounds: the used percent stays, but no reset and no window (no marker)
+        let bare = json!({"planUsage": {"totalPercentUsed": 3}});
+        assert_eq!(cursor_limits(&bare).unwrap(), vec![json!({"name": "Weekly", "used": 3.0, "resets": null})]);
+        // ISO strings work too (reset_secs reads them)
+        let iso = json!({"billingCycleStart": "2026-12-05T18:59:33Z", "billingCycleEnd": "2026-12-12T18:59:33Z", "planUsage": {"totalPercentUsed": 1}});
+        assert_eq!(cursor_limits(&iso).unwrap()[0]["window"], json!(604800));
+        // no planUsage (or no percent in it) is a changed page, not "no active plan": the cache is kept
+        assert_eq!(cursor_limits(&json!({})), Err(Err::Missing("planUsage".into())));
+        assert_eq!(cursor_limits(&json!({"planUsage": {}})), Err(Err::Missing("planUsage percent".into())));
     }
 
     #[test]
@@ -3607,37 +3669,8 @@ mod tests {
     }
 
     #[test]
-    fn mistral_whoami_plan_label() {
-        let cache = json!({
-            "h1": {"stored_at_timestamp": 100, "payload": {"plan_type": "chat", "plan_name": "FREE"}},
-            "h2": {"stored_at_timestamp": 200, "payload": {"plan_type": "chat", "plan_name": "INDIVIDUAL"}},
-            "h3": {"stored_at_timestamp": 999, "payload": {"plan_type": "api", "plan_name": "TEAM"}}
-        });
-        assert_eq!(mistral_whoami_plan(&cache).as_deref(), Some("INDIVIDUAL"));
-        let api_only = json!({"h3": {"stored_at_timestamp": 999, "payload": {"plan_type": "api", "plan_name": "TEAM"}}});
-        assert_eq!(mistral_whoami_plan(&api_only), None);
-        assert_eq!(mistral_whoami_plan(&json!({})), None);
-        assert_eq!(mistral_plan_name("EDU"), "Student");
-        assert_eq!(mistral_plan_name("team"), "Team");
-        assert_eq!(mistral_plan_name("Custom"), "Custom");
-    }
-
-    #[test]
-    fn mistral_plan_row_free_until() {
-        let now = utc(2026, 12, 2, 12, 0);
-        let expect = |value: &str, ends: Option<f64>| json!({"name": "Pro plan", "used": 0, "resets": null, "value": value, "ends": ends, "extra": true});
-        // ends at the start of the next day: Dec 24 00:00 UTC
-        let dec24 = utc(2026, 12, 24, 0, 0);
-        assert_eq!(mistral_plan_row("INDIVIDUAL", Some("2026-12-23"), now), expect("free until Dec 23", Some(dec24)));
-        assert_eq!(mistral_plan_row("INDIVIDUAL", Some("2026-12-23\n"), utc(2026, 12, 23, 23, 59)), expect("free until Dec 23", Some(dec24)));
-        assert_eq!(mistral_plan_row("INDIVIDUAL", Some("2026-12-23"), dec24), expect("free period over", None));
-        assert_eq!(mistral_plan_row("INDIVIDUAL", Some("2026-12-01"), now), expect("free period over", None));
-        assert_eq!(mistral_plan_row("INDIVIDUAL", None, now), expect("active", None));
-        assert_eq!(mistral_plan_row("INDIVIDUAL", Some("garbage"), now), expect("active", None));
-    }
-
-    #[test]
     fn mistral_budget_limits() {
+        // the Mistral card is exactly the two money bars — no plan line
         let now = utc(2026, 11, 15, 12, 0);
         let dec1 = utc(2026, 12, 1, 0, 0);
         // shape from Mistral's public OpenAPI spec (GetBudgetResponse / BudgetDetail); the numbers are
@@ -3647,11 +3680,10 @@ mod tests {
             "api_budget": {"usage_percentage": 0.0784313725, "initial_budget": 25.5, "currency": "EUR", "reset_at": "2026-12-01T00:00:00Z", "payg_enabled": true}
         });
         assert_eq!(
-            mistral_limits(&budget, Some("INDIVIDUAL"), None, now).unwrap(),
+            mistral_limits(&budget, now).unwrap(),
             vec![
                 json!({"name": "Vibe", "used": 11.4, "resets": dec1, "value": "€28.95/€255", "window": 2592000}),
                 json!({"name": "API", "used": 0.1, "resets": dec1, "value": "€0.02/€25.5", "window": 2592000}),
-                json!({"name": "Pro plan", "used": 0, "resets": null, "value": "active", "ends": null, "extra": true}),
             ]
         );
         // no reset_at: the monthly period still resets on the next 1st (UTC), across a year boundary;
@@ -3661,11 +3693,10 @@ mod tests {
             "api_budget": {"usage_percentage": 25.0, "initial_budget": 20.0, "currency": "USD", "reset_at": "2027-01-01T00:00:00+01:00"}
         });
         assert_eq!(
-            mistral_limits(&no_reset, None, None, utc(2026, 12, 31, 23, 59)).unwrap(),
+            mistral_limits(&no_reset, utc(2026, 12, 31, 23, 59)).unwrap(),
             vec![
                 json!({"name": "Vibe", "used": 50.0, "resets": utc(2027, 1, 1, 0, 0), "value": "$5.00/$10", "window": 2678400}), // Dec 1st to Jan 1st
                 json!({"name": "API", "used": 25.0, "resets": utc(2026, 12, 31, 23, 0), "value": "$5.00/$20", "window": 2674800}), // Dec 1st to the offset reset
-                json!({"name": "Mistral plan", "used": 0, "resets": null, "value": "active", "ends": null, "extra": true}),
             ]
         );
         // currency null or budget 0: no money could be derived — unknown, never 0% used
@@ -3674,32 +3705,29 @@ mod tests {
             "api_budget": {"usage_percentage": 3.0, "initial_budget": 100.0, "currency": null}
         });
         assert_eq!(
-            mistral_limits(&unknown, Some("FREE"), None, now).unwrap()[..2],
+            mistral_limits(&unknown, now).unwrap(),
             vec![
                 json!({"name": "Vibe", "used": null, "resets": dec1, "value": "no budget", "window": 2592000}),
                 json!({"name": "API", "used": null, "resets": dec1, "value": "no budget", "window": 2592000}),
             ]
         );
-        // a null budget object is skipped; both null leaves just the plan line
-        assert_eq!(
-            mistral_limits(&json!({"vibe_budget": null, "api_budget": null}), None, None, now).unwrap(),
-            vec![json!({"name": "Mistral plan", "used": 0, "resets": null, "value": "active", "ends": null, "extra": true})]
-        );
+        // a null budget object is skipped; both null is an empty row ("no active plan" in the widget)
+        assert_eq!(mistral_limits(&json!({"vibe_budget": null, "api_budget": null}), now).unwrap(), Vec::<Value>::new());
         // a missing budget key is a changed page, not an empty row
-        assert_eq!(mistral_limits(&json!({}), None, None, now), Err(Err::Missing("vibe_budget".into())));
+        assert_eq!(mistral_limits(&json!({}), now), Err(Err::Missing("vibe_budget".into())));
         let no_api = json!({"vibe_budget": {"usage_percentage": 1.0, "initial_budget": 5.0, "currency": "EUR", "reset_at": "2026-12-01T00:00:00Z"}});
-        assert_eq!(mistral_limits(&no_api, None, None, now), Err(Err::Missing("api_budget".into())));
+        assert_eq!(mistral_limits(&no_api, now), Err(Err::Missing("api_budget".into())));
         // an unknown currency keeps its code
         let chf = json!({"vibe_budget": {"usage_percentage": 50.0, "initial_budget": 10.0, "currency": "CHF", "reset_at": "2026-12-01T00:00:00Z"}, "api_budget": null});
-        assert_eq!(mistral_limits(&chf, None, None, now).unwrap()[0]["value"], "CHF 5.00/CHF 10");
+        assert_eq!(mistral_limits(&chf, now).unwrap()[0]["value"], "CHF 5.00/CHF 10");
         assert_eq!(currency_symbol("JPY"), "¥");
         // both sides of the 1st 00:00 UTC boundary (mistral() passes a `now` read right after the
         // budget reply): just before midnight the fallback is the coming 1st (the no_reset case
         // above), at/after midnight it is the FOLLOWING 1st, so refill_passed (later now) keeps the
         // fresh measurement instead of zeroing it
         let jan1 = json!({"vibe_budget": {"usage_percentage": 10.0, "initial_budget": 100.0, "currency": "EUR"}, "api_budget": null});
-        assert_eq!(mistral_limits(&jan1, None, None, utc(2026, 12, 31, 23, 59)).unwrap()[0]["resets"], utc(2027, 1, 1, 0, 0));
-        assert_eq!(mistral_limits(&jan1, None, None, utc(2027, 1, 1, 0, 0)).unwrap()[0]["resets"], utc(2027, 2, 1, 0, 0));
+        assert_eq!(mistral_limits(&jan1, utc(2026, 12, 31, 23, 59)).unwrap()[0]["resets"], utc(2027, 1, 1, 0, 0));
+        assert_eq!(mistral_limits(&jan1, utc(2027, 1, 1, 0, 0)).unwrap()[0]["resets"], utc(2027, 2, 1, 0, 0));
     }
 
     #[test]

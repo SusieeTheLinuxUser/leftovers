@@ -8,10 +8,10 @@ A KDE Plasma 6 widget that shows how much of your AI coding plans you have left,
 |---|---|---|
 | Claude | `~/.claude/.credentials.json` | Session, Weekly, Weekly Opus/Sonnet, plus any extra window Claude reports (e.g. Weekly Fable during a model launch) |
 | Codex | `~/.codex/auth.json` (falls back to session logs) | Session, Weekly / Monthly |
-| Grok Build | `~/.grok/auth.json` | Weekly credits |
+| Grok Build | `~/.grok/auth.json`, or cursor-agent's login (`~/.config/cursor/auth.json`, `CURSOR_AUTH_TOKEN`) via the Cursor dashboard API when the grok login is stale | Weekly credits (the billing cycle), with reset countdown and pace marker |
 | Antigravity | T3 Code's Antigravity login (`~/.t3/userdata/providers/antigravity/`) | Gemini, Claude & GPT |
 | OpenRouter | opencode's saved key, or `OPENROUTER_API_KEY` | Credits left, key budget (in $) |
-| Mistral | Vibe's La Plateforme API key (env `MISTRAL_API_KEY`, `~/.vibe/.env`, or the OS keyring) | The two monthly money budgets of `GET /v1/billing/budget`: "Vibe" and "API" as % used with the € values, resetting on the 1st; the plan name comes from `/v1/billing/subscription`. Put a date like `2026-12-23` in `~/.config/leftovers/mistral_free_until` to show "free until Dec 23" |
+| Mistral | Vibe's La Plateforme API key (env `MISTRAL_API_KEY`, `~/.vibe/.env`, or the OS keyring) | The two monthly money budgets of `GET /v1/billing/budget`: "Vibe" and "API" as % used with the € values, resetting on the 1st |
 | OpenCode | opencode's saved login in its database (Go subscription; hidden if there isn't one) | 5h, Weekly, Monthly |
 | fx | `fx credits` (Vercel AI Gateway, needs `fx login`) | Credits left (in $) |
 | Kiro | kiro-cli's GitHub login (`~/.local/share/kiro-cli/`) | Credits, plus trial credits if any |
@@ -51,8 +51,6 @@ It has five more settings:
 - **Best pick** (default on): a line at the top of the card names the provider to spend right now, "use it or lose it" style — among providers with at least 10% left on their tightest limit, the one whose spare room runs out soonest wins (% left ÷ hours until the reset, highest first). Credits (no reset) score 0 and only win when nothing resetting qualifies; if nothing has 10% left, the lowest % used wins as before. The ranking excludes cached rows (a failed refresh, errored providers, Codex's session-log fallback) and single-model extra limits like Weekly Fable (the panel excludes those only for its own pick). The line shows when the room resets, e.g. "Best pick: Claude Uni · 84% left on Weekly · resets in 2d 3h"; with several accounts on one provider it says which one (e.g. "2/3", or the account's custom name).
 - **Pace marker** (default on): the thin line and the ↑/↓ hint described above, on the card's bars and the panel's bar. Off = just the plain bars.
 - **Background** (default system theme): pure black or a custom color instead; text switches light or dark to stay readable.
-
-Offers with an end date (today: Mistral's free period) count down "N days left", in orange for the last 7 days.
 
 ## Install
 
