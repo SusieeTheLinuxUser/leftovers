@@ -1180,14 +1180,9 @@ fn openrouter_limits(credits: &Value, info: &Value, now: f64) -> Result<Vec<Valu
         let used = limit - num(key(info, "limit_remaining")?)?; // what OpenRouter enforces, BYOK included when it counts
         let name = period.map_or("Key limit".to_string(), |p| format!("Key this {p}"));
         let resets = next_reset(period, now);
-        let mut bar = money_bar(&name, limit, used, format!("${used:.2}/${}", fmt_g(limit)), resets);
-        // only the monthly key limit is a calendar month; day/week lengths aren't reported
-        if period == Some("month") {
-            if let Some(w) = resets.and_then(|r| month_window(r, now)) {
-                bar["window"] = json!(w);
-            }
-        }
-        out.push(bar);
+        // no `window`: this is a spend cap on prepaid credits (pay-as-you-go money), not a plan
+        // allowance, so no pace marker — same as the "Credits" bar above
+        out.push(money_bar(&name, limit, used, format!("${used:.2}/${}", fmt_g(limit)), resets));
     }
     Ok(out)
 }
@@ -1590,14 +1585,14 @@ fn kiro(_: &str) -> Fetch {
         ),
         &[("Authorization", bearer.as_str())],
     )?;
-    Ok((String::new(), kiro_limits(&data)?, None))
+    Ok((String::new(), kiro_limits(&data, now())?, None))
 }
 
 fn kiro_dirs() -> Vec<String> {
     vec!["kiro".into()]
 }
 
-fn kiro_limits(data: &Value) -> Result<Vec<Value>, Err> {
+fn kiro_limits(data: &Value, now: f64) -> Result<Vec<Value>, Err> {
     let mut limits = vec![];
     let items = key(data, "usageBreakdownList")?.as_array().ok_or_else(|| Err::Missing("usageBreakdownList".into()))?;
     for item in items {
@@ -1605,7 +1600,14 @@ fn kiro_limits(data: &Value) -> Result<Vec<Value>, Err> {
         let limit = item.get("usageLimitWithPrecision").and_then(Value::as_f64).or_else(|| item.get("usageLimit").and_then(Value::as_f64));
         let (Some(used), Some(limit)) = (used, limit) else { continue };
         let name = item.get("displayNamePlural").and_then(Value::as_str).unwrap_or("Credits");
-        limits.push(money_bar(name, limit, used, format!("{}/{}", fmt_g(used), fmt_g(limit)), reset_secs(item.get("nextDateReset"))));
+        let resets = reset_secs(item.get("nextDateReset"));
+        let mut bar = money_bar(name, limit, used, format!("{}/{}", fmt_g(used), fmt_g(limit)), resets);
+        // the plan's credits reset at 00:00 UTC on the 1st (a calendar month, like Mistral's
+        // budgets): report the window so the bar gets a pace marker
+        if let Some(w) = resets.and_then(|r| month_window(r, now)) {
+            bar["window"] = json!(w);
+        }
+        limits.push(bar);
         if let Some(ft) = item.get("freeTrialInfo").filter(|f| f.is_object() && f.get("freeTrialStatus").and_then(Value::as_str) == Some("ACTIVE")) {
             let t_used = ft.get("currentUsageWithPrecision").and_then(Value::as_f64).or_else(|| ft.get("currentUsage").and_then(Value::as_f64));
             let t_limit = ft.get("usageLimitWithPrecision").and_then(Value::as_f64).or_else(|| ft.get("usageLimit").and_then(Value::as_f64));
@@ -2029,6 +2031,19 @@ fn row_cache_id(cache_key: &str) -> (Option<String>, bool) {
     }
 }
 
+/// The fixed reset-window lengths (seconds) the pace marker needs, by provider and limit name.
+/// Cache entries written before `window` was reported lack it, and the error path below shows
+/// them verbatim — backfill the static ones there, so a cached row keeps its marker until the
+/// next successful fetch rewrites the cache with the field.
+fn known_window(provider: &str, limit: &str) -> Option<i64> {
+    match (provider, limit) {
+        ("Claude", "Session") => Some(5 * 3600),
+        ("Claude", "Weekly" | "Weekly Opus" | "Weekly Sonnet") => Some(7 * 86400),
+        ("Grok Build", "Weekly") => Some(7 * 86400),
+        _ => None,
+    }
+}
+
 /// One account's printed row plus its cache update, from its fetch and the start-of-run cache.
 /// `None` = don't show the row at all (no login file). The update is `None` when the cache must be
 /// left alone: error rows (they only read it) and stale rows (see stale_limits).
@@ -2103,6 +2118,14 @@ fn row(
             provider.remove("id");
             if let Some(ls) = provider.get_mut("limits").and_then(Value::as_array_mut) {
                 clamp_used(ls);
+                // a cache entry from before `window` existed still gets the marker on its fixed windows
+                for l in ls.iter_mut() {
+                    if l.get("window").is_none() {
+                        if let Some(w) = known_window(name, &str_of(l.get("name"))) {
+                            l["window"] = json!(w);
+                        }
+                    }
+                }
             }
             provider.insert("error".into(), why(name, e).into());
             Some((Value::Object(provider), None))
@@ -2302,10 +2325,6 @@ mod tests {
         );
         no_window(fx_limits("[credits] balance=1\n[credits] used=1\n").unwrap(), "fx");
         no_window(
-            kiro_limits(&json!({"usageBreakdownList": [{"displayNamePlural": "Credits", "currentUsage": 1, "usageLimit": 2, "nextDateReset": 3}]})).unwrap(),
-            "kiro",
-        );
-        no_window(
             nous_limits(&json!({"usage_window": {"gauges": [{"id": "d", "used_bp": 100, "resets_at_ms": 1798761600000i64}]}, "subscription": {}})).unwrap(),
             "nous gauges",
         );
@@ -2314,12 +2333,28 @@ mod tests {
         no_window(grok_limits(&monthly).unwrap(), "grok monthly");
         monthly["currentPeriod"]["type"] = json!("USAGE_PERIOD_TYPE_WEEKLY");
         assert_eq!(grok_limits(&monthly).unwrap()[0]["window"], json!(604800));
-        // OpenRouter's daily/weekly key limits: only "this month" is a calendar month
+        // OpenRouter's key budget is a spend cap on prepaid credits (pay-as-you-go), not a plan
+        // allowance: no key limit (daily/weekly/monthly) gets a window, so no pace marker
         let credits = json!({"total_credits": 20, "total_usage": 4.9});
-        for p in ["daily", "weekly"] {
+        for p in ["daily", "weekly", "monthly"] {
             let info = json!({"limit": 20, "limit_reset": p, "limit_remaining": 18.5});
             no_window(openrouter_limits(&credits, &info, utc(2026, 11, 6, 18, 30)).unwrap(), &format!("openrouter {p}"));
         }
+        // Kiro's plan credits reset at 00:00 UTC on the 1st: a calendar-month window, like Mistral's
+        let kiro_now = utc(2026, 12, 9, 12, 0);
+        let kiro = kiro_limits(
+            &json!({"usageBreakdownList": [{"displayNamePlural": "Credits", "currentUsage": 1, "usageLimit": 2, "nextDateReset": 1798761600.0}]}),
+            kiro_now,
+        )
+        .unwrap();
+        assert_eq!(kiro[0]["window"], json!((utc(2027, 1, 1, 0, 0) - utc(2026, 12, 1, 0, 0)) as i64)); // Dec 1st to Jan 1st
+        // a reset that isn't a month boundary still measures from the 1st, like Mistral's
+        assert_eq!(
+            kiro_limits(&json!({"usageBreakdownList": [{"displayNamePlural": "Credits", "currentUsage": 1, "usageLimit": 2, "nextDateReset": utc(2026, 12, 20, 0, 0)}]}), kiro_now).unwrap()[0]["window"],
+            json!((utc(2026, 12, 20, 0, 0) - utc(2026, 12, 1, 0, 0)) as i64)
+        );
+        // no nextDateReset (e.g. the trial bar): no window
+        assert!(kiro_limits(&json!({"usageBreakdownList": [{"displayNamePlural": "Credits", "currentUsage": 1, "usageLimit": 2}]}), kiro_now).unwrap()[0].get("window").is_none());
         // Claude's extra `limits`-list windows: only the fixed Session/Weekly keys have a length
         let (limits, _) = claude_parse(
             &json!({"limits": [{"kind": "weekly_scoped", "group": "weekly", "percent": 5, "scope": {"model": {"display_name": "Fable"}}}]}),
@@ -2341,8 +2376,7 @@ mod tests {
             openrouter_limits(&credits, &info, now).unwrap(),
             vec![
                 json!({"name": "Credits", "used": 24.5, "resets": null, "value": "$15.10 left"}),
-                json!({"name": "Key this month", "used": 7.5, "resets": next_reset(Some("month"), now), "value": "$1.50/$20",
-                    "window": 2592000}), // Nov 1st to Dec 1st
+                json!({"name": "Key this month", "used": 7.5, "resets": next_reset(Some("month"), now), "value": "$1.50/$20"}), // no window: prepaid credits, not a plan allowance
             ]
         );
         info["include_byok_in_limit"] = json!(true);
@@ -2933,16 +2967,64 @@ mod tests {
     }
 
     #[test]
+    fn error_row_keeps_window_on_cached_limits() {
+        let now = utc(2026, 12, 9, 22, 0);
+        let err = Err(Err::Other("HTTP Error 429: Too Many Requests".into()));
+        // a cache entry written after `window` existed: the error row shows it verbatim
+        let mut cache = Map::new();
+        cache.insert(
+            "Claude:/h/.claude".to_string(),
+            json!({"account": "a@e", "limits": [
+                {"name": "Session", "used": 12.0, "resets": now + 16000.0, "window": 18000},
+                {"name": "Weekly", "used": 40.0, "resets": now + 200000.0, "window": 604800},
+            ]}),
+        );
+        let (provider, _) = row("Claude", "/h/.claude", &err, &cache, now).unwrap();
+        assert_eq!(provider["limits"][0]["window"], json!(18000));
+        assert_eq!(provider["limits"][1]["window"], json!(604800));
+        // a cache entry from BEFORE `window` was reported (e.g. Claude has been 429ing since):
+        // the fixed windows are static, so the error row backfills them and keeps the marker
+        let mut old = Map::new();
+        old.insert(
+            "Claude:/h/.claude".to_string(),
+            json!({"account": "a@e", "limits": [
+                {"name": "Session", "used": 1.0, "resets": now + 16000.0},
+                {"name": "Weekly", "used": 42.0, "resets": now + 200000.0},
+                {"name": "Weekly Opus", "used": 7.0, "resets": now + 300000.0},
+                {"name": "Weekly Fable", "used": 5.0, "resets": now + 300000.0, "extra": true}, // an extra window: no length known
+            ]}),
+        );
+        let (provider, _) = row("Claude", "/h/.claude", &err, &old, now).unwrap();
+        assert_eq!(provider["limits"][0]["window"], json!(18000));
+        assert_eq!(provider["limits"][1]["window"], json!(604800));
+        assert_eq!(provider["limits"][2]["window"], json!(604800));
+        assert!(provider["limits"][3].get("window").is_none(), "extra windows keep no length, like a live fetch");
+        // Grok Build's weekly bar gets its 7d window backfilled the same way
+        let mut grok = Map::new();
+        grok.insert("Grok Build:/h/.grok".to_string(), json!({"account": "", "limits": [{"name": "Weekly", "used": 21.0, "resets": now + 500000.0}]}));
+        let (provider, _) = row("Grok Build", "/h/.grok", &err, &grok, now).unwrap();
+        assert_eq!(provider["limits"][0]["window"], json!(604800));
+        // pay-as-you-go money never gets one: OpenRouter's key budget stays marker-less even cached
+        let mut or = Map::new();
+        or.insert("OpenRouter:openrouter".to_string(), json!({"account": "", "limits": [
+            {"name": "Credits", "used": 32.9, "resets": null, "value": "$13.42 left"},
+            {"name": "Key this month", "used": 3.5, "resets": utc(2027, 1, 1, 0, 0), "value": "$0.70/$20"},
+        ]}));
+        let (provider, _) = row("OpenRouter", "openrouter", &err, &or, now).unwrap();
+        assert!(provider["limits"].as_array().unwrap().iter().all(|l| l.get("window").is_none()));
+    }
+
+    #[test]
     fn empty_but_present_replies_are_format_changes_not_no_plan() {
         // Kiro: a null/non-array list, or a non-empty one without any numbers, errors instead of
         // returning [] ("no active plan" would wipe the cache); an empty list is a real no-plan
-        assert_eq!(kiro_limits(&json!({"usageBreakdownList": null})), Err(Err::Missing("usageBreakdownList".into())));
-        assert_eq!(kiro_limits(&json!({"usageBreakdownList": {}})), Err(Err::Missing("usageBreakdownList".into())));
+        assert_eq!(kiro_limits(&json!({"usageBreakdownList": null}), 0.0), Err(Err::Missing("usageBreakdownList".into())));
+        assert_eq!(kiro_limits(&json!({"usageBreakdownList": {}}), 0.0), Err(Err::Missing("usageBreakdownList".into())));
         assert_eq!(
-            kiro_limits(&json!({"usageBreakdownList": [{"displayNamePlural": "Credits"}]})),
+            kiro_limits(&json!({"usageBreakdownList": [{"displayNamePlural": "Credits"}]}), 0.0),
             Err(Err::Missing("usage numbers in usageBreakdownList".into()))
         );
-        assert_eq!(kiro_limits(&json!({"usageBreakdownList": []})).unwrap(), Vec::<Value>::new());
+        assert_eq!(kiro_limits(&json!({"usageBreakdownList": []}), 0.0).unwrap(), Vec::<Value>::new());
         // Nous: gauges present but none with a numeric used_bp
         assert_eq!(
             nous_limits(&json!({"usage_window": {"gauges": [{"id": "bad", "label": "Bad"}]}, "subscription": {}})),
@@ -3355,7 +3437,8 @@ mod tests {
         let (provider, update) =
             row("Claude", "/h/.claude", &Err(Err::Other("HTTP Error 429: Too Many Requests".into())), &cache, 0.0).unwrap();
         assert_eq!(provider["error"], "HTTP Error 429: Too Many Requests");
-        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 10, "resets": null}]));
+        // the cached entry predates `window`: the fixed weekly window is backfilled, so the marker survives
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 10, "resets": null, "window": 604800}]));
         assert!(update.is_none());
         // no cache entry: the default empty row, still nothing written
         let (provider, update) = row("Claude", "/h/.claude", &Err(Err::Other("boom".into())), &Map::new(), 0.0).unwrap();
@@ -3428,26 +3511,29 @@ mod tests {
 
     #[test]
     fn kiro_usage_limits() {
+        let now = utc(2026, 12, 9, 12, 0);
+        // Dec 1st to Jan 1st: the calendar month containing `now`, up to the reset
+        let window = json!((utc(2027, 1, 1, 0, 0) - utc(2026, 12, 1, 0, 0)) as i64);
         let base = json!({"usageBreakdownList": [{"displayNamePlural": "Credits", "currentUsage": 0, "currentUsageWithPrecision": 12.5,
             "usageLimit": 50, "usageLimitWithPrecision": 50.0, "nextDateReset": 1.7987616E+9, "freeTrialInfo": null}]});
         assert_eq!(
-            kiro_limits(&base).unwrap(),
-            vec![json!({"name": "Credits", "used": 25.0, "resets": 1798761600.0, "value": "12.5/50"})]
+            kiro_limits(&base, now).unwrap(),
+            vec![json!({"name": "Credits", "used": 25.0, "resets": 1798761600.0, "value": "12.5/50", "window": window})]
         );
         let mut trial = base.clone();
         trial["usageBreakdownList"][0]["freeTrialInfo"] =
             json!({"freeTrialStatus": "ACTIVE", "currentUsageWithPrecision": 1.0, "usageLimitWithPrecision": 500.0, "freeTrialExpiry": 1.7990000E+9});
         assert_eq!(
-            kiro_limits(&trial).unwrap(),
+            kiro_limits(&trial, now).unwrap(),
             vec![
-                json!({"name": "Credits", "used": 25.0, "resets": 1798761600.0, "value": "12.5/50"}),
-                json!({"name": "Trial credits", "used": 0.2, "resets": null, "value": "1/500"}),
+                json!({"name": "Credits", "used": 25.0, "resets": 1798761600.0, "value": "12.5/50", "window": window}),
+                json!({"name": "Trial credits", "used": 0.2, "resets": null, "value": "1/500"}), // expiry isn't a reset: no window
             ]
         );
         trial["usageBreakdownList"][0]["freeTrialInfo"]["freeTrialStatus"] = json!("EXPIRED");
-        assert_eq!(kiro_limits(&trial).unwrap().len(), 1);
-        assert_eq!(kiro_limits(&json!({})), Err(Err::Missing("usageBreakdownList".into())));
-        assert_eq!(kiro_limits(&json!({"usageBreakdownList": []})).unwrap(), Vec::<Value>::new());
+        assert_eq!(kiro_limits(&trial, now).unwrap().len(), 1);
+        assert_eq!(kiro_limits(&json!({}), now), Err(Err::Missing("usageBreakdownList".into())));
+        assert_eq!(kiro_limits(&json!({"usageBreakdownList": []}), now).unwrap(), Vec::<Value>::new());
     }
 
     #[test]
