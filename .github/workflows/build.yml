@@ -7,14 +7,22 @@ on:
     tags: ["v*"]
   pull_request:
 permissions:
-  contents: write
+  contents: read  # only the release job below publishes, with its own write token
 jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
         with:
-          persist-credentials: false  # the release step passes its own GH_TOKEN
+          persist-credentials: false  # the release job passes its own GH_TOKEN
+      # On a v* tag the tag and the store version must agree: the asset name and the store
+      # listing come from metadata.json, the release name from the tag.
+      - name: Version check
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version=$(jq -r .KPlugin.Version package/metadata.json)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME but package/metadata.json says $version"; exit 1; }
       - run: sudo apt-get install -y musl-tools
       - run: rustup target add x86_64-unknown-linux-musl && rustup component add clippy
       - run: cargo clippy --all-targets -- -D warnings
@@ -33,8 +41,21 @@ jobs:
         with:
           name: plasmoid
           path: ${{ env.PLASMOID }}
-      - if: startsWith(github.ref, 'refs/tags/v')
-        run: gh release create "$GITHUB_REF_NAME" "$PLASMOID" --generate-notes
+  # The v* release: only this job gets a write token (top-level is contents: read).
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # this job passes its own GH_TOKEN
+      - uses: actions/download-artifact@v7
+        with:
+          name: plasmoid
+      - run: gh release create "$GITHUB_REF_NAME" leftovers-*.plasmoid --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
   # The only Windows machine the project has: clippy, tests, a release build, and an empty-profile run.

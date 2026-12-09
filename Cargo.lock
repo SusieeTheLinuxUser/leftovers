@@ -1175,6 +1175,7 @@ name = "leftovers-tray"
 version = "0.1.0-alpha.1"
 dependencies = [
  "eframe",
+ "egui",
  "leftovers",
  "serde_json",
  "sha2",

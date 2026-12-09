@@ -7,12 +7,11 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime};
 use serde_json::{json, Map, Value};
-use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, io};
 
@@ -366,18 +365,23 @@ fn stop_child(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-/// Linux O_NONBLOCK. A blocking read can't notice the 10 s cap while a grandchild holds the pipe.
+/// O_NONBLOCK via fcntl. A blocking read can't notice the 10 s cap while a grandchild holds the pipe.
 #[cfg(unix)]
 fn set_nonblocking(fd: i32) -> bool {
+    // C-variadic: declared non-variadic it is UB on Apple arm64, and O_NONBLOCK is 0x4 there,
+    // not Linux's 0o4000, so the flag differs per OS too.
     unsafe extern "C" {
-        fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     }
     const F_GETFL: i32 = 3;
     const F_SETFL: i32 = 4;
+    #[cfg(target_os = "linux")]
     const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(not(target_os = "linux"))]
+    const O_NONBLOCK: i32 = 0x4; // macOS/BSD
     unsafe {
         let flags = fcntl(fd, F_GETFL, 0);
-        flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0
+        flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK, 0) >= 0
     }
 }
 
@@ -494,13 +498,18 @@ fn cmd_run(prog: &str, args: &[&str], limit: Duration) -> Result<(String, bool),
     };
     // stdout is closed; the process itself still gets the rest of the cap to exit
     let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None if Instant::now() >= deadline => {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
                 stop(&mut child);
                 return other(format!("{prog} timed out"));
             }
-            None => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            // a wait error must not return with the child (and its tree) still running
+            Err(e) => {
+                stop(&mut child);
+                return Err(e.into());
+            }
         }
     };
     let out = String::from_utf8(out).map_err(|e| Err::Other(e.to_string()))?;
@@ -584,7 +593,7 @@ fn claude_parse(data: &Value, now: f64) -> Result<(Vec<Value>, i64), Err> {
         if eligible
             && g.get("usable_now").is_some_and(truthy)
             && !g.get("paused").is_some_and(truthy)
-            && ts(g.get("ends_at"))?.filter(|t| *t != 0.0).unwrap_or(1e12) > now
+            && ts(g.get("ends_at")).ok().flatten().filter(|t| *t != 0.0).unwrap_or(1e12) > now
         {
             // saturate: a resets_left at the i64 bounds must not overflow the count
             tickets = tickets.saturating_add(g.get("resets_left").map_or(0, to_i64));
@@ -648,7 +657,12 @@ fn codex(d: &str) -> Fetch {
     let Some(tokens) = auth.get("tokens").filter(|t| truthy(t)) else {
         return Err(Err::NotFound);
     };
-    let email = str_of(jwt(text(key(tokens, "id_token")?)?)?.get("email"));
+    // The email is only the row's label: an odd or missing id_token must not lose the account
+    // (and with it the live fetch and the session-log fallback), so default it to "". The cache
+    // identity is the tokens' account_id instead, captured from this snapshot (not re-read
+    // later), so a blank label can't lose this account's cached limits.
+    note_cache_id("Codex", d, str_of(tokens.get("account_id")));
+    let email = key(tokens, "id_token").and_then(text).and_then(jwt).map_or_else(|_| String::new(), |j| str_of(j.get("email")));
     match codex_live(tokens) {
         Ok((limits, tickets)) => Ok((email, limits, Some(tickets))),
         // Expired login or API hiccup: the newest local session log still has the numbers from your last run.
@@ -773,14 +787,7 @@ fn codex_log_line(line: &str) -> Result<Option<Vec<Value>>, Err> {
 fn grok(d: &str) -> Fetch {
     // One entry per login; the most recently refreshed one is the account grok is using.
     let file = read_json(&format!("{d}/auth.json"))?;
-    let mut best: Option<&Value> = None;
-    for a in file.as_object().into_iter().flat_map(Map::values) {
-        let expires = key(a, "expires_at")?;
-        if best.is_none_or(|b| cmp_json(expires, &b["expires_at"]) == Ordering::Greater) {
-            best = Some(a);
-        }
-    }
-    let Some(auth) = best else { return other("max() arg is an empty sequence") };
+    let Some(auth) = grok_active(&file)? else { return other("max() arg is an empty sequence") };
     let Some(expires) = ts(Some(&auth["expires_at"]))? else {
         return other("'<' not supported between instances of 'NoneType' and 'float'");
     };
@@ -790,10 +797,27 @@ fn grok(d: &str) -> Fetch {
     Ok((str_of(auth.get("email")), grok_limits(key(&data, "config")?)?, None))
 }
 
-fn cmp_json(a: &Value, b: &Value) -> Ordering {
-    match (a, b) {
-        (Value::String(a), Value::String(b)) => a.cmp(b),
-        _ => a.as_f64().partial_cmp(&b.as_f64()).unwrap_or(Ordering::Equal),
+/// The login grok is using: the entry with the latest expiry. Compared as instants, not text —
+/// string-compare gets mixed offsets wrong ("…T18:59:33.334+00:00" < "…T18:59:33Z" as strings).
+fn grok_active(file: &Value) -> Result<Option<&Value>, Err> {
+    let mut best: Option<(&Value, Option<f64>)> = None;
+    for a in file.as_object().into_iter().flat_map(Map::values) {
+        let t = when(key(a, "expires_at")?);
+        // an unreadable expiry sorts lowest: it must not win over one that parses
+        if best.as_ref().is_none_or(|(_, bt)| t > *bt) {
+            best = Some((a, t));
+        }
+    }
+    Ok(best.map(|(a, _)| a))
+}
+
+/// An auth.json `expires_at` as epoch seconds: an ISO string parsed properly, a number taken as-is.
+/// None when it is neither.
+fn when(v: &Value) -> Option<f64> {
+    match v {
+        Value::String(s) => ts_str(s).ok(),
+        Value::Number(n) => n.as_f64(),
+        _ => None,
     }
 }
 
@@ -1470,6 +1494,11 @@ fn opencode_limits(data: &Value) -> Result<Vec<Value>, Err> {
             limits.push(json!({"name": name, "used": used, "resets": reset_secs(w.get("resetsAt"))}));
         }
     }
+    // `{"usage": {}}` (no window keys at all) is a changed reply, not "no plan": error so the loop
+    // tries the next login and the cache is kept — an Ok with [] would say "no active plan" and wipe it.
+    if limits.is_empty() {
+        return Err(Err::Missing("usage windows".into()));
+    }
     Ok(limits)
 }
 
@@ -1570,7 +1599,8 @@ fn kiro_dirs() -> Vec<String> {
 
 fn kiro_limits(data: &Value) -> Result<Vec<Value>, Err> {
     let mut limits = vec![];
-    for item in key(data, "usageBreakdownList")?.as_array().into_iter().flatten() {
+    let items = key(data, "usageBreakdownList")?.as_array().ok_or_else(|| Err::Missing("usageBreakdownList".into()))?;
+    for item in items {
         let used = item.get("currentUsageWithPrecision").and_then(Value::as_f64).or_else(|| item.get("currentUsage").and_then(Value::as_f64));
         let limit = item.get("usageLimitWithPrecision").and_then(Value::as_f64).or_else(|| item.get("usageLimit").and_then(Value::as_f64));
         let (Some(used), Some(limit)) = (used, limit) else { continue };
@@ -1583,6 +1613,11 @@ fn kiro_limits(data: &Value) -> Result<Vec<Value>, Err> {
                 limits.push(money_bar("Trial credits", tl, tu, format!("{}/{}", fmt_g(tu), fmt_g(tl)), None)); // expiry isn't a reset: Bar would show an expired trial as refilled
             }
         }
+    }
+    // A non-empty list whose items carry no usage numbers is a changed format, not "no plan":
+    // error so the cache is kept — an Ok with [] would say "no active plan" and wipe it.
+    if !items.is_empty() && limits.is_empty() {
+        return Err(Err::Missing("usage numbers in usageBreakdownList".into()));
     }
     Ok(limits)
 }
@@ -1616,6 +1651,11 @@ fn nous_limits(data: &Value) -> Result<Vec<Value>, Err> {
                 bar["extra"] = json!(true); // only top-tier models stop at this one: others stay usable
             }
             limits.push(bar);
+        }
+        // Gauges present but none with a numeric used_bp is a changed format, not "no plan":
+        // error so the cache is kept — an Ok with [] would say "no active plan" and wipe it.
+        if limits.is_empty() {
+            return Err(Err::Missing("gauges with used_bp".into()));
         }
         return Ok(limits);
     }
@@ -1821,7 +1861,13 @@ fn cache_merge(path: &str, updates: &Map<String, Value>) {
         let mut v = v.clone();
         // An update with no `tickets` (Codex session-log fallback) keeps the newest stored count,
         // but only the same account's: another login may have been saved under this dir since.
-        let stored = cache.get(k).filter(|c| c.get("account") == v.get("account")).and_then(|c| c.get("tickets"));
+        let stored = cache
+            .get(k)
+            .filter(|c| {
+                let (id, id_expected) = row_cache_id(k);
+                same_account(c, v.get("account"), id.as_deref(), id_expected)
+            })
+            .and_then(|c| c.get("tickets"));
         if let (Some(o), Some(t)) = (v.as_object_mut(), stored) {
             o.entry("tickets").or_insert_with(|| t.clone());
         }
@@ -1846,13 +1892,35 @@ fn cache_write(path: &str, cache: &Map<String, Value>) -> io::Result<()> {
     // 0600: it holds account emails. (Windows: the profile dir is already private to the user.)
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    opts.open(&tmp)?
-        .write_all(serde_json::to_string(cache)?.as_bytes())?;
-    // Windows: an antivirus or indexer holding the cache can fail the rename. Don't leave the temp
-    // file behind (each tray run has its own pid, so they would pile up in ~/.cache).
-    fs::rename(&tmp, path).inspect_err(|_| {
+    // Any error in this block — not only the rename (an antivirus or indexer holding the cache on
+    // Windows, a full disk mid-write) — must not leave the temp file behind: it holds account
+    // emails, and each tray run has its own pid, so they would pile up in ~/.cache.
+    let res = (|| {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(serde_json::to_string(cache)?.as_bytes())?;
+        f.sync_all()?; // the rename must not publish a not-yet-flushed file
+        fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
         let _ = fs::remove_file(&tmp);
-    })
+    }
+    res
+}
+
+/// Clamp a numeric `used` to 0..100 once, where the rows are built: a provider sending 120 or -5
+/// (a fraction over 1, spent over total) must not draw a bar wider than its track or a negative
+/// remaining. A null `used` (no measurement) stays null.
+fn clamp_used(limits: &mut [Value]) {
+    for l in limits.iter_mut() {
+        if let Some(o) = l.as_object_mut() {
+            if let Some(u) = o.get("used").and_then(Value::as_f64) {
+                let c = u.clamp(0.0, 100.0);
+                if c != u {
+                    o.insert("used".into(), json!(c));
+                }
+            }
+        }
+    }
 }
 
 /// Printed JSON only: a limit with a numeric `used` whose reset has passed reads as refilled (used 0),
@@ -1915,6 +1983,52 @@ fn stale_limits(cache_entry: Option<&Value>, log_limits: Vec<Value>) -> Vec<Valu
         .unwrap_or(log_limits)
 }
 
+/// The same account's cache entry. When the row has a verifiable id (Codex's `account_id`, which a
+/// malformed `id_token` can't blank), match on it; older entries without an `id` fall back to the
+/// label — but an empty label proves nothing, so it matches nothing.
+/// `id_expected` says the provider captures an identity (Codex), so a blank label is unverifiable
+/// and must match nothing; providers with no identity mechanism have a legitimately blank label
+/// and keep matching blank-label entries. Entries without an `id` (older cache) fall back to the
+/// label whenever it is nonempty.
+fn same_account(c: &Value, account: Option<&Value>, id: Option<&str>, id_expected: bool) -> bool {
+    let label_ok = matches!(account, Some(a) if a.is_string() && !a.as_str().unwrap_or("").is_empty());
+    match id.filter(|i| !i.is_empty()) {
+        Some(id) => match c.get("id").and_then(Value::as_str) {
+            Some(cid) => cid == id,
+            None => label_ok && c.get("account") == account,
+        },
+        None => (label_ok || !id_expected) && c.get("account") == account,
+    }
+}
+
+/// The verifiable cache identity each fetch captured from the login file it read, keyed by
+/// "Provider:dir" (see `note_cache_id`). row() looks these up after the fetches instead of
+/// re-reading the files, so a login swapped mid-run can't attach another account's id to this
+/// row's numbers. Cache-only — never printed in the provider row.
+static CACHE_IDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn cache_ids() -> &'static Mutex<HashMap<String, String>> {
+    CACHE_IDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record the id a fetch captured from its own login-file snapshot (Codex's `account_id`, the id
+/// the usage API is called with). The key is inserted even for a blank id: its presence marks the
+/// provider as one that captures an identity, so a blank label is treated as unverifiable.
+/// Cleared at the start of every report() run.
+fn note_cache_id(name: &str, d: &str, id: String) {
+    if let Ok(mut m) = cache_ids().lock() {
+        m.insert(format!("{name}:{d}"), id);
+    }
+}
+
+/// This run's captured identity for a row, plus whether the provider captures one at all.
+fn row_cache_id(cache_key: &str) -> (Option<String>, bool) {
+    match cache_ids().lock() {
+        Ok(m) => (m.get(cache_key).cloned(), m.contains_key(cache_key)),
+        Err(_) => (None, false),
+    }
+}
+
 /// One account's printed row plus its cache update, from its fetch and the start-of-run cache.
 /// `None` = don't show the row at all (no login file). The update is `None` when the cache must be
 /// left alone: error rows (they only read it) and stale rows (see stale_limits).
@@ -1932,16 +2046,19 @@ fn row(
         Ok((account, limits, tickets)) => {
             let stale = row_is_stale(name, tickets);
             let fallback_tickets = tickets.is_none();
+            let (id, id_expected) = row_cache_id(&cache_key);
+            let account_v = Value::String(account.clone());
             // The same account's cache entry, if any (another login may have been saved under this dir since).
             let cached = cache
                 .get(&cache_key)
-                .filter(|c| c.get("account").and_then(Value::as_str) == Some(account.as_str()));
+                .filter(|c| same_account(c, Some(&account_v), id.as_deref(), id_expected));
             // The Codex session-log fallback has no count: keep the last one rather than hide it.
             let tickets = match tickets {
                 Some(t) => json!(t),
                 None => cached.and_then(|c| c.get("tickets")).cloned().unwrap_or(json!(0)),
             };
-            let limits = if stale { stale_limits(cached, limits.clone()) } else { limits.clone() };
+            let mut limits = if stale { stale_limits(cached, limits.clone()) } else { limits.clone() };
+            clamp_used(&mut limits); // a numeric used outside 0..100 must not overflow the bar
             let no_plan = limits.is_empty();
             let entry = json!({"account": account, "limits": limits, "tickets": tickets});
             provider.extend(entry.as_object().cloned().unwrap_or_default());
@@ -1959,6 +2076,10 @@ fn row(
                 None
             } else {
                 let mut update = entry.clone();
+                if let Some(id) = id.as_deref().filter(|i| !i.is_empty()) {
+                    // Verifiable identity, stored in the cache only — the provider row above never carries it.
+                    update["id"] = json!(id);
+                }
                 if fallback_tickets {
                     // Let cache_merge keep the count another widget wrote since startup.
                     if let Some(o) = update.as_object_mut() {
@@ -1978,6 +2099,11 @@ fn row(
             provider.extend(last.unwrap_or_else(|| {
                 json!({"account": "", "limits": []}).as_object().cloned().unwrap_or_default()
             }));
+            // The cache-only identity must never reach the widget/tray output (error rows included).
+            provider.remove("id");
+            if let Some(ls) = provider.get_mut("limits").and_then(Value::as_array_mut) {
+                clamp_used(ls);
+            }
             provider.insert("error".into(), why(name, e).into());
             Some((Value::Object(provider), None))
         }
@@ -1991,6 +2117,10 @@ pub fn report(skip: &HashSet<String>) -> Value {
     let cache_path = format!("{}/.cache/leftovers.json", home());
     let mut cache = cache_read(&cache_path);
     migrate_cache(&mut cache);
+    // This run's fetches repopulate the captured cache identities (note_cache_id).
+    if let Ok(mut m) = cache_ids().lock() {
+        m.clear();
+    }
     let mut result = vec![];
     let mut updates = Map::new();
     let mut tasks: Vec<Task> = vec![];
@@ -2748,13 +2878,116 @@ mod tests {
     }
 
     #[test]
-    fn cmp_json_ordering() {
-        assert_eq!(cmp_json(&json!("b"), &json!("a")), Ordering::Greater);
-        assert_eq!(cmp_json(&json!(2), &json!(10)), Ordering::Less);
-        // mixed types can't happen inside one auth.json; non-numbers just sort before numbers
-        assert_eq!(cmp_json(&json!("5"), &json!(5)), Ordering::Less);
-        assert_eq!(cmp_json(&json!(5), &json!("5")), Ordering::Greater);
-        assert_eq!(cmp_json(&json!(null), &json!(null)), Ordering::Equal);
+    fn when_compares_instants_not_text() {
+        // mixed offsets compared as text get it wrong ('.' < 'Z'); parsed, they are instants
+        assert!(when(&json!("2026-11-14T18:59:33.334+00:00")) > when(&json!("2026-11-14T18:59:33Z")));
+        assert_eq!(when(&json!("2026-11-14T18:59:33.334+00:00")), Some(t("2026-11-14T18:59:33.334Z")));
+        assert_eq!(when(&json!("2026-11-14T20:59:33.334+02:00")), when(&json!("2026-11-14T18:59:33.334Z")));
+        assert_eq!(when(&json!(1798000000)), Some(1798000000.0));
+        assert_eq!(when(&json!(null)), None);
+        assert_eq!(when(&json!("garbage")), None);
+    }
+
+    #[test]
+    fn grok_active_picks_the_latest_login_by_instant() {
+        // string-compare would rank the ".334+00:00" entry below the "Z" one; parsed, the +02:00
+        // entry is the same instant as the .334Z one, so a genuinely later one must win
+        let file = json!({
+            "old": {"expires_at": "2026-11-14T18:59:33Z", "key": {"token": "k1"}, "email": "a@x"},
+            "newer": {"expires_at": "2026-11-14T18:59:33.334+00:00", "key": {"token": "k2"}, "email": "b@x"},
+            "newest": {"expires_at": "2026-11-14T21:00:00+02:00", "key": {"token": "k3"}, "email": "c@x"},
+            "broken": {"expires_at": 12345, "key": {"token": "k4"}},
+        });
+        assert_eq!(grok_active(&file).unwrap().unwrap()["email"], json!("c@x"));
+        // equal instants in different offsets: the first one wins (no strict >)
+        let tie = json!({
+            "a": {"expires_at": "2026-11-14T20:59:33.334+02:00", "email": "a@x"},
+            "b": {"expires_at": "2026-11-14T18:59:33.334Z", "email": "b@x"},
+        });
+        assert_eq!(grok_active(&tie).unwrap().unwrap()["email"], json!("a@x"));
+        // an unreadable expiry never wins over one that parses
+        let file2 = json!({"a": {"expires_at": "garbage"}, "b": {"expires_at": "2026-11-14T18:59:33Z"}});
+        assert_eq!(grok_active(&file2).unwrap().unwrap()["expires_at"], json!("2026-11-14T18:59:33Z"));
+        assert_eq!(grok_active(&json!({})).unwrap(), None);
+        assert_eq!(grok_active(&json!({"a": {}})), Err(Err::Missing("expires_at".into())));
+    }
+
+    #[test]
+    fn used_is_clamped_to_0_100() {
+        let now = 0.0;
+        let row_of = |used: Value| row("fx", "/h/.fx", &Ok((String::new(), vec![json!({"name": "X", "used": used, "resets": null})], None)), &Map::new(), now).unwrap();
+        // over 100 (a fraction over 1, spent over total) clamps to 100, in the row and the cache update
+        let (provider, update) = row_of(json!(150.0));
+        assert_eq!(provider["limits"][0]["used"], json!(100.0));
+        assert_eq!(update.unwrap()["limits"][0]["used"], json!(100.0));
+        // negative clamps to 0
+        assert_eq!(row_of(json!(-5.0)).0["limits"][0]["used"], json!(0.0));
+        // null stays null (no measurement)
+        assert_eq!(row_of(json!(null)).0["limits"][0]["used"], Value::Null);
+        // the cached limits an error row shows are clamped too
+        let mut cache = Map::new();
+        cache.insert("fx:/h/.fx".to_string(), json!({"account": "", "limits": [{"name": "X", "used": 250.0, "resets": null}]}));
+        let (provider, update) = row("fx", "/h/.fx", &Err(Err::Other("HTTP Error 429: Too Many Requests".into())), &cache, now).unwrap();
+        assert_eq!(provider["limits"][0]["used"], json!(100.0));
+        assert!(update.is_none());
+    }
+
+    #[test]
+    fn empty_but_present_replies_are_format_changes_not_no_plan() {
+        // Kiro: a null/non-array list, or a non-empty one without any numbers, errors instead of
+        // returning [] ("no active plan" would wipe the cache); an empty list is a real no-plan
+        assert_eq!(kiro_limits(&json!({"usageBreakdownList": null})), Err(Err::Missing("usageBreakdownList".into())));
+        assert_eq!(kiro_limits(&json!({"usageBreakdownList": {}})), Err(Err::Missing("usageBreakdownList".into())));
+        assert_eq!(
+            kiro_limits(&json!({"usageBreakdownList": [{"displayNamePlural": "Credits"}]})),
+            Err(Err::Missing("usage numbers in usageBreakdownList".into()))
+        );
+        assert_eq!(kiro_limits(&json!({"usageBreakdownList": []})).unwrap(), Vec::<Value>::new());
+        // Nous: gauges present but none with a numeric used_bp
+        assert_eq!(
+            nous_limits(&json!({"usage_window": {"gauges": [{"id": "bad", "label": "Bad"}]}, "subscription": {}})),
+            Err(Err::Missing("gauges with used_bp".into()))
+        );
+        // OpenCode: {"usage": {}} has no window keys
+        assert_eq!(opencode_limits(&json!({"usage": {}})), Err(Err::Missing("usage windows".into())));
+    }
+
+    #[test]
+    fn one_bad_optional_field_does_not_fail_the_provider() {
+        // Claude: a numeric `ends_at` in one grant must not fail the whole parse
+        let now = utc(2026, 11, 10, 0, 0);
+        let data = json!({"cedar_ember": {"eligible": true, "grants": [
+            {"usable_now": true, "resets_left": 2, "ends_at": 1798761600},
+            {"usable_now": true, "resets_left": 3, "ends_at": "2026-12-01T00:00:00Z"}
+        ]}});
+        assert_eq!(claude_parse(&data, now).unwrap().1, 5); // both grants count now
+        // Codex: an odd id_token loses only the email label, not the live fetch or the log fallback
+        let d = tmp("codex-odd-id");
+        let p = d.to_str().unwrap();
+        fs::write(d.join("auth.json"), r#"{"tokens": {"id_token": "not-a-jwt"}}"#).unwrap();
+        fs::create_dir_all(d.join("sessions/2026/11/08")).unwrap();
+        fs::write(
+            d.join("sessions/2026/11/08/rollout-a.jsonl"),
+            r#"{"payload":{"rate_limits":{"primary":{"window_minutes":43200,"used_percent":20,"resets_at":1794000000}}}}"#,
+        )
+        .unwrap();
+        let (account, limits, tickets) = super::codex(p).unwrap();
+        assert_eq!(account, ""); // no email, but the fallback still ran
+        assert_eq!(limits, vec![json!({"name": "Monthly", "used": 20, "resets": 1794000000, "window": 2592000})]);
+        assert_eq!(tickets, None);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cache_write_error_leaves_no_temp_file() {
+        // the temp path occupied (here: by a directory) makes the open fail: the error is returned
+        // and the cleanup runs on every error path, not just a failed rename
+        let d = tmp("cachewrite2");
+        let path = d.join("leftovers.json");
+        let path = path.to_str().unwrap();
+        fs::create_dir_all(d.join(format!("leftovers.json.{}", std::process::id()))).unwrap();
+        assert!(cache_write(path, &Map::new()).is_err());
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -3033,6 +3266,83 @@ mod tests {
         let update = update.unwrap();
         assert_eq!(update["fetched"], json!(now));
         assert!(update.get("tickets").is_none());
+    }
+
+    #[test]
+    fn codex_cache_identity_survives_malformed_id_token() {
+        // A malformed id_token blanks the email label, but tokens.account_id still identifies the
+        // account: the stale fallback row shows the same account's cached live limits, and the
+        // cache identity is never printed in the provider row.
+        let now = utc(2026, 12, 10, 0, 0);
+        let d = tmp("codex-id");
+        let p = d.to_str().unwrap();
+        // what codex() captures from its auth.json snapshot: the account_id, keyed by Provider:dir
+        let auth = |id: &str| note_cache_id("Codex", p, id.into());
+        let log = vec![json!({"name": "Weekly", "used": 40, "resets": null})];
+        let mut cache = Map::new();
+        cache.insert(
+            format!("Codex:{p}"),
+            json!({"account": "a@e", "id": "acc-1", "fetched": now - 300.0,
+                   "limits": [{"name": "Weekly", "used": 97, "resets": null}], "tickets": 2}),
+        );
+        auth("acc-1");
+        let (provider, update) = row("Codex", p, &Ok((String::new(), log.clone(), None)), &cache, now).unwrap();
+        assert_eq!(provider["stale"], json!(true));
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 97, "resets": null}])); // cached live numbers
+        assert_eq!(provider["tickets"], json!(2));
+        assert!(update.is_none());
+        assert!(provider.get("id").is_none(), "the identity is cache-only, never in the provider row");
+        // a different account_id under the same dir is not the same account
+        auth("acc-2");
+        let (provider, update) = row("Codex", p, &Ok((String::new(), log.clone(), None)), &cache, now).unwrap();
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        assert_eq!(provider["tickets"], json!(0));
+        assert!(update.is_none());
+        // a live fetch with a blank label still updates the cache, storing the id
+        auth("acc-1");
+        let (provider, update) = row("Codex", p, &Ok((String::new(), log.clone(), Some(5))), &cache, now).unwrap();
+        assert!(provider.get("stale").is_none());
+        assert!(provider.get("id").is_none());
+        let update = update.unwrap();
+        assert_eq!(update["id"], json!("acc-1"));
+        assert_eq!(update["account"], json!(""));
+        assert_eq!(update["fetched"], json!(now));
+        assert_eq!(update["tickets"], json!(5));
+        // a legacy entry without `id` still matches by label when the label is present…
+        let mut legacy = Map::new();
+        legacy.insert(format!("Codex:{p}"), json!({"account": "a@e", "fetched": now, "limits": [{"name": "Weekly", "used": 80, "resets": null}]}));
+        let (provider, _) = row("Codex", p, &Ok(("a@e".into(), log.clone(), None)), &legacy, now).unwrap();
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 80, "resets": null}]));
+        // …but a blank label against a legacy entry cannot be verified: the log's own numbers show
+        let (provider, _) = row("Codex", p, &Ok((String::new(), log.clone(), None)), &legacy, now).unwrap();
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        // no account_id captured (blank id) and a blank label: a blank-label cache entry (possibly
+        // another account's) must NOT match — the log's own numbers and zero tickets show
+        auth("");
+        let mut blank = Map::new();
+        blank.insert(format!("Codex:{p}"), json!({"account": "", "fetched": now, "limits": [{"name": "Weekly", "used": 5, "resets": null}], "tickets": 9}));
+        let (provider, update) = row("Codex", p, &Ok((String::new(), log.clone(), None)), &blank, now).unwrap();
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        assert_eq!(provider["tickets"], json!(0));
+        assert!(update.is_none());
+        // a nonempty label still matches a legacy entry even when the id is blank this run
+        let (provider, _) = row("Codex", p, &Ok(("a@e".into(), log.clone(), None)), &legacy, now).unwrap();
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 80, "resets": null}]));
+        // providers with no identity mechanism keep matching blank-label entries (their label is
+        // legitimately empty): fx's cached ticket count survives a fallback row
+        auth("acc-1"); // restore
+        let mut fx_cache = Map::new();
+        fx_cache.insert("fx:/h/.fx".to_string(), json!({"account": "", "fetched": now, "limits": [{"name": "X", "used": 3, "resets": null}], "tickets": 4}));
+        let (provider, _) = row("fx", "/h/.fx", &Ok((String::new(), log.clone(), None)), &fx_cache, now).unwrap();
+        assert_eq!(provider["tickets"], json!(4));
+        // an error row copies the cache entry but never leaks the cache-only id into the output
+        auth("acc-1");
+        let (provider, update) = row("Codex", p, &Err(Err::Other("HTTP Error 429: Too Many Requests".into())), &cache, now).unwrap();
+        assert!(provider.get("id").is_none(), "no account identity in widget/tray output, error rows included");
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 97, "resets": null}]));
+        assert_eq!(provider["error"], "HTTP Error 429: Too Many Requests");
+        assert!(update.is_none());
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
