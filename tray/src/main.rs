@@ -39,8 +39,9 @@ enum Msg {
     OpenGitHub,
     /// The tray's "Check for updates…": check GitHub once, off the UI thread.
     CheckUpdates,
-    /// The release check came back.
-    UpdateCheckDone(update::Check),
+    /// The release check came back, tagged with the request generation: only the latest
+    /// check's result may update the dialog (a slow earlier check must not overwrite it).
+    UpdateCheckDone(u64, update::Check),
     /// Windows only: the verified new exe is in place and started; quit so only it runs.
     #[cfg(windows)]
     UpdateInstalled,
@@ -94,9 +95,6 @@ fn main() -> eframe::Result {
         repoint_autostart(); // a moved copy started while the old one runs still takes over
         return Ok(());
     };
-    // An install renamed the previous exe aside; clean the leftover up now that it's gone.
-    #[cfg(windows)]
-    leftovers_tray::update::remove_old_exe();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Leftovers")
@@ -124,6 +122,9 @@ fn main() -> eframe::Result {
     // would just never show an icon.
     #[cfg(windows)]
     if let Err(e) = &result {
+        // A post-install replacement that couldn't start: put the old exe back and run it,
+        // so the user isn't left without a tray (and without the backup).
+        leftovers_tray::update::restore_old_and_relaunch();
         leftovers_tray::win::error_box("Leftovers couldn't start", &e.to_string());
     }
     result
@@ -310,6 +311,8 @@ struct App {
     /// both would share `leftovers-tray.new.exe`.
     #[cfg_attr(not(windows), allow(dead_code))]
     installing: bool,
+    /// Generation of the latest "Check for updates…" request; results from older ones are stale.
+    check_gen: u64,
     /// Without a tray icon nothing could reopen the popup, so hiding it quits instead.
     has_tray: bool,
     #[cfg(any(windows, target_os = "macos"))]
@@ -318,6 +321,10 @@ struct App {
 
 impl App {
     fn new(ctx: &egui::Context, #[cfg(windows)] instance: leftovers_tray::win::Instance) -> Self {
+        // The app is up, so an install's backup exe (leftovers-tray.old.exe) can go now; before
+        // this point a failed start must still be able to restore it (see main).
+        #[cfg(windows)]
+        leftovers_tray::update::remove_old_exe();
         let (tx, rx) = mpsc::channel();
         let (wake, wake_rx) = mpsc::channel();
         {
@@ -367,6 +374,7 @@ impl App {
             placed: false,
             save_error: None,
             installing: false,
+            check_gen: 0,
             has_tray,
             #[cfg(any(windows, target_os = "macos"))]
             tray,
@@ -973,17 +981,19 @@ impl eframe::App for App {
                 // an install is running: keep its Downloading view, don't start another check
                 Msg::CheckUpdates if self.installing => {}
                 Msg::CheckUpdates => {
+                    self.check_gen += 1;
+                    let gen = self.check_gen;
                     self.show(ctx, View::Update(UpdateState::Checking));
                     let (tx, ctx) = (self.tx.clone(), ctx.clone());
                     std::thread::spawn(move || {
-                        let _ = tx.send(Msg::UpdateCheckDone(update::check()));
+                        let _ = tx.send(Msg::UpdateCheckDone(gen, update::check()));
                         ctx.request_repaint(); // wake an idle UI to process the result
                     });
                 }
-                Msg::UpdateCheckDone(result) => {
-                    // the dialog was closed meanwhile: drop the result instead of reopening it;
-                    // and while an install runs, don't clobber its Downloading view
-                    if !self.installing {
+                Msg::UpdateCheckDone(gen, result) => {
+                    // only the latest check's result counts; the dialog may be closed, and
+                    // while an install runs its Downloading view must not be clobbered
+                    if gen == self.check_gen && !self.installing {
                         if let View::Update(st) = &mut self.view {
                             if !matches!(st, UpdateState::Downloading(_)) {
                                 *st = UpdateState::Done(result);

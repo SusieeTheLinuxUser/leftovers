@@ -350,6 +350,7 @@ pub fn check() -> Check {
 }
 
 /// Deletes a leftover `leftovers-tray.old.exe` next to the running exe (left by an install).
+/// Called once the app is up (App::new), so a start that fails can still restore the backup.
 /// Best effort: the previous process may still hold the file while it exits.
 #[cfg(windows)]
 pub fn remove_old_exe() {
@@ -358,6 +359,36 @@ pub fn remove_old_exe() {
             let _ = std::fs::remove_file(dir.join(OLD_EXE));
         }
     }
+}
+
+/// A post-install launch (marked `LEFTOVERS_TRAY_UPDATING`) that couldn't start: put the old
+/// exe back into place and start it, so the user isn't left without a tray. True when the old
+/// exe was restored and launched.
+#[cfg(windows)]
+pub fn restore_old_and_relaunch() -> bool {
+    if std::env::var_os("LEFTOVERS_TRAY_UPDATING").is_none() {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Some(dir) = exe.parent() else { return false };
+    let old = dir.join(OLD_EXE);
+    if !old.exists() {
+        return false;
+    }
+    let failed = dir.join("leftovers-tray.failed.exe");
+    let _ = std::fs::remove_file(&failed);
+    if std::fs::rename(&exe, &failed).is_err() {
+        return false;
+    }
+    if std::fs::rename(&old, &exe).is_err() {
+        let _ = std::fs::rename(&failed, &exe); // put the failed one back
+        return false;
+    }
+    // the marker makes the restored exe wait out this process's exit before claiming the event
+    std::process::Command::new(&exe)
+        .env("LEFTOVERS_TRAY_UPDATING", "1")
+        .spawn()
+        .is_ok()
 }
 
 /// Downloads the new exe, verifies it against `expected_sha256`, swaps it in over the running
