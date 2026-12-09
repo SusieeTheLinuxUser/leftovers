@@ -1082,8 +1082,9 @@ mod tray {
             }
             // Windows sends a double-click as DOWN, UP, DBLCLK, UP: the final UP arrives as
             // another Click. Drop that one so it doesn't toggle the popup shut right after
-            // Msg::DblClick opened it — a double-click ends with the popup open.
-            let after_dbl_click = std::cell::Cell::new(false);
+            // Msg::DblClick opened it — a double-click ends with the popup open. (AtomicBool,
+            // not Cell: set_event_handler needs the closure Send + Sync, and Cell is not Sync.)
+            let after_dbl_click = std::sync::atomic::AtomicBool::new(false);
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
                 match e {
                     TrayIconEvent::Click {
@@ -1092,7 +1093,7 @@ mod tray {
                         position,
                         ..
                     } => {
-                        if after_dbl_click.replace(false) {
+                        if after_dbl_click.swap(false, std::sync::atomic::Ordering::Relaxed) {
                             return; // the trailing UP of a double-click
                         }
                         let _ = tx.send(Msg::Toggle(Some((position.x, position.y))));
@@ -1103,7 +1104,7 @@ mod tray {
                         position,
                         ..
                     } => {
-                        after_dbl_click.set(true);
+                        after_dbl_click.store(true, std::sync::atomic::Ordering::Relaxed);
                         let _ = tx.send(Msg::DblClick(Some((position.x, position.y))));
                         ctx.request_repaint();
                     }
