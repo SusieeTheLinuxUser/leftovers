@@ -1076,7 +1076,7 @@ impl eframe::App for App {
                 Msg::CheckUpdates => {
                     self.check_gen += 1;
                     let gen = self.check_gen;
-                    self.show(ctx, View::Update(UpdateState::Checking));
+                    self.show(ctx, app_frame, View::Update(UpdateState::Checking));
                     let (tx, ctx) = (self.tx.clone(), ctx.clone());
                     std::thread::spawn(move || {
                         let _ = tx.send(Msg::UpdateCheckDone(gen, update::check()));
