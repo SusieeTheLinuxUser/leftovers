@@ -90,13 +90,15 @@ pub fn claim(name: &str) -> Option<Instance> {
     // CreateEventW failed (h is null), so GetLastError is meaningful. When the event exists but
     // this user may not open it — an elevated copy created it in Local\ with a restrictive DACL —
     // signal it through a minimal handle anyway, so there is still exactly one tray, and exit.
-    // SAFETY: a NUL-terminated name; the handle is intentionally leaked, the process exits at once.
+    // SAFETY: a NUL-terminated name; the handle is closed after signaling — an updater retry
+    // must not see this launch's handle keeping the event alive past its owner.
     if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
         let h = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
         if !h.is_null() {
             unsafe {
                 AllowSetForegroundWindow(ASFW_ANY);
                 SetEvent(h);
+                CloseHandle(h);
             }
             return None;
         }
