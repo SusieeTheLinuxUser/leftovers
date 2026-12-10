@@ -6,6 +6,7 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 
 - 0.11 (new since 0.10): "Best pick" line at the top of the card with a setting to hide it (#51); the Gemini/Antigravity stale-status fix (#50); the helper marks Codex session-log rows `stale` and keeps a null `used` null past a reset.
 - 0.12 (new since 0.11): the Mistral Vibe and API monthly budget rows (#54); custom account names — the `accountNames` config entry (a JSON object `{"provider|account": "Name"}`, keyed by the account string the helper returns), set on the card itself, shown in the best-pick line, the section header and the tooltip. (#55). The pace marker (#56) — every limit with a `resets` and a `window` gets a thin line at the even-pace point plus an under/over-pace hint (`showPaceMarker` config toggle, default on); the panel tooltip appends "(under pace)"/"(over pace)". And the best pick now ranks "use it or lose it": with ≥10% left on a provider's tightest limit, the highest %left ÷ hours-to-reset wins; credits (no reset) score 0 and only win when nothing resetting qualifies, and below 10% room everywhere the old lowest-used rule applies. The line appends "· resets in 2d 3h".
+- 0.13 (new since 0.12): pace markers only on resetting plan allowances — the OpenRouter key-spend bar gets none, a cached Claude bar keeps its window, Kiro's credits get one (#70); Grok shows live numbers from the Cursor dashboard when the `~/.grok` login is stale (#70); the Mistral plan bar is dropped (#70); the flaky Windows `cmd_run` test is fixed (#71).
 
 ## Branches (since 2026-11-28)
 
