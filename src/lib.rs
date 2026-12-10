@@ -844,7 +844,9 @@ fn grok(d: &str) -> Fetch {
         Err(e) => match cursor_usage() {
             Ok(f) if is_grok_week(&f.1) => Ok(f),
             // a month-long cycle is Cursor's own plan (0% for a Grok-only X Premium user), not
-            // Grok Build's weekly allowance: keep the grok error so the card shows the last real numbers
+            // Grok Build's weekly allowance: keep the grok error so the card shows the last real numbers.
+            // A missing grok login (NotFound) would drop the row before the cache is read, so say why instead.
+            Ok(_) if matches!(e, Err::NotFound) => other("Cursor's plan is monthly, not Grok Build's week"),
             Ok(_) => Err(e),
             Err(_) => Err(e), // no cursor login either: report the original grok error (cache shows)
         },
