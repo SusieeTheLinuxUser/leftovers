@@ -40,7 +40,8 @@ PlasmoidItem {
     readonly property var all: BestPick.allLimits(providers, now)
     // The panel shows whichever limit is closest to running out. `extra` ones (a single model's bucket,
     // like a launch promo) leave the other models usable, so they don't count; neither does a limit whose
-    // `used` is not a number (no measurement, e.g. an unknown budget: 100 - null would read as 100%).
+    // `used` is not a number (no measurement, e.g. an unknown budget: 100 - null would read as 100%), nor a
+    // `stale` row (the session-log fallback, not this fetch).
     readonly property var lowest: BestPick.lowest(all)
     readonly property real lowestLeft: lowest ? Math.max(0, 100 - lowest.used) : 0
     // The pace marker on the panel's own bar (pace.js); null when the picked limit has no window.
@@ -141,27 +142,14 @@ PlasmoidItem {
     // keys are kept when a provider drops out for a fetch, so its refill still counts when it comes back.
     property var lastUsed: ({})
     // A limit that was (nearly) used up and is now at most half used refilled: say so once.
+    // The scan is BestPick.refills (tested there); `stale` rows (the Codex session-log fallback) are
+    // skipped in it, so they can never fire a "refilled" notification.
     function notifyRefills() {
-        const out = Object.assign({}, lastUsed), told = {}, seen = {}, nowSecs = Date.now() / 1000
-        for (const p of providers) {
-            for (const l of p.limits) {
-                const key = `${p.name}|${p.account}|${l.name}`
-                const reset = l.resets && l.resets <= nowSecs
-                // A row with `error` shows cached numbers, not a new reading: only its passed reset counts
-                // (two dirs with the same email would otherwise flip the history between fresh and cached).
-                if (p.error && !reset) continue
-                const used = reset ? 0 : l.used
-                // `told`: a second row with the same key (same email in two dirs) must not notify again
-                if (Plasmoid.configuration.notifyRefills && lastUsed[key] >= 95 && used <= 50 && !told[key]) {
-                    told[key] = true
-                    refill.createObject(root, { title: `${p.name} is back!`, text: `${l.name} refilled` }).sendEvent()
-                }
-                // Duplicates keep their lowest reading, so 20 then 98 doesn't store 98 and re-notify every fetch.
-                out[key] = seen[key] ? Math.min(out[key], used) : used
-                seen[key] = true
-            }
-        }
-        lastUsed = out
+        const r = BestPick.refills(providers, lastUsed, Date.now() / 1000)
+        if (Plasmoid.configuration.notifyRefills)
+            for (const n of r.notify)
+                refill.createObject(root, { title: `${n.provider} is back!`, text: `${n.name} refilled` }).sendEvent()
+        lastUsed = r.lastUsed
     }
     Component {
         id: refill
@@ -195,7 +183,8 @@ PlasmoidItem {
         const nm = Names.lookup(accountNames, l.provider, l.account)
         const pc = Plasmoid.configuration.showPaceMarker ? Pace.state(l.used, l.resets, l.window, now / 1000) : null
         const hint = pc === "under" ? " (under pace)" : pc === "over" ? " (over pace)" : ""
-        return `${l.provider}${nm ? ` ${nm}` : ""}${root.reveal && l.account ? ` (${l.account})` : ""} ${l.name}: ${l.value || `${Math.round(Math.max(0, 100 - l.used))}% left`}${hint}`
+        // leftText: a nonnumeric `used` (an unknown budget) reads as "unknown", never "100% left"
+        return `${l.provider}${nm ? ` ${nm}` : ""}${root.reveal && l.account ? ` (${l.account})` : ""} ${l.name}: ${BestPick.leftText(l)}${hint}`
     }).join("\n")
 
     P5Support.DataSource {
@@ -210,9 +199,10 @@ PlasmoidItem {
                 root.lastGood = Date.now()
                 root.notifyRefills()
             } catch (e) {
-                // 126/127: the shell couldn't run the binary (missing, or built for another CPU).
+                // 126/127: the shell couldn't run the binary — missing (a source install that
+                // skipped `install -Dm755`), or built for another CPU.
                 root.failure = [126, 127].includes(data["exit code"])
-                    ? "Leftovers' helper can't run here: the store package only has an x86_64 Linux build. Build it from source: github.com/SusieeTheLinuxUser/leftovers"
+                    ? `Leftovers' helper can't run at ${root.helper} (missing, or built for another CPU). Build it from source: github.com/SusieeTheLinuxUser/leftovers`
                     : `Leftovers' helper failed: ${data.stderr.trim() || "no output"}`
                 console.warn("leftovers:", data.stderr)
             }
@@ -502,6 +492,14 @@ PlasmoidItem {
                         wrapMode: Text.Wrap
                         Layout.fillWidth: true
                     }
+                    Text {  // the session-log fallback: numbers from the last CLI run, not this refresh
+                        visible: !!provider.account.stale
+                        text: "from the last CLI run · not this refresh"
+                        color: root.dim
+                        font: Kirigami.Theme.smallFont
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
                     Repeater {
                         model: provider.account.limits
                         delegate: Bar {
@@ -514,13 +512,11 @@ PlasmoidItem {
                             tint: provider.fill
                             tickets: index === 0 ? provider.account.tickets || 0 : 0  // once per account
                             value: modelData.value || ""
-                            ends: modelData.ends || null
                             warnLeft: Plasmoid.configuration.warnLeft
                             fg: root.fg
                             dim: root.dim
                             negative: root.negative
                             negativeFill: root.negativeFill
-                            neutral: root.neutral
                             now: root.now
                             showMarker: Plasmoid.configuration.showPaceMarker
                             marker: Pace.marker(modelData.resets, modelData.window, root.now / 1000)

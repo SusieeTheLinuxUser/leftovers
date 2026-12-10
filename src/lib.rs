@@ -7,12 +7,11 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime};
 use serde_json::{json, Map, Value};
-use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, io};
 
@@ -53,10 +52,13 @@ type Fetch = Result<(String, Vec<Value>, Option<i64>), Err>;
 
 // ---------- small helpers ----------
 
-fn home() -> &'static str {
+/// The user's home. On Windows that is the user profile (`USERPROFILE`, as `env::home_dir`
+/// reads it since Rust 1.85), never `HOME`: Claude Code and opencode (Node/Bun `os.homedir()`)
+/// and Codex keep their logins there, and MSYS2/Cygwin/some installers set a different `HOME`.
+pub fn home() -> &'static str {
     static H: OnceLock<String> = OnceLock::new();
     H.get_or_init(|| {
-        env::var("HOME").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| {
+        env::var("HOME").ok().filter(|h| !h.is_empty() && cfg!(not(windows))).unwrap_or_else(|| {
             #[allow(deprecated)]
             env::home_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
         })
@@ -122,8 +124,16 @@ fn fmt_g(x: f64) -> String {
     }
 }
 
-/// Python's os.path.normpath (lexical only).
+/// Python's os.path.normpath (lexical only). On Windows `\` counts as `/` too, so
+/// `C:\Users\u\.claude` and `C:\Users\u/.claude` dedupe to one account.
 fn normpath(p: &str) -> String {
+    #[cfg(windows)]
+    let p = &p.replace('\\', "/");
+    // a drive (`C:`) is a fixed root: `..` must not pop it
+    #[cfg(windows)]
+    if p.len() >= 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':' {
+        return format!("{}{}", &p[..2], normpath(&p[2..]));
+    }
     if p.is_empty() {
         return ".".into();
     }
@@ -186,7 +196,13 @@ fn ts_str(s: &str) -> Result<f64, Err> {
 fn reset_secs(v: Option<&Value>) -> Option<f64> {
     match v {
         Some(Value::Number(n)) => n.as_f64().map(|f| if f > 1e11 { f / 1000.0 } else { f }),
-        Some(Value::String(s)) => ts_str(s).ok(),
+        // a numeric string is a timestamp too (the Cursor dashboard has been seen sending
+        // epoch milliseconds quoted, e.g. \"1797101973000\"); only a non-numeric string is ISO
+        Some(Value::String(s)) => match s.parse::<f64>() {
+            Ok(f) if f > 1e11 => Some(f / 1000.0),
+            Ok(f) if f > 1e9 => Some(f), // epoch seconds
+            _ => ts_str(s).ok(),
+        },
         _ => None,
     }
 }
@@ -296,12 +312,7 @@ fn jwt(token: &str) -> Result<Value, Err> {
 fn claude_version() -> &'static str {
     static V: OnceLock<String> = OnceLock::new();
     V.get_or_init(|| {
-        let found = env::var_os("PATH").and_then(|paths| {
-            env::split_paths(&paths).map(|d| d.join("claude")).find(|p| {
-                use std::os::unix::fs::PermissionsExt;
-                fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            })
-        });
+        let found = env::var_os("PATH").and_then(|paths| env::split_paths(&paths).map(|d| d.join(exe("claude"))).find(|p| is_exec(p)));
         let real = found.map_or_else(|| PathBuf::from("x"), |p| fs::canonicalize(&p).unwrap_or(p));
         let mut v = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if !v.starts_with(|c: char| c.is_ascii_digit()) {
@@ -313,6 +324,24 @@ fn claude_version() -> &'static str {
     })
 }
 
+/// `name` plus the platform's program suffix (`.exe` on Windows, nothing elsewhere).
+fn exe(name: &str) -> String {
+    format!("{name}{}", env::consts::EXE_SUFFIX)
+}
+
+/// A file the user can run. Windows has no exec bit: any file counts there.
+fn is_exec(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
 /// Run `prog args…` and return its stdout and whether it exited zero; a missing program is
 /// Err::NotFound, 10 s at most.
 fn cmd_stdout_status(prog: &str, args: &[&str]) -> Result<(String, bool), Err> {
@@ -321,6 +350,7 @@ fn cmd_stdout_status(prog: &str, args: &[&str]) -> Result<(String, bool), Err> {
 
 /// SIGKILL `pid`'s process group. Killing only the direct child leaves a grandchild holding
 /// the stdout pipe, and a reader waiting for EOF then sits there until that grandchild exits.
+#[cfg(unix)]
 fn kill_group(pid: u32) {
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
@@ -334,26 +364,34 @@ fn kill_group(pid: u32) {
     }
 }
 
+#[cfg(unix)]
 fn stop_child(child: &mut std::process::Child) {
     kill_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
 
-/// Linux O_NONBLOCK. A blocking read can't notice the 10 s cap while a grandchild holds the pipe.
+/// O_NONBLOCK via fcntl. A blocking read can't notice the 10 s cap while a grandchild holds the pipe.
+#[cfg(unix)]
 fn set_nonblocking(fd: i32) -> bool {
+    // C-variadic: declared non-variadic it is UB on Apple arm64, and O_NONBLOCK is 0x4 there,
+    // not Linux's 0o4000, so the flag differs per OS too.
     unsafe extern "C" {
-        fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     }
     const F_GETFL: i32 = 3;
     const F_SETFL: i32 = 4;
+    #[cfg(target_os = "linux")]
     const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(not(target_os = "linux"))]
+    const O_NONBLOCK: i32 = 0x4; // macOS/BSD
     unsafe {
         let flags = fcntl(fd, F_GETFL, 0);
-        flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0
+        flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK, 0) >= 0
     }
 }
 
+#[cfg(unix)]
 fn cmd_run(prog: &str, args: &[&str], limit: Duration) -> Result<(String, bool), Err> {
     use std::os::unix::io::AsRawFd;
     use std::os::unix::process::CommandExt;
@@ -418,6 +456,72 @@ fn cmd_run(prog: &str, args: &[&str], limit: Duration) -> Result<(String, bool),
     Ok((out, status.success()))
 }
 
+/// Windows: pipes can't be made non-blocking, so a thread reads and this one keeps the clock.
+/// On timeout `taskkill /T` ends the whole tree, so a grandchild holding the pipe dies too.
+/// ponytail: a reader stuck on a pipe taskkill couldn't close leaks one thread; a Job Object would fix that.
+#[cfg(windows)]
+fn cmd_run(prog: &str, args: &[&str], limit: Duration) -> Result<(String, bool), Err> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000; // no console window flashing up from the tray app
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    let stop = |child: &mut std::process::Child| {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        stop(&mut child);
+        return other(format!("{prog} has no stdout"));
+    };
+    let deadline = Instant::now() + limit;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut out, mut buf) = (Vec::new(), [0u8; 8192]);
+        // a blocking read only returns Ok(false) once the deadline passed mid-stream
+        let _ = tx.send(read_ready(&mut stdout, &mut out, &mut buf, deadline).map(|eof| eof.then_some(out)));
+    });
+    let out = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(Some(out))) => out,
+        Ok(Err(e)) => {
+            stop(&mut child);
+            return Err(e.into());
+        }
+        Ok(Ok(None)) | Err(_) => {
+            stop(&mut child);
+            return other(format!("{prog} timed out"));
+        }
+    };
+    // stdout is closed; the process itself still gets the rest of the cap to exit
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                stop(&mut child);
+                return other(format!("{prog} timed out"));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            // a wait error must not return with the child (and its tree) still running
+            Err(e) => {
+                stop(&mut child);
+                return Err(e.into());
+            }
+        }
+    };
+    let out = String::from_utf8(out).map_err(|e| Err::Other(e.to_string()))?;
+    Ok((out, status.success()))
+}
+
 /// Most a CLI may print. A flood past this fails at once instead of growing memory and spinning past the cap.
 const MAX_OUT: usize = 1 << 20;
 
@@ -441,6 +545,7 @@ fn read_ready(stdout: &mut impl Read, out: &mut Vec<u8>, buf: &mut [u8], deadlin
 }
 
 /// Keep reading until EOF or `deadline`, whichever comes first. A quiet grandchild must not stall us.
+#[cfg(unix)]
 fn read_ready_until(stdout: &mut impl Read, out: &mut Vec<u8>, buf: &mut [u8], deadline: Instant) -> io::Result<bool> {
     loop {
         match read_ready(stdout, out, buf, deadline)? {
@@ -465,7 +570,7 @@ fn claude(d: &str) -> Fetch {
     let file = read_json(&format!("{d}/.credentials.json"))?;
     let creds = key(&file, "claudeAiOauth")?;
     // The default dir keeps its account info next to it, CLAUDE_CONFIG_DIR ones keep it inside.
-    let info = if d == format!("{}/.claude", home()) { format!("{}/.claude.json", home()) } else { format!("{d}/.claude.json") };
+    let info = if d == normpath(&format!("{}/.claude", home())) { format!("{}/.claude.json", home()) } else { format!("{d}/.claude.json") };
     let email = read_json(&info)
         .ok()
         .and_then(|j| j.get("oauthAccount")?.get("emailAddress")?.as_str().map(String::from))
@@ -494,7 +599,7 @@ fn claude_parse(data: &Value, now: f64) -> Result<(Vec<Value>, i64), Err> {
         if eligible
             && g.get("usable_now").is_some_and(truthy)
             && !g.get("paused").is_some_and(truthy)
-            && ts(g.get("ends_at"))?.filter(|t| *t != 0.0).unwrap_or(1e12) > now
+            && ts(g.get("ends_at")).ok().flatten().filter(|t| *t != 0.0).unwrap_or(1e12) > now
         {
             // saturate: a resets_left at the i64 bounds must not overflow the count
             tickets = tickets.saturating_add(g.get("resets_left").map_or(0, to_i64));
@@ -558,7 +663,12 @@ fn codex(d: &str) -> Fetch {
     let Some(tokens) = auth.get("tokens").filter(|t| truthy(t)) else {
         return Err(Err::NotFound);
     };
-    let email = str_of(jwt(text(key(tokens, "id_token")?)?)?.get("email"));
+    // The email is only the row's label: an odd or missing id_token must not lose the account
+    // (and with it the live fetch and the session-log fallback), so default it to "". The cache
+    // identity is the tokens' account_id instead, captured from this snapshot (not re-read
+    // later), so a blank label can't lose this account's cached limits.
+    note_cache_id("Codex", d, str_of(tokens.get("account_id")));
+    let email = key(tokens, "id_token").and_then(text).and_then(jwt).map_or_else(|_| String::new(), |j| str_of(j.get("email")));
     match codex_live(tokens) {
         Ok((limits, tickets)) => Ok((email, limits, Some(tickets))),
         // Expired login or API hiccup: the newest local session log still has the numbers from your last run.
@@ -681,16 +791,21 @@ fn codex_log_line(line: &str) -> Result<Option<Vec<Value>>, Err> {
 // ---------- Grok ----------
 
 fn grok(d: &str) -> Fetch {
+    match grok_proxy(d) {
+        Ok(f) => Ok(f),
+        // the grok CLI's login is stale (or gone): the Cursor dashboard serves the same
+        // current-period usage to cursor-agent's login — a read-only status call, no Grok spend
+        Err(e) => match cursor_usage() {
+            Ok(f) => Ok(f),
+            Err(_) => Err(e), // no cursor login either: report the original grok error (cache shows)
+        },
+    }
+}
+
+fn grok_proxy(d: &str) -> Fetch {
     // One entry per login; the most recently refreshed one is the account grok is using.
     let file = read_json(&format!("{d}/auth.json"))?;
-    let mut best: Option<&Value> = None;
-    for a in file.as_object().into_iter().flat_map(Map::values) {
-        let expires = key(a, "expires_at")?;
-        if best.is_none_or(|b| cmp_json(expires, &b["expires_at"]) == Ordering::Greater) {
-            best = Some(a);
-        }
-    }
-    let Some(auth) = best else { return other("max() arg is an empty sequence") };
+    let Some(auth) = grok_active(&file)? else { return other("max() arg is an empty sequence") };
     let Some(expires) = ts(Some(&auth["expires_at"]))? else {
         return other("'<' not supported between instances of 'NoneType' and 'float'");
     };
@@ -700,10 +815,109 @@ fn grok(d: &str) -> Fetch {
     Ok((str_of(auth.get("email")), grok_limits(key(&data, "config")?)?, None))
 }
 
-fn cmp_json(a: &Value, b: &Value) -> Ordering {
-    match (a, b) {
-        (Value::String(a), Value::String(b)) => a.cmp(b),
-        _ => a.as_f64().partial_cmp(&b.as_f64()).unwrap_or(Ordering::Equal),
+/// cursor-agent's saved login file (`~/.config/cursor/auth.json` on Linux/macOS,
+/// `%APPDATA%\Cursor\auth.json` on Windows). Read-only: the token is never refreshed here.
+fn cursor_auth_file() -> String {
+    if cfg!(windows) {
+        format!("{}/Cursor/auth.json", env::var("APPDATA").unwrap_or_else(|_| home().to_string()))
+    } else {
+        format!("{}/.config/cursor/auth.json", home())
+    }
+}
+
+/// The access token the Cursor dashboard API takes: `CURSOR_AUTH_TOKEN`, else cursor-agent's
+/// saved login, else a `CURSOR_API_KEY` traded for one (like @cursor/sdk does). NotFound when none.
+fn cursor_token() -> Result<String, Err> {
+    if let Some(t) = env::var("CURSOR_AUTH_TOKEN").ok().filter(|t| !t.is_empty()) {
+        return Ok(t);
+    }
+    if let Ok(auth) = read_json(&cursor_auth_file()) {
+        if let Ok(t) = key(&auth, "accessToken").and_then(text) {
+            if !t.is_empty() {
+                return Ok(t.to_string());
+            }
+        }
+    }
+    if let Some(k) = env::var("CURSOR_API_KEY").ok().filter(|k| !k.is_empty()) {
+        let bearer = format!("Bearer {k}");
+        let data = post_json(
+            "https://api2.cursor.sh/auth/exchange_user_api_key",
+            &[("Authorization", bearer.as_str()), ("Content-Type", "application/json")],
+            &json!({}),
+        )?;
+        return Ok(text(key(&data, "accessToken")?)?.to_string());
+    }
+    Err(Err::NotFound)
+}
+
+/// The Cursor dashboard's current-period usage — the same read-only call T3 Code's cursor
+/// provider makes (`POST /aiserver.v1.DashboardService/GetCurrentPeriodUsage`, the CLI's own
+/// headers). Grok Build's weekly allowance is the plan's usage for the billing cycle.
+fn cursor_usage() -> Fetch {
+    let token = cursor_token()?;
+    let bearer = format!("Bearer {token}");
+    let data = post_json(
+        "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage",
+        &[
+            ("Authorization", bearer.as_str()),
+            // Connect unary requires this content type on a JSON body (a missing one is a 415)
+            ("Content-Type", "application/json"),
+            ("connect-protocol-version", "1"),
+            ("x-cursor-client-type", "cli"),
+        ],
+        &json!({}),
+    )?;
+    Ok((String::new(), cursor_limits(&data)?, None))
+}
+
+/// `GetCurrentPeriodUsage`'s reply -> one bar for the billing cycle (Grok Build's weekly
+/// allowance): `resets` = billingCycleEnd and `window` = the cycle's length, so the bar shows
+/// the countdown and gets a pace marker. The used percent is the plan's total (auto/Grok models
+/// included); the API-only percent is pay-as-you-go and is not this bar.
+fn cursor_limits(data: &Value) -> Result<Vec<Value>, Err> {
+    let plan = key(data, "planUsage")?;
+    let used = plan
+        .get("totalPercentUsed")
+        .and_then(Value::as_f64)
+        .or_else(|| plan.get("autoPercentUsed").and_then(Value::as_f64))
+        .ok_or_else(|| Err::Missing("planUsage percent".into()))?;
+    let start = reset_secs(data.get("billingCycleStart"));
+    let end = reset_secs(data.get("billingCycleEnd"));
+    let resets = end.filter(|e| *e > 0.0);
+    let mut l = json!({"name": "Weekly", "used": used, "resets": resets});
+    if let (Some(s), Some(e)) = (start, end) {
+        if e > s {
+            let w = (e - s) as i64;
+            if !(6 * 86400..=8 * 86400).contains(&w) {
+                l["name"] = json!("Monthly"); // not a week-long cycle
+            }
+            l["window"] = json!(w); // the cycle length itself, for the pace marker
+        }
+    }
+    Ok(vec![l])
+}
+
+/// The login grok is using: the entry with the latest expiry. Compared as instants, not text —
+/// string-compare gets mixed offsets wrong ("…T18:59:33.334+00:00" < "…T18:59:33Z" as strings).
+fn grok_active(file: &Value) -> Result<Option<&Value>, Err> {
+    let mut best: Option<(&Value, Option<f64>)> = None;
+    for a in file.as_object().into_iter().flat_map(Map::values) {
+        let t = when(key(a, "expires_at")?);
+        // an unreadable expiry sorts lowest: it must not win over one that parses
+        if best.as_ref().is_none_or(|(_, bt)| t > *bt) {
+            best = Some((a, t));
+        }
+    }
+    Ok(best.map(|(a, _)| a))
+}
+
+/// An auth.json `expires_at` as epoch seconds: an ISO string parsed properly, a number taken as-is.
+/// None when it is neither.
+fn when(v: &Value) -> Option<f64> {
+    match v {
+        Value::String(s) => ts_str(s).ok(),
+        Value::Number(n) => n.as_f64(),
+        _ => None,
     }
 }
 
@@ -746,12 +960,7 @@ fn antigravity(d: &str) -> Fetch {
 /// Antigravity's CLI: a standalone `agy` on PATH, else the newest one T3 Code ships under
 /// ~/.t3/tools/antigravity-acp/<arch>/versions/<hash>/.
 fn antigravity_cli() -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let on_path = env::var_os("PATH").and_then(|paths| {
-        env::split_paths(&paths)
-            .map(|d| d.join("agy"))
-            .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
-    });
+    let on_path = env::var_os("PATH").and_then(|paths| env::split_paths(&paths).map(|d| d.join(exe("agy"))).find(|p| is_exec(p)));
     if let Some(p) = on_path {
         return Some(p);
     }
@@ -760,7 +969,7 @@ fn antigravity_cli() -> Option<PathBuf> {
         .iter()
         .flat_map(|arch| subdirs(&arch.join("versions")))
     {
-        let p = hash.join("antigravity");
+        let p = hash.join(exe("antigravity"));
         if let Ok(m) = fs::metadata(&p) {
             if m.is_file() {
                 let modified = m.modified().unwrap_or(UNIX_EPOCH);
@@ -1071,14 +1280,9 @@ fn openrouter_limits(credits: &Value, info: &Value, now: f64) -> Result<Vec<Valu
         let used = limit - num(key(info, "limit_remaining")?)?; // what OpenRouter enforces, BYOK included when it counts
         let name = period.map_or("Key limit".to_string(), |p| format!("Key this {p}"));
         let resets = next_reset(period, now);
-        let mut bar = money_bar(&name, limit, used, format!("${used:.2}/${}", fmt_g(limit)), resets);
-        // only the monthly key limit is a calendar month; day/week lengths aren't reported
-        if period == Some("month") {
-            if let Some(w) = resets.and_then(|r| month_window(r, now)) {
-                bar["window"] = json!(w);
-            }
-        }
-        out.push(bar);
+        // no `window`: this is a spend cap on prepaid credits (pay-as-you-go money), not a plan
+        // allowance, so no pace marker — same as the "Credits" bar above
+        out.push(money_bar(&name, limit, used, format!("${used:.2}/${}", fmt_g(limit)), resets));
     }
     Ok(out)
 }
@@ -1125,6 +1329,8 @@ fn mistral_key() -> Option<String> {
     if env::var("VIBE_TEST_DISABLE_KEYRING").ok().as_deref() == Some("1") {
         return None;
     }
+    // ponytail: Windows Credential Manager (Vibe's keyring there) isn't read; env and ~/.vibe/.env still work.
+    #[cfg(unix)]
     for service in ["ai.mistral.vibe", "vibe"] {
         // a locked or empty collection just exits non-zero; the cap keeps a hung D-Bus off the refresh
         if let Ok((out, _)) = cmd_run("secret-tool", &["lookup", "service", service, "username", "MISTRAL_API_KEY"], Duration::from_secs(5)) {
@@ -1135,48 +1341,6 @@ fn mistral_key() -> Option<String> {
         }
     }
     None
-}
-
-/// FREE/INDIVIDUAL/EDU/TEAM (from /v1/billing/subscription or the whoami cache) -> display label.
-fn mistral_plan_name(raw: &str) -> String {
-    match raw.to_uppercase().as_str() {
-        "FREE" => "Free".to_string(),
-        "INDIVIDUAL" => "Pro".to_string(),
-        "EDU" => "Student".to_string(),
-        "TEAM" => "Team".to_string(),
-        _ => raw.to_string(),
-    }
-}
-
-/// The newest cached "chat" whoami entry's raw plan_name, when no API key is readable (OIDC login).
-fn mistral_whoami_plan(cache: &Value) -> Option<String> {
-    let mut best: Option<(&Value, f64)> = None;
-    for entry in cache.as_object().into_iter().flat_map(Map::values) {
-        let Some(payload) = entry.get("payload") else { continue };
-        if payload.get("plan_type").and_then(Value::as_str) != Some("chat") {
-            continue;
-        }
-        let stored = entry.get("stored_at_timestamp").and_then(Value::as_f64).unwrap_or(0.0);
-        if best.is_none_or(|(_, s)| stored > s) {
-            best = Some((payload, stored));
-        }
-    }
-    best.map(|(p, _)| str_of(p.get("plan_name")))
-}
-
-/// The plan line (extra): the plan name, plus the user-made free-offer end date when set.
-fn mistral_plan_row(plan: &str, free_until: Option<&str>, now: f64) -> Value {
-    let label = mistral_plan_name(plan);
-    // `ends` (epoch secs, only while the offer still runs) lets the widget count the days down.
-    let (value, ends) = match free_until.map(str::trim).and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()) {
-        Some(date) => {
-            // the free period ends at the END of that date (next day 00:00 UTC)
-            let end = date.succ_opt().and_then(|d| d.and_hms_opt(0, 0, 0)).map(|t| t.and_utc().timestamp() as f64).filter(|&e| e > now);
-            (if end.is_some() { format!("free until {}", date.format("%b %-d")) } else { "free period over".to_string() }, end)
-        }
-        None => ("active".to_string(), None),
-    };
-    json!({"name": format!("{label} plan"), "used": 0, "resets": null, "value": value, "ends": ends, "extra": true})
 }
 
 /// ISO 4217 -> the symbol the billing page shows; anything else keeps its code.
@@ -1191,9 +1355,9 @@ fn currency_symbol(code: &str) -> String {
 }
 
 /// The two monthly money budgets of `GET /v1/billing/budget` — the billing page's "Included Vibe
-/// usage" / "Included API usage" meters — plus the plan line. Each budget's `usage_percentage` is
-/// 0-100 of `initial_budget` in `currency`, resetting at `reset_at` (the 1st of the next month).
-fn mistral_limits(budget: &Value, plan: Option<&str>, free_until: Option<&str>, now: f64) -> Result<Vec<Value>, Err> {
+/// usage" / "Included API usage" meters. Each budget's `usage_percentage` is 0-100 of
+/// `initial_budget` in `currency`, resetting at `reset_at` (the 1st of the next month).
+fn mistral_limits(budget: &Value, now: f64) -> Result<Vec<Value>, Err> {
     let mut out = vec![];
     for (k, name) in [("vibe_budget", "Vibe"), ("api_budget", "API")] {
         let d = key(budget, k)?;
@@ -1225,50 +1389,34 @@ fn mistral_limits(budget: &Value, plan: Option<&str>, free_until: Option<&str>, 
             }
         }
     }
-    out.push(mistral_plan_row(plan.unwrap_or("Mistral"), free_until, now));
     Ok(out)
 }
 
-/// The plan name from /v1/billing/subscription, else Vibe's whoami cache.
-fn mistral_plan(headers: &[(&str, &str)]) -> Option<String> {
-    get("https://api.mistral.ai/v1/billing/subscription", headers).ok()
-        .and_then(|s| s.get("plan_name").and_then(Value::as_str).map(str::to_string))
-        .or_else(|| read_json(&format!("{}/.vibe/whoami_cache.json", home())).ok().and_then(|c| mistral_whoami_plan(&c)))
-}
-
 fn mistral(_: &str) -> Fetch {
-    let free_until = fs::read_to_string(format!("{}/.config/leftovers/mistral_free_until", home())).ok();
     let Some(key) = mistral_key() else {
-        // OIDC login: no API key for the billing API, Vibe's whoami cache still names the plan
-        let cache = read_json(&format!("{}/.vibe/whoami_cache.json", home()))?;
-        return match mistral_whoami_plan(&cache) {
-            Some(label) => Ok((String::new(), vec![mistral_plan_row(&label, free_until.as_deref(), now())], None)),
-            None => Err(Err::NotFound),
-        };
+        // OIDC login: no API key, and the billing API is the only source of the Vibe/API bars
+        return Err(Err::NotFound);
     };
     let bearer = format!("Bearer {key}");
     let headers = [("Authorization", bearer.as_str())];
-    // Documented in Mistral's public OpenAPI spec (tag beta.billing: billing_api_public_get_budget /
-    // billing_api_public_get_subscription): a standard API key is enough. The console's own
-    // admin.mistral.ai routes need a browser session; the Admin API is Enterprise-only.
+    // Documented in Mistral's public OpenAPI spec (tag beta.billing: billing_api_public_get_budget):
+    // a standard API key is enough. The console's own admin.mistral.ai routes need a browser
+    // session; the Admin API is Enterprise-only.
     let budget = match request("https://api.mistral.ai/v1/billing/budget", &headers, None) {
         Ok(body) => serde_json::from_str::<Value>(&body)?,
         Err(ureq::Error::StatusCode(403)) => {
-            // the key lacks see_org_inference_usage: no meters, but the plan line can still show
-            return match mistral_plan(&headers) {
-                Some(p) => Ok((String::new(), vec![mistral_plan_row(&p, free_until.as_deref(), now())], None)),
-                None => Err(http_err(ureq::Error::StatusCode(403))),
-            };
+            // the key lacks see_org_inference_usage: an error row, so cached budgets stay visible
+            // with "last known numbers · HTTP Error 403" (no key at all stays NotFound/hidden)
+            return Err(http_err(ureq::Error::StatusCode(403)));
         }
         Err(e) => return Err(http_err(e)),
     };
     // The fallback reset must be tied to the instant the usage was measured, so `now` is read right
-    // after the budget reply and before the subscription request: a fetch crossing midnight UTC on
-    // the 1st must neither give the new period's measurement an already-passed reset (refill_passed
-    // would zero it) nor the old period's usage a reset one month too late.
+    // after the budget reply: a fetch crossing midnight UTC on the 1st must neither give the new
+    // period's measurement an already-passed reset (refill_passed would zero it) nor the old
+    // period's usage a reset one month too late.
     let now = now();
-    let plan = mistral_plan(&headers);
-    Ok((String::new(), mistral_limits(&budget, plan.as_deref(), free_until.as_deref(), now)?, None))
+    Ok((String::new(), mistral_limits(&budget, now)?, None))
 }
 
 fn mistral_dirs() -> Vec<String> {
@@ -1383,6 +1531,11 @@ fn opencode_limits(data: &Value) -> Result<Vec<Value>, Err> {
             limits.push(json!({"name": name, "used": used, "resets": reset_secs(w.get("resetsAt"))}));
         }
     }
+    // `{"usage": {}}` (no window keys at all) is a changed reply, not "no plan": error so the loop
+    // tries the next login and the cache is kept — an Ok with [] would say "no active plan" and wipe it.
+    if limits.is_empty() {
+        return Err(Err::Missing("usage windows".into()));
+    }
     Ok(limits)
 }
 
@@ -1419,18 +1572,18 @@ fn fx_dirs() -> Vec<String> {
 fn fx_limits(out: &str) -> Result<Vec<Value>, Err> {
     let mut balance = None;
     let mut used = None;
-    let mut reported = None;
+    let mut cli_error = false; // a raw `[credits] error: …` line: its text is untrusted
+    let mut no_data = false;
     for line in out.lines() {
         let Some(rest) = line.strip_prefix("[credits] ") else { continue };
         if let Some(msg) = rest.strip_prefix("error:") {
-            let msg = msg.trim();
-            if !msg.is_empty() {
-                reported = Some(msg.to_string());
+            if !msg.trim().is_empty() {
+                cli_error = true;
             }
             continue;
         }
         if rest.trim() == "no data returned by gateway" {
-            reported = Some("no data returned by gateway".into());
+            no_data = true;
             continue;
         }
         let Some((k, v)) = rest.split_once('=') else { continue };
@@ -1441,8 +1594,13 @@ fn fx_limits(out: &str) -> Result<Vec<Value>, Err> {
         }
     }
     let (Some(balance), Some(used)) = (balance, used) else {
-        if let Some(msg) = reported {
-            return other(msg);
+        // The gateway's own `error:` text can hold anything (a token in its message) and the card
+        // shows `error` unblurred, so it never becomes the error text: only the fixed literal does.
+        if no_data {
+            return other("no data returned by gateway");
+        }
+        if cli_error {
+            return other("fx credits failed");
         }
         return Err(if balance.is_none() { Err::Missing("balance".into()) } else { Err::Missing("used".into()) });
     };
@@ -1469,21 +1627,29 @@ fn kiro(_: &str) -> Fetch {
         ),
         &[("Authorization", bearer.as_str())],
     )?;
-    Ok((String::new(), kiro_limits(&data)?, None))
+    Ok((String::new(), kiro_limits(&data, now())?, None))
 }
 
 fn kiro_dirs() -> Vec<String> {
     vec!["kiro".into()]
 }
 
-fn kiro_limits(data: &Value) -> Result<Vec<Value>, Err> {
+fn kiro_limits(data: &Value, now: f64) -> Result<Vec<Value>, Err> {
     let mut limits = vec![];
-    for item in key(data, "usageBreakdownList")?.as_array().into_iter().flatten() {
+    let items = key(data, "usageBreakdownList")?.as_array().ok_or_else(|| Err::Missing("usageBreakdownList".into()))?;
+    for item in items {
         let used = item.get("currentUsageWithPrecision").and_then(Value::as_f64).or_else(|| item.get("currentUsage").and_then(Value::as_f64));
         let limit = item.get("usageLimitWithPrecision").and_then(Value::as_f64).or_else(|| item.get("usageLimit").and_then(Value::as_f64));
         let (Some(used), Some(limit)) = (used, limit) else { continue };
         let name = item.get("displayNamePlural").and_then(Value::as_str).unwrap_or("Credits");
-        limits.push(money_bar(name, limit, used, format!("{}/{}", fmt_g(used), fmt_g(limit)), reset_secs(item.get("nextDateReset"))));
+        let resets = reset_secs(item.get("nextDateReset"));
+        let mut bar = money_bar(name, limit, used, format!("{}/{}", fmt_g(used), fmt_g(limit)), resets);
+        // the plan's credits reset at 00:00 UTC on the 1st (a calendar month, like Mistral's
+        // budgets): report the window so the bar gets a pace marker
+        if let Some(w) = resets.and_then(|r| month_window(r, now)) {
+            bar["window"] = json!(w);
+        }
+        limits.push(bar);
         if let Some(ft) = item.get("freeTrialInfo").filter(|f| f.is_object() && f.get("freeTrialStatus").and_then(Value::as_str) == Some("ACTIVE")) {
             let t_used = ft.get("currentUsageWithPrecision").and_then(Value::as_f64).or_else(|| ft.get("currentUsage").and_then(Value::as_f64));
             let t_limit = ft.get("usageLimitWithPrecision").and_then(Value::as_f64).or_else(|| ft.get("usageLimit").and_then(Value::as_f64));
@@ -1491,6 +1657,11 @@ fn kiro_limits(data: &Value) -> Result<Vec<Value>, Err> {
                 limits.push(money_bar("Trial credits", tl, tu, format!("{}/{}", fmt_g(tu), fmt_g(tl)), None)); // expiry isn't a reset: Bar would show an expired trial as refilled
             }
         }
+    }
+    // A non-empty list whose items carry no usage numbers is a changed format, not "no plan":
+    // error so the cache is kept — an Ok with [] would say "no active plan" and wipe it.
+    if !items.is_empty() && limits.is_empty() {
+        return Err(Err::Missing("usage numbers in usageBreakdownList".into()));
     }
     Ok(limits)
 }
@@ -1524,6 +1695,11 @@ fn nous_limits(data: &Value) -> Result<Vec<Value>, Err> {
                 bar["extra"] = json!(true); // only top-tier models stop at this one: others stay usable
             }
             limits.push(bar);
+        }
+        // Gauges present but none with a numeric used_bp is a changed format, not "no plan":
+        // error so the cache is kept — an Ok with [] would say "no active plan" and wipe it.
+        if limits.is_empty() {
+            return Err(Err::Missing("gauges with used_bp".into()));
         }
         return Ok(limits);
     }
@@ -1620,22 +1796,43 @@ fn openrouter_dirs() -> Vec<String> {
     vec!["openrouter".into()] // one account, found by openrouter_key()
 }
 
+/// Error text that is safe to show on the card and print to stderr. Parser messages (num(), text(),
+/// ts(), ts_str(), …) quote the reply's values, which can hold an email or token, and so can a CLI's
+/// own error line, so only complete known-safe messages get through; everything else reads as
+/// "unexpected value in the reply". Affix checks are deliberately NOT used: a raw message that
+/// merely ends with " timed out" (e.g. fx's `[credits] error: … timed out`) would pass them. The
+/// one prefix kept is http_err's own format, built only from the status code and its canonical
+/// reason — never from reply data.
+fn clean_other(m: &str) -> String {
+    let safe = m.starts_with("HTTP Error ")
+        || matches!(
+            m,
+            "updates after next claude use" | "updates after next codex use" | "updates after next grok use"
+                | "updates after next kiro-cli use" | "updates after next hermes use"
+                | "updates after next opencode use" | "updates after next Antigravity use"
+                | "fx timed out" | "fx CLI not found" | "fx credits failed" | "no data returned by gateway"
+                | "crashed while reading the reply" | "Antigravity CLI didn't answer"
+                | "Antigravity sent no quota numbers" | "output too large"
+        );
+    if safe { m.to_string() } else { "unexpected value in the reply".into() }
+}
+
 /// Short error text for the widget; a bare missing key would just print the key.
 fn why(name: &str, e: &Err) -> String {
     match e {
         Err::Missing(k) => format!("{name} changed its usage page (no {k})"),
-        Err::Other(m) => m.clone(),
+        // The stdout `error` is shown unblurred on the card and in the tray, so it gets the same
+        // cleaning as stderr: no raw reply values (an email or token) in it.
+        Err::Other(m) => clean_other(m),
         Err::NotFound => "No such file or directory".into(),
     }
 }
 
-/// For stderr diagnostics: the error kind only. Parser messages (num(), ts_str()) quote the reply's
-/// values, which can hold an email or token, so only key names and HTTP statuses get through.
+/// For stderr diagnostics: the error kind only, via the same safe-message rule as the card.
 fn diag(e: &Err) -> String {
     match e {
         Err::Missing(k) => format!("no {k}"),
-        Err::Other(m) if m.starts_with("HTTP Error ") => m.clone(),
-        Err::Other(_) => "unexpected value in the reply".into(),
+        Err::Other(m) => clean_other(m),
         Err::NotFound => "not found".into(),
     }
 }
@@ -1652,7 +1849,7 @@ fn migrate_cache(cache: &mut Map<String, Value>) {
 }
 
 /// Provider names after a --skip arg (comma separated); their logins and APIs are never touched.
-fn skipped(argv: &[String]) -> HashSet<String> {
+pub fn skipped(argv: &[String]) -> HashSet<String> {
     for (i, a) in argv.iter().enumerate() {
         if a == "--skip" && i + 1 < argv.len() {
             return argv[i + 1]
@@ -1679,8 +1876,11 @@ fn cache_lock(path: &str) -> io::Result<fs::File> {
             fs::create_dir_all(dir)?;
         }
     }
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(format!("{path}.lock"))
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(format!("{path}.lock"))
 }
 
 /// Re-read the cache, migrate old keys, and apply this run's updates. Two widgets used to each
@@ -1705,7 +1905,13 @@ fn cache_merge(path: &str, updates: &Map<String, Value>) {
         let mut v = v.clone();
         // An update with no `tickets` (Codex session-log fallback) keeps the newest stored count,
         // but only the same account's: another login may have been saved under this dir since.
-        let stored = cache.get(k).filter(|c| c.get("account") == v.get("account")).and_then(|c| c.get("tickets"));
+        let stored = cache
+            .get(k)
+            .filter(|c| {
+                let (id, id_expected) = row_cache_id(k);
+                same_account(c, v.get("account"), id.as_deref(), id_expected)
+            })
+            .and_then(|c| c.get("tickets"));
         if let (Some(o), Some(t)) = (v.as_object_mut(), stored) {
             o.entry("tickets").or_insert_with(|| t.clone());
         }
@@ -1725,11 +1931,40 @@ fn cache_write(path: &str, cache: &Map<String, Value>) -> io::Result<()> {
     }
     let tmp = format!("{path}.{}", std::process::id());
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    // 0600: it holds account emails.
-    fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?
-        .write_all(serde_json::to_string(cache)?.as_bytes())?;
-    fs::rename(tmp, path)
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    // 0600: it holds account emails. (Windows: the profile dir is already private to the user.)
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    // Any error in this block — not only the rename (an antivirus or indexer holding the cache on
+    // Windows, a full disk mid-write) — must not leave the temp file behind: it holds account
+    // emails, and each tray run has its own pid, so they would pile up in ~/.cache.
+    let res = (|| {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(serde_json::to_string(cache)?.as_bytes())?;
+        f.sync_all()?; // the rename must not publish a not-yet-flushed file
+        fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Clamp a numeric `used` to 0..100 once, where the rows are built: a provider sending 120 or -5
+/// (a fraction over 1, spent over total) must not draw a bar wider than its track or a negative
+/// remaining. A null `used` (no measurement) stays null.
+fn clamp_used(limits: &mut [Value]) {
+    for l in limits.iter_mut() {
+        if let Some(o) = l.as_object_mut() {
+            if let Some(u) = o.get("used").and_then(Value::as_f64) {
+                let c = u.clamp(0.0, 100.0);
+                if c != u {
+                    o.insert("used".into(), json!(c));
+                }
+            }
+        }
+    }
 }
 
 /// Printed JSON only: a limit with a numeric `used` whose reset has passed reads as refilled (used 0),
@@ -1755,30 +1990,213 @@ fn row_is_stale(name: &str, tickets: &Option<i64>) -> bool {
     name == "Codex" && tickets.is_none()
 }
 
-fn main() {
-    type Provider = (&'static str, fn(&str) -> Fetch, fn() -> Vec<String>);
+type Provider = (&'static str, fn(&str) -> Fetch, fn() -> Vec<String>);
+const PROVIDERS: [Provider; 10] = [
+    ("Claude", claude, claude_dirs),
+    ("Codex", codex, codex_dirs),
+    ("Grok Build", grok, grok_dirs),
+    ("Antigravity", antigravity, antigravity_dirs),
+    ("OpenRouter", openrouter, openrouter_dirs),
+    ("Mistral", mistral, mistral_dirs),
+    ("OpenCode", opencode, opencode_dirs),
+    ("fx", fx, fx_dirs),
+    ("Kiro", kiro, kiro_dirs),
+    ("Nous", nous, nous_dirs),
+];
+
+/// Every provider the helper knows, in fetch order (the tray's Settings window lists them).
+pub fn provider_names() -> impl Iterator<Item = &'static str> {
+    PROVIDERS.iter().map(|p| p.0)
+}
+
+/// A fetch thread's row. A panic (a parser meeting a reply shape it didn't expect) becomes that
+/// account's error, so its cached numbers still show and the other accounts are unaffected —
+/// the tray app runs this in-process and must not die with it.
+fn joined(name: &'static str, d: &str, row: std::thread::Result<(&'static str, String, Fetch)>) -> (&'static str, String, Fetch) {
+    row.unwrap_or_else(|_| (name, d.to_string(), other("crashed while reading the reply")))
+}
+
+/// The limits a stale (session-log) row shows: the same account's cached limits when the cache
+/// entry is a live fetch (it carries `fetched`), else the log's own numbers. Either way the stale
+/// row is never written back to the cache, so it cannot overwrite a newer live entry — the session
+/// logs on disk are its own persistence.
+fn stale_limits(cache_entry: Option<&Value>, log_limits: Vec<Value>) -> Vec<Value> {
+    cache_entry
+        .filter(|c| c.get("fetched").and_then(Value::as_f64).is_some())
+        .and_then(|c| c.get("limits").and_then(Value::as_array).cloned())
+        .unwrap_or(log_limits)
+}
+
+/// The same account's cache entry. When the row has a verifiable id (Codex's `account_id`, which a
+/// malformed `id_token` can't blank), match on it; older entries without an `id` fall back to the
+/// label — but an empty label proves nothing, so it matches nothing.
+/// `id_expected` says the provider captures an identity (Codex), so a blank label is unverifiable
+/// and must match nothing; providers with no identity mechanism have a legitimately blank label
+/// and keep matching blank-label entries. Entries without an `id` (older cache) fall back to the
+/// label whenever it is nonempty.
+fn same_account(c: &Value, account: Option<&Value>, id: Option<&str>, id_expected: bool) -> bool {
+    let label_ok = matches!(account, Some(a) if a.is_string() && !a.as_str().unwrap_or("").is_empty());
+    match id.filter(|i| !i.is_empty()) {
+        Some(id) => match c.get("id").and_then(Value::as_str) {
+            Some(cid) => cid == id,
+            None => label_ok && c.get("account") == account,
+        },
+        None => (label_ok || !id_expected) && c.get("account") == account,
+    }
+}
+
+/// The verifiable cache identity each fetch captured from the login file it read, keyed by
+/// "Provider:dir" (see `note_cache_id`). row() looks these up after the fetches instead of
+/// re-reading the files, so a login swapped mid-run can't attach another account's id to this
+/// row's numbers. Cache-only — never printed in the provider row.
+static CACHE_IDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn cache_ids() -> &'static Mutex<HashMap<String, String>> {
+    CACHE_IDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record the id a fetch captured from its own login-file snapshot (Codex's `account_id`, the id
+/// the usage API is called with). The key is inserted even for a blank id: its presence marks the
+/// provider as one that captures an identity, so a blank label is treated as unverifiable.
+/// Cleared at the start of every report() run.
+fn note_cache_id(name: &str, d: &str, id: String) {
+    if let Ok(mut m) = cache_ids().lock() {
+        m.insert(format!("{name}:{d}"), id);
+    }
+}
+
+/// This run's captured identity for a row, plus whether the provider captures one at all.
+fn row_cache_id(cache_key: &str) -> (Option<String>, bool) {
+    match cache_ids().lock() {
+        Ok(m) => (m.get(cache_key).cloned(), m.contains_key(cache_key)),
+        Err(_) => (None, false),
+    }
+}
+
+/// The fixed reset-window lengths (seconds) the pace marker needs, by provider and limit name.
+/// Cache entries written before `window` was reported lack it, and the error path below shows
+/// them verbatim — backfill the static ones there, so a cached row keeps its marker until the
+/// next successful fetch rewrites the cache with the field.
+fn known_window(provider: &str, limit: &str) -> Option<i64> {
+    match (provider, limit) {
+        ("Claude", "Session") => Some(5 * 3600),
+        ("Claude", "Weekly" | "Weekly Opus" | "Weekly Sonnet") => Some(7 * 86400),
+        ("Grok Build", "Weekly") => Some(7 * 86400),
+        _ => None,
+    }
+}
+
+/// One account's printed row plus its cache update, from its fetch and the start-of-run cache.
+/// `None` = don't show the row at all (no login file). The update is `None` when the cache must be
+/// left alone: error rows (they only read it) and stale rows (see stale_limits).
+fn row(
+    name: &'static str,
+    d: &str,
+    fetched: &Fetch,
+    cache: &Map<String, Value>,
+    now: f64,
+) -> Option<(Value, Option<Value>)> {
+    let cache_key = format!("{name}:{d}");
+    let mut provider = Map::new();
+    provider.insert("name".into(), name.into());
+    match fetched {
+        Ok((account, limits, tickets)) => {
+            let stale = row_is_stale(name, tickets);
+            let fallback_tickets = tickets.is_none();
+            let (id, id_expected) = row_cache_id(&cache_key);
+            let account_v = Value::String(account.clone());
+            // The same account's cache entry, if any (another login may have been saved under this dir since).
+            let cached = cache
+                .get(&cache_key)
+                .filter(|c| same_account(c, Some(&account_v), id.as_deref(), id_expected));
+            // The Codex session-log fallback has no count: keep the last one rather than hide it.
+            let tickets = match tickets {
+                Some(t) => json!(t),
+                None => cached.and_then(|c| c.get("tickets")).cloned().unwrap_or(json!(0)),
+            };
+            let mut limits = if stale { stale_limits(cached, limits.clone()) } else { limits.clone() };
+            clamp_used(&mut limits); // a numeric used outside 0..100 must not overflow the bar
+            let no_plan = limits.is_empty();
+            let entry = json!({"account": account, "limits": limits, "tickets": tickets});
+            provider.extend(entry.as_object().cloned().unwrap_or_default());
+            // No limits at all (e.g. the plan lapsed): say so instead of an empty card. Cache keeps [] so
+            // an old bar never comes back as "last known numbers".
+            if no_plan {
+                provider.insert("error".into(), "no active plan".into());
+            }
+            // Session-log numbers are from the last CLI run, not this fetch: say so, so the widget can
+            // leave the row out of its picks and refill checks (fresh rows stay eligible).
+            if stale {
+                provider.insert("stale".into(), json!(true));
+            }
+            let update = if stale {
+                None
+            } else {
+                let mut update = entry.clone();
+                if let Some(id) = id.as_deref().filter(|i| !i.is_empty()) {
+                    // Verifiable identity, stored in the cache only — the provider row above never carries it.
+                    update["id"] = json!(id);
+                }
+                if fallback_tickets {
+                    // Let cache_merge keep the count another widget wrote since startup.
+                    if let Some(o) = update.as_object_mut() {
+                        o.remove("tickets");
+                    }
+                }
+                // Marks the entry as a live fetch, which stale_limits looks for.
+                update["fetched"] = json!(now);
+                Some(update)
+            };
+            Some((Value::Object(provider), update))
+        }
+        Err(Err::NotFound) => None, // not installed / not an account dir: just don't show it
+        Err(e) => {
+            // Usage endpoints rate-limit (429); last good numbers still count down correctly.
+            let last = cache.get(&cache_key).and_then(Value::as_object).cloned();
+            provider.extend(last.unwrap_or_else(|| {
+                json!({"account": "", "limits": []}).as_object().cloned().unwrap_or_default()
+            }));
+            // The cache-only identity must never reach the widget/tray output (error rows included).
+            provider.remove("id");
+            if let Some(ls) = provider.get_mut("limits").and_then(Value::as_array_mut) {
+                clamp_used(ls);
+                for l in ls.iter_mut() {
+                    // an old cache can still carry `window` on OpenRouter's key cap (written before
+                    // pay-as-you-go money lost it): drop it so the bar can't keep drawing a marker
+                    if name == "OpenRouter" {
+                        if let Some(o) = l.as_object_mut() {
+                            o.remove("window");
+                        }
+                    }
+                    // a cache entry from before `window` existed still gets the marker on its fixed windows
+                    if l.get("window").is_none() {
+                        if let Some(w) = known_window(name, &str_of(l.get("name"))) {
+                            l["window"] = json!(w);
+                        }
+                    }
+                }
+            }
+            provider.insert("error".into(), why(name, e).into());
+            Some((Value::Object(provider), None))
+        }
+    }
+}
+
+/// Fetch every account (minus `skip`), merge the cache, and return the JSON the widget draws.
+pub fn report(skip: &HashSet<String>) -> Value {
     type Task = (&'static str, String, fn(&str) -> Fetch);
     type Row = (&'static str, String, Fetch);
-    let providers: [Provider; 10] = [
-        ("Claude", claude, claude_dirs),
-        ("Codex", codex, codex_dirs),
-        ("Grok Build", grok, grok_dirs),
-        ("Antigravity", antigravity, antigravity_dirs),
-        ("OpenRouter", openrouter, openrouter_dirs),
-        ("Mistral", mistral, mistral_dirs),
-        ("OpenCode", opencode, opencode_dirs),
-        ("fx", fx, fx_dirs),
-        ("Kiro", kiro, kiro_dirs),
-        ("Nous", nous, nous_dirs),
-    ];
     let cache_path = format!("{}/.cache/leftovers.json", home());
     let mut cache = cache_read(&cache_path);
     migrate_cache(&mut cache);
-    let skip = skipped(&env::args().collect::<Vec<_>>());
+    // This run's fetches repopulate the captured cache identities (note_cache_id).
+    if let Ok(mut m) = cache_ids().lock() {
+        m.clear();
+    }
     let mut result = vec![];
     let mut updates = Map::new();
     let mut tasks: Vec<Task> = vec![];
-    for (name, fetch, dirs) in providers {
+    for (name, fetch, dirs) in PROVIDERS {
         if skip.contains(name) {
             continue; // unticked in the widget's Configure…: not even its login gets read
         }
@@ -1800,66 +2218,23 @@ fn main() {
             let job = || (*name, d.clone(), fetch(d));
             std::thread::Builder::new().spawn_scoped(s, job).map_err(|_| job())
         }).collect();
-        handles.into_iter().map(|h| h.map_or_else(|row| row, |h| h.join().expect("fetch thread panicked"))).collect()
+        handles.into_iter().zip(&tasks).map(|(h, (name, d, _))| h.map_or_else(|row| row, |h| joined(name, d, h.join()))).collect()
     });
     for (name, d, fetched) in fetched {
-        {
-            let cache_key = format!("{name}:{d}");
-            let mut provider = Map::new();
-            provider.insert("name".into(), name.into());
-            match fetched {
-                Ok((account, limits, tickets)) => {
-                    let fallback_tickets = tickets.is_none();
-                    let stale = row_is_stale(name, &tickets);
-                    // The Codex session-log fallback has no count: keep the last one rather than hide it.
-                    let tickets = tickets.map_or_else(
-                        || {
-                            let same = |c: &&Value| c.get("account").and_then(Value::as_str) == Some(account.as_str());
-                            cache.get(&cache_key).filter(same).and_then(|c| c.get("tickets")).cloned().unwrap_or(json!(0))
-                        },
-                        Value::from,
-                    );
-                    let no_plan = limits.is_empty();
-                    let entry = json!({"account": account, "limits": limits, "tickets": tickets});
-                    provider.extend(entry.as_object().cloned().unwrap_or_default());
-                    // No limits at all (e.g. the plan lapsed): say so instead of an empty card. Cache keeps [] so
-                    // an old bar never comes back as "last known numbers".
-                    if no_plan {
-                        provider.insert("error".into(), "no active plan".into());
-                    }
-                    // Session-log numbers are from the last CLI run, not this fetch: say so, so
-                    // the widget can leave the row out of its "best pick" (fresh rows stay eligible).
-                    if stale {
-                        provider.insert("stale".into(), json!(true));
-                    }
-                    let mut update = entry.clone();
-                    if fallback_tickets {
-                        // Let cache_merge keep the count another widget wrote since startup.
-                        if let Some(o) = update.as_object_mut() {
-                            o.remove("tickets");
-                        }
-                    }
-                    updates.insert(cache_key.clone(), update);
-                    cache.insert(cache_key, entry);
-                }
-                Err(Err::NotFound) => continue, // not installed / not an account dir: just don't show it
-                Err(e) => {
-                    // Usage endpoints rate-limit (429); last good numbers still count down correctly.
-                    let last = cache.get(&cache_key).and_then(Value::as_object).cloned();
-                    provider.extend(last.unwrap_or_else(|| {
-                        json!({"account": "", "limits": []}).as_object().cloned().unwrap_or_default()
-                    }));
-                    provider.insert("error".into(), why(name, &e).into());
-                }
-            }
+        let cache_key = format!("{name}:{d}");
+        if let Some((mut provider, update)) = row(name, &d, &fetched, &cache, now()) {
             if let Some(limits) = provider.get_mut("limits") {
                 refill_passed(limits, now());
             }
-            result.push(Value::Object(provider));
+            if let Some(update) = update {
+                updates.insert(cache_key.clone(), update.clone());
+                cache.insert(cache_key, update);
+            }
+            result.push(provider);
         }
     }
     cache_merge(&cache_path, &updates);
-    println!("{}", json!({"providers": result}));
+    json!({"providers": result})
 }
 
 #[cfg(test)]
@@ -1999,10 +2374,6 @@ mod tests {
         );
         no_window(fx_limits("[credits] balance=1\n[credits] used=1\n").unwrap(), "fx");
         no_window(
-            kiro_limits(&json!({"usageBreakdownList": [{"displayNamePlural": "Credits", "currentUsage": 1, "usageLimit": 2, "nextDateReset": 3}]})).unwrap(),
-            "kiro",
-        );
-        no_window(
             nous_limits(&json!({"usage_window": {"gauges": [{"id": "d", "used_bp": 100, "resets_at_ms": 1798761600000i64}]}, "subscription": {}})).unwrap(),
             "nous gauges",
         );
@@ -2011,12 +2382,28 @@ mod tests {
         no_window(grok_limits(&monthly).unwrap(), "grok monthly");
         monthly["currentPeriod"]["type"] = json!("USAGE_PERIOD_TYPE_WEEKLY");
         assert_eq!(grok_limits(&monthly).unwrap()[0]["window"], json!(604800));
-        // OpenRouter's daily/weekly key limits: only "this month" is a calendar month
+        // OpenRouter's key budget is a spend cap on prepaid credits (pay-as-you-go), not a plan
+        // allowance: no key limit (daily/weekly/monthly) gets a window, so no pace marker
         let credits = json!({"total_credits": 20, "total_usage": 4.9});
-        for p in ["daily", "weekly"] {
+        for p in ["daily", "weekly", "monthly"] {
             let info = json!({"limit": 20, "limit_reset": p, "limit_remaining": 18.5});
             no_window(openrouter_limits(&credits, &info, utc(2026, 11, 6, 18, 30)).unwrap(), &format!("openrouter {p}"));
         }
+        // Kiro's plan credits reset at 00:00 UTC on the 1st: a calendar-month window, like Mistral's
+        let kiro_now = utc(2026, 12, 9, 12, 0);
+        let kiro = kiro_limits(
+            &json!({"usageBreakdownList": [{"displayNamePlural": "Credits", "currentUsage": 1, "usageLimit": 2, "nextDateReset": 1798761600.0}]}),
+            kiro_now,
+        )
+        .unwrap();
+        assert_eq!(kiro[0]["window"], json!((utc(2027, 1, 1, 0, 0) - utc(2026, 12, 1, 0, 0)) as i64)); // Dec 1st to Jan 1st
+        // a reset that isn't a month boundary still measures from the 1st, like Mistral's
+        assert_eq!(
+            kiro_limits(&json!({"usageBreakdownList": [{"displayNamePlural": "Credits", "currentUsage": 1, "usageLimit": 2, "nextDateReset": utc(2026, 12, 20, 0, 0)}]}), kiro_now).unwrap()[0]["window"],
+            json!((utc(2026, 12, 20, 0, 0) - utc(2026, 12, 1, 0, 0)) as i64)
+        );
+        // no nextDateReset (e.g. the trial bar): no window
+        assert!(kiro_limits(&json!({"usageBreakdownList": [{"displayNamePlural": "Credits", "currentUsage": 1, "usageLimit": 2}]}), kiro_now).unwrap()[0].get("window").is_none());
         // Claude's extra `limits`-list windows: only the fixed Session/Weekly keys have a length
         let (limits, _) = claude_parse(
             &json!({"limits": [{"kind": "weekly_scoped", "group": "weekly", "percent": 5, "scope": {"model": {"display_name": "Fable"}}}]}),
@@ -2038,8 +2425,7 @@ mod tests {
             openrouter_limits(&credits, &info, now).unwrap(),
             vec![
                 json!({"name": "Credits", "used": 24.5, "resets": null, "value": "$15.10 left"}),
-                json!({"name": "Key this month", "used": 7.5, "resets": next_reset(Some("month"), now), "value": "$1.50/$20",
-                    "window": 2592000}), // Nov 1st to Dec 1st
+                json!({"name": "Key this month", "used": 7.5, "resets": next_reset(Some("month"), now), "value": "$1.50/$20"}), // no window: prepaid credits, not a plan allowance
             ]
         );
         info["include_byok_in_limit"] = json!(true);
@@ -2073,13 +2459,47 @@ mod tests {
     }
 
     #[test]
+    fn cursor_dashboard_usage() {
+        // GetCurrentPeriodUsage's reply for a Grok Build week (Dec 5 18:59:33 UTC -> Dec 12, epoch ms):
+        // one Weekly bar with the cycle end as reset and the cycle length as window (pace marker)
+        let data = json!({
+            "billingCycleStart": 1796497173000i64,
+            "billingCycleEnd": 1797101973000i64,
+            "planUsage": {"totalPercentUsed": 42.0, "autoPercentUsed": 41.5, "apiPercentUsed": 0.5}
+        });
+        assert_eq!(
+            cursor_limits(&data).unwrap(),
+            vec![json!({"name": "Weekly", "used": 42.0, "resets": 1797101973.0, "window": 604800})]
+        );
+        // total missing: the auto percent is the fallback; apiPercentUsed (pay-as-you-go) is never this bar
+        let auto = json!({"billingCycleStart": 1796497173000i64, "billingCycleEnd": 1797101973000i64, "planUsage": {"autoPercentUsed": 17.25}});
+        assert_eq!(cursor_limits(&auto).unwrap()[0]["used"], json!(17.25));
+        // a month-long cycle names the bar Monthly, still with the cycle as its window
+        let month = json!({"billingCycleStart": 1796083200000i64, "billingCycleEnd": 1798761600000i64, "planUsage": {"totalPercentUsed": 8}});
+        let l = &cursor_limits(&month).unwrap()[0];
+        assert_eq!(l["name"], json!("Monthly"));
+        assert_eq!(l["window"], json!(2678400));
+        assert_eq!(l["resets"], json!(1798761600.0));
+        // no cycle bounds: the used percent stays, but no reset and no window (no marker)
+        let bare = json!({"planUsage": {"totalPercentUsed": 3}});
+        assert_eq!(cursor_limits(&bare).unwrap(), vec![json!({"name": "Weekly", "used": 3.0, "resets": null})]);
+        // ISO strings work too (reset_secs reads them)
+        let iso = json!({"billingCycleStart": "2026-12-05T18:59:33Z", "billingCycleEnd": "2026-12-12T18:59:33Z", "planUsage": {"totalPercentUsed": 1}});
+        assert_eq!(cursor_limits(&iso).unwrap()[0]["window"], json!(604800));
+        // no planUsage (or no percent in it) is a changed page, not "no active plan": the cache is kept
+        assert_eq!(cursor_limits(&json!({})), Err(Err::Missing("planUsage".into())));
+        assert_eq!(cursor_limits(&json!({"planUsage": {}})), Err(Err::Missing("planUsage percent".into())));
+    }
+
+    #[test]
     fn errors_and_args() {
         assert_eq!(
             why("Grok Build", &Err::Missing("creditUsagePercent".into())),
             "Grok Build changed its usage page (no creditUsagePercent)"
         );
         assert_eq!(why("Grok Build", &Err::Missing(String::new())), "Grok Build changed its usage page (no )");
-        assert_eq!(why("Codex", &Err::Other("login expired".into())), "login expired");
+        // an Err::Other that isn't a known-safe message is cleaned, not passed through
+        assert_eq!(why("Codex", &Err::Other("login expired".into())), "unexpected value in the reply");
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
         assert_eq!(skipped(&a(&["limits.py", "--skip", "Grok,Codex"])), set(&["Grok Build", "Codex"]));
@@ -2574,13 +2994,166 @@ mod tests {
     }
 
     #[test]
-    fn cmp_json_ordering() {
-        assert_eq!(cmp_json(&json!("b"), &json!("a")), Ordering::Greater);
-        assert_eq!(cmp_json(&json!(2), &json!(10)), Ordering::Less);
-        // mixed types can't happen inside one auth.json; non-numbers just sort before numbers
-        assert_eq!(cmp_json(&json!("5"), &json!(5)), Ordering::Less);
-        assert_eq!(cmp_json(&json!(5), &json!("5")), Ordering::Greater);
-        assert_eq!(cmp_json(&json!(null), &json!(null)), Ordering::Equal);
+    fn when_compares_instants_not_text() {
+        // mixed offsets compared as text get it wrong ('.' < 'Z'); parsed, they are instants
+        assert!(when(&json!("2026-11-14T18:59:33.334+00:00")) > when(&json!("2026-11-14T18:59:33Z")));
+        assert_eq!(when(&json!("2026-11-14T18:59:33.334+00:00")), Some(t("2026-11-14T18:59:33.334Z")));
+        assert_eq!(when(&json!("2026-11-14T20:59:33.334+02:00")), when(&json!("2026-11-14T18:59:33.334Z")));
+        assert_eq!(when(&json!(1798000000)), Some(1798000000.0));
+        assert_eq!(when(&json!(null)), None);
+        assert_eq!(when(&json!("garbage")), None);
+    }
+
+    #[test]
+    fn grok_active_picks_the_latest_login_by_instant() {
+        // string-compare would rank the ".334+00:00" entry below the "Z" one; parsed, the +02:00
+        // entry is the same instant as the .334Z one, so a genuinely later one must win
+        let file = json!({
+            "old": {"expires_at": "2026-11-14T18:59:33Z", "key": {"token": "k1"}, "email": "a@x"},
+            "newer": {"expires_at": "2026-11-14T18:59:33.334+00:00", "key": {"token": "k2"}, "email": "b@x"},
+            "newest": {"expires_at": "2026-11-14T21:00:00+02:00", "key": {"token": "k3"}, "email": "c@x"},
+            "broken": {"expires_at": 12345, "key": {"token": "k4"}},
+        });
+        assert_eq!(grok_active(&file).unwrap().unwrap()["email"], json!("c@x"));
+        // equal instants in different offsets: the first one wins (no strict >)
+        let tie = json!({
+            "a": {"expires_at": "2026-11-14T20:59:33.334+02:00", "email": "a@x"},
+            "b": {"expires_at": "2026-11-14T18:59:33.334Z", "email": "b@x"},
+        });
+        assert_eq!(grok_active(&tie).unwrap().unwrap()["email"], json!("a@x"));
+        // an unreadable expiry never wins over one that parses
+        let file2 = json!({"a": {"expires_at": "garbage"}, "b": {"expires_at": "2026-11-14T18:59:33Z"}});
+        assert_eq!(grok_active(&file2).unwrap().unwrap()["expires_at"], json!("2026-11-14T18:59:33Z"));
+        assert_eq!(grok_active(&json!({})).unwrap(), None);
+        assert_eq!(grok_active(&json!({"a": {}})), Err(Err::Missing("expires_at".into())));
+    }
+
+    #[test]
+    fn used_is_clamped_to_0_100() {
+        let now = 0.0;
+        let row_of = |used: Value| row("fx", "/h/.fx", &Ok((String::new(), vec![json!({"name": "X", "used": used, "resets": null})], None)), &Map::new(), now).unwrap();
+        // over 100 (a fraction over 1, spent over total) clamps to 100, in the row and the cache update
+        let (provider, update) = row_of(json!(150.0));
+        assert_eq!(provider["limits"][0]["used"], json!(100.0));
+        assert_eq!(update.unwrap()["limits"][0]["used"], json!(100.0));
+        // negative clamps to 0
+        assert_eq!(row_of(json!(-5.0)).0["limits"][0]["used"], json!(0.0));
+        // null stays null (no measurement)
+        assert_eq!(row_of(json!(null)).0["limits"][0]["used"], Value::Null);
+        // the cached limits an error row shows are clamped too
+        let mut cache = Map::new();
+        cache.insert("fx:/h/.fx".to_string(), json!({"account": "", "limits": [{"name": "X", "used": 250.0, "resets": null}]}));
+        let (provider, update) = row("fx", "/h/.fx", &Err(Err::Other("HTTP Error 429: Too Many Requests".into())), &cache, now).unwrap();
+        assert_eq!(provider["limits"][0]["used"], json!(100.0));
+        assert!(update.is_none());
+    }
+
+    #[test]
+    fn error_row_keeps_window_on_cached_limits() {
+        let now = utc(2026, 12, 9, 22, 0);
+        let err = Err(Err::Other("HTTP Error 429: Too Many Requests".into()));
+        // a cache entry written after `window` existed: the error row shows it verbatim
+        let mut cache = Map::new();
+        cache.insert(
+            "Claude:/h/.claude".to_string(),
+            json!({"account": "a@e", "limits": [
+                {"name": "Session", "used": 12.0, "resets": now + 16000.0, "window": 18000},
+                {"name": "Weekly", "used": 40.0, "resets": now + 200000.0, "window": 604800},
+            ]}),
+        );
+        let (provider, _) = row("Claude", "/h/.claude", &err, &cache, now).unwrap();
+        assert_eq!(provider["limits"][0]["window"], json!(18000));
+        assert_eq!(provider["limits"][1]["window"], json!(604800));
+        // a cache entry from BEFORE `window` was reported (e.g. Claude has been 429ing since):
+        // the fixed windows are static, so the error row backfills them and keeps the marker
+        let mut old = Map::new();
+        old.insert(
+            "Claude:/h/.claude".to_string(),
+            json!({"account": "a@e", "limits": [
+                {"name": "Session", "used": 1.0, "resets": now + 16000.0},
+                {"name": "Weekly", "used": 42.0, "resets": now + 200000.0},
+                {"name": "Weekly Opus", "used": 7.0, "resets": now + 300000.0},
+                {"name": "Weekly Fable", "used": 5.0, "resets": now + 300000.0, "extra": true}, // an extra window: no length known
+            ]}),
+        );
+        let (provider, _) = row("Claude", "/h/.claude", &err, &old, now).unwrap();
+        assert_eq!(provider["limits"][0]["window"], json!(18000));
+        assert_eq!(provider["limits"][1]["window"], json!(604800));
+        assert_eq!(provider["limits"][2]["window"], json!(604800));
+        assert!(provider["limits"][3].get("window").is_none(), "extra windows keep no length, like a live fetch");
+        // Grok Build's weekly bar gets its 7d window backfilled the same way
+        let mut grok = Map::new();
+        grok.insert("Grok Build:/h/.grok".to_string(), json!({"account": "", "limits": [{"name": "Weekly", "used": 21.0, "resets": now + 500000.0}]}));
+        let (provider, _) = row("Grok Build", "/h/.grok", &err, &grok, now).unwrap();
+        assert_eq!(provider["limits"][0]["window"], json!(604800));
+        // pay-as-you-go money never gets one: OpenRouter's key budget is marker-less even cached —
+        // including a cache entry written before the fix, which still carries `window` on the key cap
+        let mut or = Map::new();
+        or.insert("OpenRouter:openrouter".to_string(), json!({"account": "", "limits": [
+            {"name": "Credits", "used": 32.9, "resets": null, "value": "$13.42 left"},
+            {"name": "Key this month", "used": 3.5, "resets": utc(2027, 1, 1, 0, 0), "value": "$0.70/$20", "window": 2678400},
+        ]}));
+        let (provider, _) = row("OpenRouter", "openrouter", &err, &or, now).unwrap();
+        assert!(provider["limits"].as_array().unwrap().iter().all(|l| l.get("window").is_none()),
+            "a cached OpenRouter window must be dropped on the error row, not drawn");
+    }
+
+    #[test]
+    fn empty_but_present_replies_are_format_changes_not_no_plan() {
+        // Kiro: a null/non-array list, or a non-empty one without any numbers, errors instead of
+        // returning [] ("no active plan" would wipe the cache); an empty list is a real no-plan
+        assert_eq!(kiro_limits(&json!({"usageBreakdownList": null}), 0.0), Err(Err::Missing("usageBreakdownList".into())));
+        assert_eq!(kiro_limits(&json!({"usageBreakdownList": {}}), 0.0), Err(Err::Missing("usageBreakdownList".into())));
+        assert_eq!(
+            kiro_limits(&json!({"usageBreakdownList": [{"displayNamePlural": "Credits"}]}), 0.0),
+            Err(Err::Missing("usage numbers in usageBreakdownList".into()))
+        );
+        assert_eq!(kiro_limits(&json!({"usageBreakdownList": []}), 0.0).unwrap(), Vec::<Value>::new());
+        // Nous: gauges present but none with a numeric used_bp
+        assert_eq!(
+            nous_limits(&json!({"usage_window": {"gauges": [{"id": "bad", "label": "Bad"}]}, "subscription": {}})),
+            Err(Err::Missing("gauges with used_bp".into()))
+        );
+        // OpenCode: {"usage": {}} has no window keys
+        assert_eq!(opencode_limits(&json!({"usage": {}})), Err(Err::Missing("usage windows".into())));
+    }
+
+    #[test]
+    fn one_bad_optional_field_does_not_fail_the_provider() {
+        // Claude: a numeric `ends_at` in one grant must not fail the whole parse
+        let now = utc(2026, 11, 10, 0, 0);
+        let data = json!({"cedar_ember": {"eligible": true, "grants": [
+            {"usable_now": true, "resets_left": 2, "ends_at": 1798761600},
+            {"usable_now": true, "resets_left": 3, "ends_at": "2026-12-01T00:00:00Z"}
+        ]}});
+        assert_eq!(claude_parse(&data, now).unwrap().1, 5); // both grants count now
+        // Codex: an odd id_token loses only the email label, not the live fetch or the log fallback
+        let d = tmp("codex-odd-id");
+        let p = d.to_str().unwrap();
+        fs::write(d.join("auth.json"), r#"{"tokens": {"id_token": "not-a-jwt"}}"#).unwrap();
+        fs::create_dir_all(d.join("sessions/2026/11/08")).unwrap();
+        fs::write(
+            d.join("sessions/2026/11/08/rollout-a.jsonl"),
+            r#"{"payload":{"rate_limits":{"primary":{"window_minutes":43200,"used_percent":20,"resets_at":1794000000}}}}"#,
+        )
+        .unwrap();
+        let (account, limits, tickets) = super::codex(p).unwrap();
+        assert_eq!(account, ""); // no email, but the fallback still ran
+        assert_eq!(limits, vec![json!({"name": "Monthly", "used": 20, "resets": 1794000000, "window": 2592000})]);
+        assert_eq!(tickets, None);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cache_write_error_leaves_no_temp_file() {
+        // the temp path occupied (here: by a directory) makes the open fail: the error is returned
+        // and the cleanup runs on every error path, not just a failed rename
+        let d = tmp("cachewrite2");
+        let path = d.join("leftovers.json");
+        let path = path.to_str().unwrap();
+        fs::create_dir_all(d.join(format!("leftovers.json.{}", std::process::id()))).unwrap();
+        assert!(cache_write(path, &Map::new()).is_err());
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -2598,7 +3171,7 @@ mod tests {
         let p = d.to_str().unwrap();
         assert_eq!(dirs_with_prefix(p, ".claude"), vec![format!("{p}/.claude-2"), format!("{p}/.claude-3")]);
         assert_eq!(dirs_with_prefix(p, ".nonexistent"), Vec::<String>::new());
-        assert_eq!(star_sub(p, "shadow"), vec![d.join("a/shadow").to_string_lossy().into_owned()]);
+        assert_eq!(star_sub(p, "shadow"), vec![d.join("a").join("shadow").to_string_lossy().into_owned()]);
         assert_eq!(star_sub(p, "nothing"), Vec::<String>::new());
         let _ = fs::remove_dir_all(&d);
     }
@@ -2642,14 +3215,14 @@ mod tests {
 
     #[test]
     fn cache_write_roundtrip() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tmp("cachewrite");
         let path = d.join("sub/dir/leftovers.json");
         let path = path.to_str().unwrap();
         let mut cache = Map::new();
         cache.insert("Claude:/h/.claude".into(), json!({"account": "a@e", "limits": [], "tickets": 0}));
         cache_write(path, &cache).unwrap(); // makes the missing parents too
-        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600); // holds account emails
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(path).unwrap().permissions()) & 0o777, 0o600); // holds account emails
         assert_eq!(Value::Object(cache_read(path)), Value::Object(cache));
         // the pid-suffixed temp file is gone after the rename, so two runs can't collide
         let names: Vec<String> = fs::read_dir(d.join("sub/dir"))
@@ -2661,8 +3234,24 @@ mod tests {
         let mut next = Map::new();
         next.insert("Grok:/h/.grok".into(), json!({"account": "", "limits": []}));
         cache_write(path, &next).unwrap();
-        assert_eq!(Value::Object(cache_read(path)), Value::Object(next));
+        assert_eq!(Value::Object(cache_read(path)), Value::Object(next.clone()));
+        // a failed rename (here: a directory sits at the path) leaves no temp file behind
+        let blocked = d.join("blocked");
+        fs::create_dir_all(blocked.join("x")).unwrap();
+        assert!(cache_write(blocked.to_str().unwrap(), &next).is_err());
+        assert!(!d.join(format!("blocked.{}", std::process::id())).exists(), "temp file left behind");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn panicked_fetch_becomes_an_error_row() {
+        // the tray runs report() in-process: a parser panic must cost one row, not the app
+        let row = std::thread::spawn(|| -> (&'static str, String, Fetch) { panic!("unexpected reply") }).join();
+        let (name, d, fetched) = joined("Claude", "/h/.claude", row);
+        assert_eq!((name, d.as_str()), ("Claude", "/h/.claude"));
+        assert!(matches!(fetched, Err(Err::Other(_))));
+        let ok = std::thread::spawn(|| -> (&'static str, String, Fetch) { ("Codex", "/c".into(), Ok(("a".into(), vec![], None))) }).join();
+        assert!(joined("Codex", "/c", ok).2.is_ok());
     }
 
     #[test]
@@ -2740,15 +3329,17 @@ mod tests {
         // missing login files
         assert_eq!(super::claude(p), Err(Err::NotFound));
         assert_eq!(super::codex(p), Err(Err::NotFound));
-        assert_eq!(super::grok(p), Err(Err::NotFound)); // super::: the test fn grok() above shadows it
+        // grok_proxy, not grok: the proxy validation must not fall through to the Cursor dashboard
+        // (that would read the real ~/.config/cursor/auth.json and touch the network)
+        assert_eq!(super::grok_proxy(p), Err(Err::NotFound)); // super::: the test fn grok() above shadows it
         assert_eq!(super::antigravity(p), Err(Err::NotFound)); // same, for the test fn antigravity()
         // empty / wrong-shaped login files: typed errors, no panic
         fs::write(d.join(".credentials.json"), "{}").unwrap();
         assert_eq!(super::claude(p), Err(Err::Missing("claudeAiOauth".into())));
         fs::write(d.join("auth.json"), "{}").unwrap();
-        assert_eq!(super::grok(p), Err(Err::Other("max() arg is an empty sequence".into())));
+        assert_eq!(super::grok_proxy(p), Err(Err::Other("max() arg is an empty sequence".into())));
         fs::write(d.join("auth.json"), r#"{"tokens": {}}"#).unwrap();
-        assert_eq!(super::grok(p), Err(Err::Missing("expires_at".into())));
+        assert_eq!(super::grok_proxy(p), Err(Err::Missing("expires_at".into())));
         // the API fallback path, directly (antigravity() would try the real CLI first on a dev machine)
         fs::write(d.join("acp_token.json"), "{}").unwrap();
         assert_eq!(super::antigravity_api(p), Err(Err::Missing("client_id".into())));
@@ -2795,6 +3386,192 @@ mod tests {
         assert!(!row_is_stale("OpenCode", &None));
     }
 
+    #[test]
+    fn stale_row_prefers_live_cache_and_never_writes_it() {
+        let now = utc(2026, 12, 10, 0, 0);
+        let d = "/h/.codex";
+        let log = vec![json!({"name": "Weekly", "used": 40, "resets": null})];
+        // a live fetch was cached (carries `fetched`), then the live fetch fails and the session log
+        // has older numbers: the row shows the cached ones, marked stale, and the cache is untouched
+        let mut cache = Map::new();
+        cache.insert(
+            format!("Codex:{d}"),
+            json!({"account": "a@e", "fetched": now - 300.0,
+                   "limits": [{"name": "Weekly", "used": 97, "resets": null}], "tickets": 2}),
+        );
+        let (provider, update) = row("Codex", d, &Ok(("a@e".to_string(), log.clone(), None)), &cache, now).unwrap();
+        assert_eq!(provider["stale"], json!(true));
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 97, "resets": null}])); // the cached live numbers
+        assert_eq!(provider["tickets"], json!(2)); // the cached count is kept for display
+        assert!(update.is_none(), "a stale row must not overwrite the cache");
+        // a legacy cache entry without `fetched` is not a live one: the log's own numbers show
+        let mut legacy = Map::new();
+        legacy.insert(format!("Codex:{d}"), json!({"account": "a@e", "limits": [{"name": "Weekly", "used": 55, "resets": null}]}));
+        let (provider, update) = row("Codex", d, &Ok(("a@e".to_string(), log.clone(), None)), &legacy, now).unwrap();
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        assert!(update.is_none());
+        // without any cache entry the log's numbers show, still stale and still not cached
+        let (provider, update) = row("Codex", d, &Ok(("a@e".to_string(), log.clone(), None)), &Map::new(), now).unwrap();
+        assert_eq!(provider["stale"], json!(true));
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        assert_eq!(provider["tickets"], json!(0));
+        assert!(update.is_none());
+        // a different account under the same dir does not count as the same cache entry
+        let (provider, update) = row("Codex", d, &Ok(("b@e".to_string(), log.clone(), None)), &cache, now).unwrap();
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        assert_eq!(provider["tickets"], json!(0));
+        assert!(update.is_none());
+        // a live fetch writes an update carrying `fetched` (and its ticket count)
+        let (provider, update) = row("Codex", d, &Ok(("a@e".to_string(), log.clone(), Some(3))), &cache, now).unwrap();
+        assert!(provider.get("stale").is_none());
+        let update = update.unwrap();
+        assert_eq!(update["fetched"], json!(now));
+        assert_eq!(update["tickets"], json!(3));
+        assert_eq!(update["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        // every other provider's fresh Ok carries `fetched` too, and drops its absent ticket count
+        // so cache_merge keeps the stored one
+        let (_, update) = row("fx", "/h/.fx", &Ok((String::new(), log.clone(), None)), &Map::new(), now).unwrap();
+        let update = update.unwrap();
+        assert_eq!(update["fetched"], json!(now));
+        assert!(update.get("tickets").is_none());
+    }
+
+    #[test]
+    fn codex_cache_identity_survives_malformed_id_token() {
+        // A malformed id_token blanks the email label, but tokens.account_id still identifies the
+        // account: the stale fallback row shows the same account's cached live limits, and the
+        // cache identity is never printed in the provider row.
+        let now = utc(2026, 12, 10, 0, 0);
+        let d = tmp("codex-id");
+        let p = d.to_str().unwrap();
+        // what codex() captures from its auth.json snapshot: the account_id, keyed by Provider:dir
+        let auth = |id: &str| note_cache_id("Codex", p, id.into());
+        let log = vec![json!({"name": "Weekly", "used": 40, "resets": null})];
+        let mut cache = Map::new();
+        cache.insert(
+            format!("Codex:{p}"),
+            json!({"account": "a@e", "id": "acc-1", "fetched": now - 300.0,
+                   "limits": [{"name": "Weekly", "used": 97, "resets": null}], "tickets": 2}),
+        );
+        auth("acc-1");
+        let (provider, update) = row("Codex", p, &Ok((String::new(), log.clone(), None)), &cache, now).unwrap();
+        assert_eq!(provider["stale"], json!(true));
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 97, "resets": null}])); // cached live numbers
+        assert_eq!(provider["tickets"], json!(2));
+        assert!(update.is_none());
+        assert!(provider.get("id").is_none(), "the identity is cache-only, never in the provider row");
+        // a different account_id under the same dir is not the same account
+        auth("acc-2");
+        let (provider, update) = row("Codex", p, &Ok((String::new(), log.clone(), None)), &cache, now).unwrap();
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        assert_eq!(provider["tickets"], json!(0));
+        assert!(update.is_none());
+        // a live fetch with a blank label still updates the cache, storing the id
+        auth("acc-1");
+        let (provider, update) = row("Codex", p, &Ok((String::new(), log.clone(), Some(5))), &cache, now).unwrap();
+        assert!(provider.get("stale").is_none());
+        assert!(provider.get("id").is_none());
+        let update = update.unwrap();
+        assert_eq!(update["id"], json!("acc-1"));
+        assert_eq!(update["account"], json!(""));
+        assert_eq!(update["fetched"], json!(now));
+        assert_eq!(update["tickets"], json!(5));
+        // a legacy entry without `id` still matches by label when the label is present…
+        let mut legacy = Map::new();
+        legacy.insert(format!("Codex:{p}"), json!({"account": "a@e", "fetched": now, "limits": [{"name": "Weekly", "used": 80, "resets": null}]}));
+        let (provider, _) = row("Codex", p, &Ok(("a@e".into(), log.clone(), None)), &legacy, now).unwrap();
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 80, "resets": null}]));
+        // …but a blank label against a legacy entry cannot be verified: the log's own numbers show
+        let (provider, _) = row("Codex", p, &Ok((String::new(), log.clone(), None)), &legacy, now).unwrap();
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        // no account_id captured (blank id) and a blank label: a blank-label cache entry (possibly
+        // another account's) must NOT match — the log's own numbers and zero tickets show
+        auth("");
+        let mut blank = Map::new();
+        blank.insert(format!("Codex:{p}"), json!({"account": "", "fetched": now, "limits": [{"name": "Weekly", "used": 5, "resets": null}], "tickets": 9}));
+        let (provider, update) = row("Codex", p, &Ok((String::new(), log.clone(), None)), &blank, now).unwrap();
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        assert_eq!(provider["tickets"], json!(0));
+        assert!(update.is_none());
+        // a nonempty label still matches a legacy entry even when the id is blank this run
+        let (provider, _) = row("Codex", p, &Ok(("a@e".into(), log.clone(), None)), &legacy, now).unwrap();
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 80, "resets": null}]));
+        // providers with no identity mechanism keep matching blank-label entries (their label is
+        // legitimately empty): fx's cached ticket count survives a fallback row
+        auth("acc-1"); // restore
+        let mut fx_cache = Map::new();
+        fx_cache.insert("fx:/h/.fx".to_string(), json!({"account": "", "fetched": now, "limits": [{"name": "X", "used": 3, "resets": null}], "tickets": 4}));
+        let (provider, _) = row("fx", "/h/.fx", &Ok((String::new(), log.clone(), None)), &fx_cache, now).unwrap();
+        assert_eq!(provider["tickets"], json!(4));
+        // an error row copies the cache entry but never leaks the cache-only id into the output
+        auth("acc-1");
+        let (provider, update) = row("Codex", p, &Err(Err::Other("HTTP Error 429: Too Many Requests".into())), &cache, now).unwrap();
+        assert!(provider.get("id").is_none(), "no account identity in widget/tray output, error rows included");
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 97, "resets": null}]));
+        assert_eq!(provider["error"], "HTTP Error 429: Too Many Requests");
+        assert!(update.is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn error_row_reads_cache_and_writes_nothing() {
+        let mut cache = Map::new();
+        cache.insert(
+            "Claude:/h/.claude".to_string(),
+            json!({"account": "a@e", "fetched": 5, "limits": [{"name": "Weekly", "used": 10, "resets": null}], "tickets": 0}),
+        );
+        let (provider, update) =
+            row("Claude", "/h/.claude", &Err(Err::Other("HTTP Error 429: Too Many Requests".into())), &cache, 0.0).unwrap();
+        assert_eq!(provider["error"], "HTTP Error 429: Too Many Requests");
+        // the cached entry predates `window`: the fixed weekly window is backfilled, so the marker survives
+        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 10, "resets": null, "window": 604800}]));
+        assert!(update.is_none());
+        // no cache entry: the default empty row, still nothing written
+        let (provider, update) = row("Claude", "/h/.claude", &Err(Err::Other("boom".into())), &Map::new(), 0.0).unwrap();
+        assert_eq!(
+            provider,
+            json!({"name": "Claude", "account": "", "limits": [], "error": "unexpected value in the reply"})
+        );
+        assert!(update.is_none());
+        // no login file: no row at all
+        assert!(row("Claude", "/h/.claude", &Err(Err::NotFound), &Map::new(), 0.0).is_none());
+    }
+
+    #[test]
+    fn error_text_never_quotes_reply_values() {
+        // the stdout `error` (shown unblurred on the card and in the tray) is cleaned like stderr:
+        // a parser message quoting a reply value must not leak it (an email or a token)
+        assert_eq!(why("Grok Build", &text(&json!({"token": "xai-secret"})).unwrap_err()), "unexpected value in the reply");
+        assert_eq!(why("Grok Build", &num(&json!("xai-secret")).unwrap_err()), "unexpected value in the reply");
+        assert_eq!(why("Grok Build", &ts(Some(&json!(42))).unwrap_err()), "unexpected value in the reply");
+        assert_eq!(why("Grok Build", &ts_str("not a date user@example.com").unwrap_err()), "unexpected value in the reply");
+        assert_eq!(why("fx", &Err::Other("[credits] error: gateway said token xai-secret".into())), "unexpected value in the reply");
+        // affixes are not trusted either: a raw message merely ending with " timed out" or starting
+        // with a safe-looking prefix is still cleaned (CodeRabbit regression case)
+        assert_eq!(why("fx", &Err::Other("request using sk-demo-secret timed out".into())), "unexpected value in the reply");
+        assert_eq!(why("Codex", &Err::Other("updates after next evil use".into())), "unexpected value in the reply");
+        assert_eq!(clean_other("request using sk-demo-secret timed out"), "unexpected value in the reply");
+        // a serde type error quotes the value it rejected ("invalid type: string \"xai-secret\"…")
+        assert_eq!(why("fx", &Err::from(serde_json::from_str::<u32>("\"xai-secret\"").unwrap_err())), "unexpected value in the reply");
+        // known-safe messages pass through unchanged
+        for m in [
+            "HTTP Error 429: Too Many Requests",
+            "updates after next codex use",
+            "fx timed out",
+            "fx CLI not found",
+            "fx credits failed",
+            "no data returned by gateway",
+            "crashed while reading the reply",
+            "Antigravity CLI didn't answer",
+            "Antigravity sent no quota numbers",
+            "output too large",
+        ] {
+            assert_eq!(why("Codex", &Err::Other(m.into())), m, "{m}");
+            assert_eq!(diag(&Err::Other(m.into())), m, "{m}");
+        }
+        assert_eq!(diag(&num(&json!({"email": "a@b.c"})).unwrap_err()), "unexpected value in the reply");
+    }
+
     // ---- the new providers' parsers ----
 
     #[test]
@@ -2802,10 +3579,18 @@ mod tests {
         assert_eq!(reset_secs(Some(&json!(1798761600.0))), Some(1798761600.0));
         assert_eq!(reset_secs(Some(&json!(1798761600000i64))), Some(1798761600.0)); // milliseconds
         assert_eq!(reset_secs(Some(&json!("2026-12-23T00:00:00Z"))), Some(t("2026-12-23T00:00:00Z")));
+        // quoted timestamps: epoch milliseconds (seen from the Cursor dashboard) and epoch seconds
+        assert_eq!(reset_secs(Some(&json!("1797101973000"))), Some(1797101973.0));
+        assert_eq!(reset_secs(Some(&json!("1798761600"))), Some(1798761600.0));
         assert_eq!(reset_secs(Some(&json!(null))), None);
         assert_eq!(reset_secs(None), None);
         assert_eq!(reset_secs(Some(&json!(true))), None);
         assert_eq!(reset_secs(Some(&json!({}))), None);
+        assert_eq!(reset_secs(Some(&json!("garbage"))), None);
+        // a quoted Cursor cycle end flows through to resets + window
+        let quoted = json!({"billingCycleStart": "1796497173000", "billingCycleEnd": "1797101973000", "planUsage": {"totalPercentUsed": 42}});
+        assert_eq!(cursor_limits(&quoted).unwrap()[0]["window"], json!(604800));
+        assert_eq!(cursor_limits(&quoted).unwrap()[0]["resets"], json!(1797101973.0));
     }
 
     #[test]
@@ -2820,26 +3605,29 @@ mod tests {
 
     #[test]
     fn kiro_usage_limits() {
+        let now = utc(2026, 12, 9, 12, 0);
+        // Dec 1st to Jan 1st: the calendar month containing `now`, up to the reset
+        let window = json!((utc(2027, 1, 1, 0, 0) - utc(2026, 12, 1, 0, 0)) as i64);
         let base = json!({"usageBreakdownList": [{"displayNamePlural": "Credits", "currentUsage": 0, "currentUsageWithPrecision": 12.5,
             "usageLimit": 50, "usageLimitWithPrecision": 50.0, "nextDateReset": 1.7987616E+9, "freeTrialInfo": null}]});
         assert_eq!(
-            kiro_limits(&base).unwrap(),
-            vec![json!({"name": "Credits", "used": 25.0, "resets": 1798761600.0, "value": "12.5/50"})]
+            kiro_limits(&base, now).unwrap(),
+            vec![json!({"name": "Credits", "used": 25.0, "resets": 1798761600.0, "value": "12.5/50", "window": window})]
         );
         let mut trial = base.clone();
         trial["usageBreakdownList"][0]["freeTrialInfo"] =
             json!({"freeTrialStatus": "ACTIVE", "currentUsageWithPrecision": 1.0, "usageLimitWithPrecision": 500.0, "freeTrialExpiry": 1.7990000E+9});
         assert_eq!(
-            kiro_limits(&trial).unwrap(),
+            kiro_limits(&trial, now).unwrap(),
             vec![
-                json!({"name": "Credits", "used": 25.0, "resets": 1798761600.0, "value": "12.5/50"}),
-                json!({"name": "Trial credits", "used": 0.2, "resets": null, "value": "1/500"}),
+                json!({"name": "Credits", "used": 25.0, "resets": 1798761600.0, "value": "12.5/50", "window": window}),
+                json!({"name": "Trial credits", "used": 0.2, "resets": null, "value": "1/500"}), // expiry isn't a reset: no window
             ]
         );
         trial["usageBreakdownList"][0]["freeTrialInfo"]["freeTrialStatus"] = json!("EXPIRED");
-        assert_eq!(kiro_limits(&trial).unwrap().len(), 1);
-        assert_eq!(kiro_limits(&json!({})), Err(Err::Missing("usageBreakdownList".into())));
-        assert_eq!(kiro_limits(&json!({"usageBreakdownList": []})).unwrap(), Vec::<Value>::new());
+        assert_eq!(kiro_limits(&trial, now).unwrap().len(), 1);
+        assert_eq!(kiro_limits(&json!({}), now), Err(Err::Missing("usageBreakdownList".into())));
+        assert_eq!(kiro_limits(&json!({"usageBreakdownList": []}), now).unwrap(), Vec::<Value>::new());
     }
 
     #[test]
@@ -2913,37 +3701,8 @@ mod tests {
     }
 
     #[test]
-    fn mistral_whoami_plan_label() {
-        let cache = json!({
-            "h1": {"stored_at_timestamp": 100, "payload": {"plan_type": "chat", "plan_name": "FREE"}},
-            "h2": {"stored_at_timestamp": 200, "payload": {"plan_type": "chat", "plan_name": "INDIVIDUAL"}},
-            "h3": {"stored_at_timestamp": 999, "payload": {"plan_type": "api", "plan_name": "TEAM"}}
-        });
-        assert_eq!(mistral_whoami_plan(&cache).as_deref(), Some("INDIVIDUAL"));
-        let api_only = json!({"h3": {"stored_at_timestamp": 999, "payload": {"plan_type": "api", "plan_name": "TEAM"}}});
-        assert_eq!(mistral_whoami_plan(&api_only), None);
-        assert_eq!(mistral_whoami_plan(&json!({})), None);
-        assert_eq!(mistral_plan_name("EDU"), "Student");
-        assert_eq!(mistral_plan_name("team"), "Team");
-        assert_eq!(mistral_plan_name("Custom"), "Custom");
-    }
-
-    #[test]
-    fn mistral_plan_row_free_until() {
-        let now = utc(2026, 12, 2, 12, 0);
-        let expect = |value: &str, ends: Option<f64>| json!({"name": "Pro plan", "used": 0, "resets": null, "value": value, "ends": ends, "extra": true});
-        // ends at the start of the next day: Dec 24 00:00 UTC
-        let dec24 = utc(2026, 12, 24, 0, 0);
-        assert_eq!(mistral_plan_row("INDIVIDUAL", Some("2026-12-23"), now), expect("free until Dec 23", Some(dec24)));
-        assert_eq!(mistral_plan_row("INDIVIDUAL", Some("2026-12-23\n"), utc(2026, 12, 23, 23, 59)), expect("free until Dec 23", Some(dec24)));
-        assert_eq!(mistral_plan_row("INDIVIDUAL", Some("2026-12-23"), dec24), expect("free period over", None));
-        assert_eq!(mistral_plan_row("INDIVIDUAL", Some("2026-12-01"), now), expect("free period over", None));
-        assert_eq!(mistral_plan_row("INDIVIDUAL", None, now), expect("active", None));
-        assert_eq!(mistral_plan_row("INDIVIDUAL", Some("garbage"), now), expect("active", None));
-    }
-
-    #[test]
     fn mistral_budget_limits() {
+        // the Mistral card is exactly the two money bars — no plan line
         let now = utc(2026, 11, 15, 12, 0);
         let dec1 = utc(2026, 12, 1, 0, 0);
         // shape from Mistral's public OpenAPI spec (GetBudgetResponse / BudgetDetail); the numbers are
@@ -2953,11 +3712,10 @@ mod tests {
             "api_budget": {"usage_percentage": 0.0784313725, "initial_budget": 25.5, "currency": "EUR", "reset_at": "2026-12-01T00:00:00Z", "payg_enabled": true}
         });
         assert_eq!(
-            mistral_limits(&budget, Some("INDIVIDUAL"), None, now).unwrap(),
+            mistral_limits(&budget, now).unwrap(),
             vec![
                 json!({"name": "Vibe", "used": 11.4, "resets": dec1, "value": "€28.95/€255", "window": 2592000}),
                 json!({"name": "API", "used": 0.1, "resets": dec1, "value": "€0.02/€25.5", "window": 2592000}),
-                json!({"name": "Pro plan", "used": 0, "resets": null, "value": "active", "ends": null, "extra": true}),
             ]
         );
         // no reset_at: the monthly period still resets on the next 1st (UTC), across a year boundary;
@@ -2967,11 +3725,10 @@ mod tests {
             "api_budget": {"usage_percentage": 25.0, "initial_budget": 20.0, "currency": "USD", "reset_at": "2027-01-01T00:00:00+01:00"}
         });
         assert_eq!(
-            mistral_limits(&no_reset, None, None, utc(2026, 12, 31, 23, 59)).unwrap(),
+            mistral_limits(&no_reset, utc(2026, 12, 31, 23, 59)).unwrap(),
             vec![
                 json!({"name": "Vibe", "used": 50.0, "resets": utc(2027, 1, 1, 0, 0), "value": "$5.00/$10", "window": 2678400}), // Dec 1st to Jan 1st
                 json!({"name": "API", "used": 25.0, "resets": utc(2026, 12, 31, 23, 0), "value": "$5.00/$20", "window": 2674800}), // Dec 1st to the offset reset
-                json!({"name": "Mistral plan", "used": 0, "resets": null, "value": "active", "ends": null, "extra": true}),
             ]
         );
         // currency null or budget 0: no money could be derived — unknown, never 0% used
@@ -2980,32 +3737,29 @@ mod tests {
             "api_budget": {"usage_percentage": 3.0, "initial_budget": 100.0, "currency": null}
         });
         assert_eq!(
-            mistral_limits(&unknown, Some("FREE"), None, now).unwrap()[..2],
+            mistral_limits(&unknown, now).unwrap(),
             vec![
                 json!({"name": "Vibe", "used": null, "resets": dec1, "value": "no budget", "window": 2592000}),
                 json!({"name": "API", "used": null, "resets": dec1, "value": "no budget", "window": 2592000}),
             ]
         );
-        // a null budget object is skipped; both null leaves just the plan line
-        assert_eq!(
-            mistral_limits(&json!({"vibe_budget": null, "api_budget": null}), None, None, now).unwrap(),
-            vec![json!({"name": "Mistral plan", "used": 0, "resets": null, "value": "active", "ends": null, "extra": true})]
-        );
+        // a null budget object is skipped; both null is an empty row ("no active plan" in the widget)
+        assert_eq!(mistral_limits(&json!({"vibe_budget": null, "api_budget": null}), now).unwrap(), Vec::<Value>::new());
         // a missing budget key is a changed page, not an empty row
-        assert_eq!(mistral_limits(&json!({}), None, None, now), Err(Err::Missing("vibe_budget".into())));
+        assert_eq!(mistral_limits(&json!({}), now), Err(Err::Missing("vibe_budget".into())));
         let no_api = json!({"vibe_budget": {"usage_percentage": 1.0, "initial_budget": 5.0, "currency": "EUR", "reset_at": "2026-12-01T00:00:00Z"}});
-        assert_eq!(mistral_limits(&no_api, None, None, now), Err(Err::Missing("api_budget".into())));
+        assert_eq!(mistral_limits(&no_api, now), Err(Err::Missing("api_budget".into())));
         // an unknown currency keeps its code
         let chf = json!({"vibe_budget": {"usage_percentage": 50.0, "initial_budget": 10.0, "currency": "CHF", "reset_at": "2026-12-01T00:00:00Z"}, "api_budget": null});
-        assert_eq!(mistral_limits(&chf, None, None, now).unwrap()[0]["value"], "CHF 5.00/CHF 10");
+        assert_eq!(mistral_limits(&chf, now).unwrap()[0]["value"], "CHF 5.00/CHF 10");
         assert_eq!(currency_symbol("JPY"), "¥");
         // both sides of the 1st 00:00 UTC boundary (mistral() passes a `now` read right after the
         // budget reply): just before midnight the fallback is the coming 1st (the no_reset case
         // above), at/after midnight it is the FOLLOWING 1st, so refill_passed (later now) keeps the
         // fresh measurement instead of zeroing it
         let jan1 = json!({"vibe_budget": {"usage_percentage": 10.0, "initial_budget": 100.0, "currency": "EUR"}, "api_budget": null});
-        assert_eq!(mistral_limits(&jan1, None, None, utc(2026, 12, 31, 23, 59)).unwrap()[0]["resets"], utc(2027, 1, 1, 0, 0));
-        assert_eq!(mistral_limits(&jan1, None, None, utc(2027, 1, 1, 0, 0)).unwrap()[0]["resets"], utc(2027, 2, 1, 0, 0));
+        assert_eq!(mistral_limits(&jan1, utc(2026, 12, 31, 23, 59)).unwrap()[0]["resets"], utc(2027, 1, 1, 0, 0));
+        assert_eq!(mistral_limits(&jan1, utc(2027, 1, 1, 0, 0)).unwrap()[0]["resets"], utc(2027, 2, 1, 0, 0));
     }
 
     #[test]
@@ -3025,6 +3779,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn cmd_stdout_reads_past_the_pipe_buffer() {
         let (out, ok) = cmd_stdout_status("sh", &["-c", "printf hi"]).unwrap();
         assert!(ok);
@@ -3040,6 +3795,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn cmd_stdout_timeout_does_not_wait_on_a_grandchild() {
         // `wait` keeps the shell alive, and the background sleep holds its stdout. Killing only
         // the shell used to leave the reader blocked until that sleep exited.
@@ -3052,6 +3808,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn cmd_stdout_flood_stops_at_the_output_cap() {
         // `yes` never stops writing, so reads never hit WouldBlock; the cap must end it, not the deadline.
         let start = Instant::now();
@@ -3060,6 +3817,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn cmd_stdout_cap_and_deadline_hold_on_every_path() {
         // the shell exits at once and `yes` keeps the pipe: the drain must still report the cap
         assert_eq!(cmd_run("sh", &["-c", "yes & exit 0"], Duration::from_secs(5)), Err(Err::Other("output too large".into())));
@@ -3076,6 +3834,79 @@ mod tests {
         let start = Instant::now();
         assert!(!read_ready(&mut Trickle, &mut out, &mut buf, start + Duration::from_millis(50)).unwrap());
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cmd_run_on_windows() {
+        assert_eq!(cmd_stdout_status("leftovers-no-such-bin", &[]), Err(Err::NotFound));
+        let (out, ok) = cmd_stdout_status("cmd", &["/C", "echo", "hi"]).unwrap();
+        assert!(ok);
+        assert_eq!(out.trim(), "hi");
+        let (_, ok) = cmd_stdout_status("cmd", &["/C", "exit", "1"]).unwrap();
+        assert!(!ok);
+        // `ping` is a grandchild holding the pipe: the timeout must kill the tree, not wait for it.
+        // 127.0.0.7 marks this test's ping, so another ping on the machine can't fool the probe,
+        // and -n 100000 means it can never exit on its own inside the test window.
+        let pings = || -> Option<usize> {
+            let script = "@(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'PING.EXE' -and $_.CommandLine -like '*127.0.0.7*' }).Count";
+            let (out, ok) = cmd_stdout_status("powershell", &["-NoProfile", "-Command", script]).ok()?;
+            // a loaded runner fails the probe transiently; poll again instead of panicking
+            if !ok {
+                return None;
+            }
+            out.trim().parse().ok()
+        };
+        // Poll with generous deadlines: one PowerShell+CIM probe can take seconds on a loaded runner.
+        let until = |want: usize, secs: u64| {
+            let end = Instant::now() + Duration::from_secs(secs);
+            while Instant::now() < end {
+                if pings() == Some(want) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            pings() == Some(want)
+        };
+        let run = std::thread::spawn(|| {
+            let start = Instant::now();
+            (cmd_run("cmd", &["/C", "ping", "-n", "100000", "127.0.0.7"], Duration::from_secs(10)), start.elapsed())
+        });
+        let started = until(1, 20);
+        let (res, elapsed) = run.join().unwrap();
+        // the cap itself is readiness evidence: cmd only outlives the deadline while the ping holds
+        // the pipe, so a probe slower than the cap can miss the process after the kill
+        assert!(started || elapsed >= Duration::from_secs(10), "the grandchild never started");
+        assert_eq!(res.unwrap_err(), Err::Other("cmd timed out".into()));
+        assert!(elapsed < Duration::from_secs(20), "{elapsed:?}"); // the 10 s cap plus kill overhead, never the grandchild's run
+        let gone = until(0, 30);
+        if !gone {
+            // independent cleanup: a regressed tree kill must not leak the marked ping on the runner
+            let _ = cmd_stdout_status("powershell", &["-NoProfile", "-Command",
+                "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'PING.EXE' -and $_.CommandLine -like '*127.0.0.7*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"]);
+        }
+        assert!(gone, "the grandchild survived the timeout");
+    }
+
+    #[test]
+    fn exe_names() {
+        assert_eq!(exe("agy"), if cfg!(windows) { "agy.exe" } else { "agy" });
+        let d = tmp("exe");
+        let f = d.join("tool");
+        fs::write(&f, "").unwrap();
+        // a plain file is runnable on Windows only; Unix wants the exec bit
+        assert_eq!(is_exec(&f), cfg!(windows));
+        assert!(!is_exec(&d.join("missing")));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normpath_takes_backslashes_on_windows() {
+        assert_eq!(normpath(r"C:\Users\u\.claude"), normpath("C:/Users/u/.claude/"));
+        assert_eq!(normpath(r"\\srv\share\x"), "//srv/share/x");
+        assert_eq!(normpath(r"C:\Users\u\.codex"), "C:/Users/u/.codex");
+        assert_eq!(normpath(r"C:\Users\..\..\.codex"), "C:/.codex");
     }
 
     #[test]
@@ -3100,15 +3931,22 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn fx_reports_cli_failure() {
         assert_eq!(
             fx_limits("[credits] error: failed to fetch credits from gateway\n"),
-            Err(Err::Other("failed to fetch credits from gateway".into()))
+            Err(Err::Other("fx credits failed".into()))
         );
         assert_eq!(
             fx_limits("[credits] no data returned by gateway\n"),
             Err(Err::Other("no data returned by gateway".into()))
         );
+        // regression: a token-bearing gateway message that merely ends with " timed out" must not
+        // survive into what why() shows on the card — the raw `error:` text never becomes the error
+        let e: Err = fx_limits("[credits] error: request using sk-demo-secret timed out\n").unwrap_err();
+        assert_eq!(e, Err::Other("fx credits failed".into()));
+        assert_eq!(why("fx", &e), "fx credits failed");
+        assert!(!why("fx", &e).contains("sk-demo-secret"));
         // numbers still win when an error line is printed next to them
         assert!(fx_limits("[credits] error: boom\n[credits] balance=1\n[credits] used=0\n").is_ok());
 
@@ -3131,7 +3969,6 @@ mod tests {
 
     #[test]
     fn cache_merge_keeps_other_keys_and_blocks() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tmp("merge");
         let path = d.join("leftovers.json");
         let path = path.to_str().unwrap();
@@ -3155,7 +3992,8 @@ mod tests {
         assert_eq!(cache["D"], json!({"account": "a@e"}));
         assert!(cache.get("Grok:/h").is_none());
         assert_eq!(cache["Grok Build:/h"]["account"], "old");
-        assert_eq!(fs::metadata(format!("{path}.lock")).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(format!("{path}.lock")).unwrap().permissions()) & 0o777, 0o600);
 
         let hold = cache_lock(path).unwrap();
         hold.lock().unwrap();
