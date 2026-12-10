@@ -3699,30 +3699,47 @@ mod tests {
         assert_eq!(out.trim(), "hi");
         let (_, ok) = cmd_stdout_status("cmd", &["/C", "exit", "1"]).unwrap();
         assert!(!ok);
-        // `ping` is a grandchild holding the pipe: the timeout must kill the tree, not wait ~30 s.
-        // 127.0.0.7 marks this test's ping, so another ping on the machine can't fool the probe.
-        let pings = || -> usize {
+        // `ping` is a grandchild holding the pipe: the timeout must kill the tree, not wait for it.
+        // 127.0.0.7 marks this test's ping, so another ping on the machine can't fool the probe,
+        // and -n 100000 means it can never exit on its own inside the test window.
+        let pings = || -> Option<usize> {
             let script = "@(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'PING.EXE' -and $_.CommandLine -like '*127.0.0.7*' }).Count";
-            let (out, ok) = cmd_stdout_status("powershell", &["-NoProfile", "-Command", script]).unwrap();
-            assert!(ok, "process query failed");
-            out.trim().parse().expect("process query printed no count")
+            let (out, ok) = cmd_stdout_status("powershell", &["-NoProfile", "-Command", script]).ok()?;
+            // a loaded runner fails the probe transiently; poll again instead of panicking
+            if !ok {
+                return None;
+            }
+            out.trim().parse().ok()
         };
+        // Poll with generous deadlines: one PowerShell+CIM probe can take seconds on a loaded runner.
         let until = |want: usize, secs: u64| {
             let end = Instant::now() + Duration::from_secs(secs);
-            while pings() != want && Instant::now() < end {
-                std::thread::sleep(Duration::from_millis(100));
+            while Instant::now() < end {
+                if pings() == Some(want) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(200));
             }
-            pings() == want
+            pings() == Some(want)
         };
         let run = std::thread::spawn(|| {
             let start = Instant::now();
-            (cmd_run("cmd", &["/C", "ping", "-n", "30", "127.0.0.7"], Duration::from_secs(10)), start.elapsed())
+            (cmd_run("cmd", &["/C", "ping", "-n", "100000", "127.0.0.7"], Duration::from_secs(10)), start.elapsed())
         });
-        assert!(until(1, 8), "the grandchild never started");
+        let started = until(1, 20);
         let (res, elapsed) = run.join().unwrap();
+        // the cap itself is readiness evidence: cmd only outlives the deadline while the ping holds
+        // the pipe, so a probe slower than the cap can miss the process after the kill
+        assert!(started || elapsed >= Duration::from_secs(10), "the grandchild never started");
         assert_eq!(res.unwrap_err(), Err::Other("cmd timed out".into()));
-        assert!(elapsed < Duration::from_secs(13), "{elapsed:?}");
-        assert!(until(0, 3), "the grandchild survived the timeout");
+        assert!(elapsed < Duration::from_secs(20), "{elapsed:?}"); // the 10 s cap plus kill overhead, never the grandchild's run
+        let gone = until(0, 30);
+        if !gone {
+            // independent cleanup: a regressed tree kill must not leak the marked ping on the runner
+            let _ = cmd_stdout_status("powershell", &["-NoProfile", "-Command",
+                "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'PING.EXE' -and $_.CommandLine -like '*127.0.0.7*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"]);
+        }
+        assert!(gone, "the grandchild survived the timeout");
     }
 
     #[test]
