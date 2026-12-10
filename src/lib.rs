@@ -196,7 +196,13 @@ fn ts_str(s: &str) -> Result<f64, Err> {
 fn reset_secs(v: Option<&Value>) -> Option<f64> {
     match v {
         Some(Value::Number(n)) => n.as_f64().map(|f| if f > 1e11 { f / 1000.0 } else { f }),
-        Some(Value::String(s)) => ts_str(s).ok(),
+        // a numeric string is a timestamp too (the Cursor dashboard has been seen sending
+        // epoch milliseconds quoted, e.g. \"1797101973000\"); only a non-numeric string is ISO
+        Some(Value::String(s)) => match s.parse::<f64>() {
+            Ok(f) if f > 1e11 => Some(f / 1000.0),
+            Ok(f) if f > 1e9 => Some(f), // epoch seconds
+            _ => ts_str(s).ok(),
+        },
         _ => None,
     }
 }
@@ -1399,8 +1405,9 @@ fn mistral(_: &str) -> Fetch {
     let budget = match request("https://api.mistral.ai/v1/billing/budget", &headers, None) {
         Ok(body) => serde_json::from_str::<Value>(&body)?,
         Err(ureq::Error::StatusCode(403)) => {
-            // the key lacks see_org_inference_usage: no meters to show
-            return Err(Err::NotFound);
+            // the key lacks see_org_inference_usage: an error row, so cached budgets stay visible
+            // with "last known numbers · HTTP Error 403" (no key at all stays NotFound/hidden)
+            return Err(http_err(ureq::Error::StatusCode(403)));
         }
         Err(e) => return Err(http_err(e)),
     };
@@ -3572,10 +3579,18 @@ mod tests {
         assert_eq!(reset_secs(Some(&json!(1798761600.0))), Some(1798761600.0));
         assert_eq!(reset_secs(Some(&json!(1798761600000i64))), Some(1798761600.0)); // milliseconds
         assert_eq!(reset_secs(Some(&json!("2026-12-23T00:00:00Z"))), Some(t("2026-12-23T00:00:00Z")));
+        // quoted timestamps: epoch milliseconds (seen from the Cursor dashboard) and epoch seconds
+        assert_eq!(reset_secs(Some(&json!("1797101973000"))), Some(1797101973.0));
+        assert_eq!(reset_secs(Some(&json!("1798761600"))), Some(1798761600.0));
         assert_eq!(reset_secs(Some(&json!(null))), None);
         assert_eq!(reset_secs(None), None);
         assert_eq!(reset_secs(Some(&json!(true))), None);
         assert_eq!(reset_secs(Some(&json!({}))), None);
+        assert_eq!(reset_secs(Some(&json!("garbage"))), None);
+        // a quoted Cursor cycle end flows through to resets + window
+        let quoted = json!({"billingCycleStart": "1796497173000", "billingCycleEnd": "1797101973000", "planUsage": {"totalPercentUsed": 42}});
+        assert_eq!(cursor_limits(&quoted).unwrap()[0]["window"], json!(604800));
+        assert_eq!(cursor_limits(&quoted).unwrap()[0]["resets"], json!(1797101973.0));
     }
 
     #[test]
