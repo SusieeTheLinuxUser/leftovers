@@ -1469,7 +1469,7 @@ fn credman_mistral_key() -> Option<String> {
             // SAFETY: blob points at `size` bytes owned by cred. Read as bytes (no u16 alignment
             // assumption), then decode UTF-16LE.
             let bytes = unsafe { std::slice::from_raw_parts(blob, size as usize) };
-            let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
             Some(String::from_utf16_lossy(&units)).filter(|k| !k.is_empty())
         } else {
             None
