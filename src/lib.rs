@@ -242,7 +242,15 @@ fn fresh(expires: f64, cli: &str) -> Result<(), Err> {
 
 fn agent() -> &'static ureq::Agent {
     static A: OnceLock<ureq::Agent> = OnceLock::new();
-    A.get_or_init(|| ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).build().into())
+    A.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(15)))
+            // the platform's roots (the Windows cert store), not bundled WebPki: antivirus HTTPS
+            // scanning installs its own root there, and WebPki would reject every provider call
+            .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
+            .build()
+            .into()
+    })
 }
 
 /// GET (or POST with a body) and return the response text.
@@ -503,6 +511,13 @@ fn cmd_run(prog: &str, args: &[&str], limit: Duration) -> Result<(String, bool),
     Ok((out, status.success()))
 }
 
+/// `%SystemRoot%\System32\taskkill.exe`. A bare `taskkill` would let Windows search the exe's own
+/// folder first — same reason the tray resolves explorer.exe and reg.exe by full path.
+#[cfg(windows)]
+fn taskkill_exe() -> String {
+    format!(r"{}\System32\taskkill.exe", env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()))
+}
+
 /// Windows: pipes can't be made non-blocking, so a thread reads and this one keeps the clock.
 /// On timeout `taskkill /T` ends the whole tree, so a grandchild holding the pipe dies too.
 /// ponytail: a reader stuck on a pipe taskkill couldn't close leaks one thread; a Job Object would fix that.
@@ -518,7 +533,7 @@ fn cmd_run(prog: &str, args: &[&str], limit: Duration) -> Result<(String, bool),
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
     let stop = |child: &mut std::process::Child| {
-        let _ = Command::new("taskkill")
+        let _ = Command::new(taskkill_exe())
             .args(["/F", "/T", "/PID", &child.id().to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1375,7 +1390,6 @@ fn mistral_key() -> Option<String> {
     if env::var("VIBE_TEST_DISABLE_KEYRING").ok().as_deref() == Some("1") {
         return None;
     }
-    // ponytail: Windows Credential Manager (Vibe's keyring there) isn't read; env and ~/.vibe/.env still work.
     #[cfg(unix)]
     for service in ["ai.mistral.vibe", "vibe"] {
         // a locked or empty collection just exits non-zero; the cap keeps a hung D-Bus off the refresh
@@ -1386,7 +1400,86 @@ fn mistral_key() -> Option<String> {
             }
         }
     }
+    // Windows: Vibe's keyring backend stores the key in the Credential Manager there.
+    #[cfg(windows)]
+    if let Some(k) = credman_mistral_key() {
+        return Some(k);
+    }
     None
+}
+
+/// The Credential Manager entry `ai.mistral.vibe` / `MISTRAL_API_KEY` via `CredReadW` (advapi32,
+/// a small FFI like the tray's `extern` blocks — no extra crate). Python keyring (Vibe's keyring)
+/// stores it under the target `ai.mistral.vibe` with that user name, or under
+/// `MISTRAL_API_KEY@ai.mistral.vibe` when the plain target holds another user. The credential
+/// blob is UTF-16LE text. The key is never logged.
+#[cfg(windows)]
+fn credman_mistral_key() -> Option<String> {
+    use std::ffi::c_void;
+    // the CREDENTIALW layout (wincred.h); only the fields read here matter
+    #[repr(C)]
+    struct CredentialW {
+        flags: u32,
+        cred_type: u32,
+        target_name: *mut u16,
+        comment: *mut u16,
+        last_written: [u32; 2], // FILETIME
+        credential_blob_size: u32,
+        credential_blob: *mut u8,
+        persist: u32,
+        attribute_count: u32,
+        attributes: *mut c_void,
+        target_alias: *mut u16,
+        user_name: *mut u16,
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn CredReadW(target: *const u16, cred_type: u32, reserved: u32, out: *mut *mut CredentialW) -> i32;
+        fn CredFree(buffer: *const c_void);
+    }
+    const CRED_TYPE_GENERIC: u32 = 1;
+
+    /// A NUL-terminated UTF-16 string from Windows.
+    unsafe fn widestr(p: *const u16) -> String {
+        if p.is_null() {
+            return String::new();
+        }
+        let mut len = 0;
+        // SAFETY: p points at a NUL-terminated UTF-16 string owned by the caller.
+        while unsafe { *p.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: len counts the u16s up to the NUL.
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) })
+    }
+
+    /// The key stored at `target`, when its user name is `MISTRAL_API_KEY` (or any, for `None`).
+    fn read(target: &str, user: Option<&str>) -> Option<String> {
+        let target: Vec<u16> = target.encode_utf16().chain([0]).collect();
+        let mut cred: *mut CredentialW = std::ptr::null_mut();
+        // SAFETY: target is a valid NUL-terminated UTF-16 string; on success cred is a heap
+        // CREDENTIALW that must be released with CredFree.
+        if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) } == 0 || cred.is_null() {
+            return None;
+        }
+        // SAFETY: cred came from a successful CredReadW and is freed below, once.
+        let (blob, size, name) = unsafe { ((*cred).credential_blob, (*cred).credential_blob_size, (*cred).user_name) };
+        let user_ok = user.is_none_or(|u| unsafe { widestr(name) } == u);
+        let found = if user_ok && !blob.is_null() && size >= 2 {
+            // SAFETY: blob points at `size` bytes owned by cred. Read as bytes (no u16 alignment
+            // assumption), then decode UTF-16LE.
+            let bytes = unsafe { std::slice::from_raw_parts(blob, size as usize) };
+            let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            Some(String::from_utf16_lossy(&units)).filter(|k| !k.is_empty())
+        } else {
+            None
+        };
+        // SAFETY: cred was returned by CredReadW; free it exactly once.
+        unsafe { CredFree(cred as *const c_void) };
+        found
+    }
+
+    read("ai.mistral.vibe", Some("MISTRAL_API_KEY")).or_else(|| read("MISTRAL_API_KEY@ai.mistral.vibe", None))
 }
 
 /// ISO 4217 -> the symbol the billing page shows; anything else keeps its code.
@@ -1655,11 +1748,28 @@ fn fx_limits(out: &str) -> Result<Vec<Value>, Err> {
 
 // ---------- Kiro ----------
 
-fn kiro(_: &str) -> Fetch {
-    let db = format!("{}/.local/share/kiro-cli/data.sqlite3", home());
-    if !Path::new(&db).exists() {
-        return Err(Err::NotFound);
+/// kiro-cli's database candidates, first existing one wins. Native Windows kiro-cli 2.x keeps it
+/// in `%LOCALAPPDATA%\Kiro-Cli`, older builds in `%APPDATA%\kiro-cli`; elsewhere `~/.local/share`.
+fn kiro_dbs() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let mut v = Vec::new();
+        if let Some(d) = env::var("LOCALAPPDATA").ok().filter(|d| !d.is_empty()) {
+            v.push(format!(r"{d}\Kiro-Cli\data.sqlite3"));
+        }
+        if let Some(d) = env::var("APPDATA").ok().filter(|d| !d.is_empty()) {
+            v.push(format!(r"{d}\kiro-cli\data.sqlite3"));
+        }
+        v
     }
+    #[cfg(not(windows))]
+    vec![format!("{}/.local/share/kiro-cli/data.sqlite3", home())]
+}
+
+fn kiro(_: &str) -> Fetch {
+    let Some(db) = kiro_dbs().into_iter().find(|p| Path::new(p).exists()) else {
+        return Err(Err::NotFound);
+    };
     let Some(row) = sqlite_text(&db, "SELECT value FROM auth_kv WHERE key = 'kirocli:social:token'")? else {
         return Err(Err::NotFound);
     };
@@ -1714,8 +1824,23 @@ fn kiro_limits(data: &Value, now: f64) -> Result<Vec<Value>, Err> {
 
 // ---------- Nous ----------
 
+/// Hermes' `auth.json`: `$HERMES_HOME` when set, else `%LOCALAPPDATA%\hermes` on Windows (where
+/// Hermes keeps its state natively) and `~/.hermes` elsewhere.
+fn hermes_auth_path() -> String {
+    if let Some(h) = env::var("HERMES_HOME").ok().filter(|h| !h.is_empty()) {
+        return format!("{h}/auth.json");
+    }
+    #[cfg(windows)]
+    {
+        let la = env::var("LOCALAPPDATA").unwrap_or_default();
+        format!(r"{la}\hermes\auth.json")
+    }
+    #[cfg(not(windows))]
+    format!("{}/.hermes/auth.json", home())
+}
+
 fn nous(_: &str) -> Fetch {
-    let auth = read_json(&format!("{}/.hermes/auth.json", home()))?;
+    let auth = read_json(&hermes_auth_path())?;
     let Some(n) = auth.get("providers").and_then(|p| p.get("nous")).filter(|n| n.is_object()) else {
         return Err(Err::NotFound);
     };
@@ -3914,6 +4039,69 @@ mod tests {
         assert_eq!(dotenv_value(c2, "TABBED").as_deref(), Some("abc123"));
         assert_eq!(dotenv_value(c2, "HASH").as_deref(), Some("abc#def"));
         assert_eq!(dotenv_value(c2, "ONLYCOMMENT"), None);
+    }
+
+    #[test]
+    fn hermes_auth_path_honors_hermes_home() {
+        // no other test reads HERMES_HOME; save and restore around the change
+        let saved = env::var_os("HERMES_HOME");
+        env::set_var("HERMES_HOME", "/tmp/hermes-home");
+        assert_eq!(hermes_auth_path(), "/tmp/hermes-home/auth.json");
+        env::remove_var("HERMES_HOME");
+        #[cfg(not(windows))]
+        assert_eq!(hermes_auth_path(), format!("{}/.hermes/auth.json", home()));
+        match saved {
+            Some(v) => env::set_var("HERMES_HOME", v),
+            None => env::remove_var("HERMES_HOME"),
+        }
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn kiro_db_defaults_to_local_share() {
+        assert_eq!(kiro_dbs(), vec![format!("{}/.local/share/kiro-cli/data.sqlite3", home())]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn kiro_dbs_prefer_local_app_data() {
+        // no other test reads these; save and restore around the change
+        let saved_la = env::var_os("LOCALAPPDATA");
+        let saved_ad = env::var_os("APPDATA");
+        env::set_var("LOCALAPPDATA", r"C:\Users\u\AppData\Local");
+        env::set_var("APPDATA", r"C:\Users\u\AppData\Roaming");
+        assert_eq!(
+            kiro_dbs(),
+            vec![
+                r"C:\Users\u\AppData\Local\Kiro-Cli\data.sqlite3".to_string(),
+                r"C:\Users\u\AppData\Roaming\kiro-cli\data.sqlite3".to_string(),
+            ]
+        );
+        env::remove_var("LOCALAPPDATA");
+        assert_eq!(kiro_dbs(), vec![r"C:\Users\u\AppData\Roaming\kiro-cli\data.sqlite3".to_string()]);
+        match saved_la {
+            Some(v) => env::set_var("LOCALAPPDATA", v),
+            None => env::remove_var("LOCALAPPDATA"),
+        }
+        match saved_ad {
+            Some(v) => env::set_var("APPDATA", v),
+            None => env::remove_var("APPDATA"),
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn taskkill_runs_by_full_system_path() {
+        // no other test reads SystemRoot; save and restore around the change
+        let saved = env::var_os("SystemRoot");
+        env::set_var("SystemRoot", r"D:\Win");
+        assert_eq!(taskkill_exe(), r"D:\Win\System32\taskkill.exe");
+        env::remove_var("SystemRoot");
+        assert_eq!(taskkill_exe(), r"C:\Windows\System32\taskkill.exe");
+        match saved {
+            Some(v) => env::set_var("SystemRoot", v),
+            None => env::remove_var("SystemRoot"),
+        }
     }
 
     #[test]
