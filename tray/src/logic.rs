@@ -340,6 +340,43 @@ pub fn best_pick_line(
     ))
 }
 
+/// "🎟 N reset(s)" when any shown account has free resets banked, summed over accounts
+/// (the panel shows the count per account, on its first bar), else "".
+pub fn tickets_note(providers: &[Value]) -> String {
+    let total = providers.iter().fold(0i64, |a, p| {
+        a.saturating_add(p["tickets"].as_i64().unwrap_or(0).max(0))
+    });
+    if total <= 0 {
+        String::new()
+    } else if total == 1 {
+        "🎟 1 reset".to_owned()
+    } else {
+        format!("🎟 {total} resets")
+    }
+}
+
+/// The tray tooltip's line: the best-pick line with the banked resets appended, like the
+/// panel's 🎟. `failed`: no recommendation from rows a failed refresh left behind, and no
+/// ticket count either. `None` where the JS-era line would be "".
+pub fn tooltip_line(
+    providers: &[Value],
+    names: &Map,
+    saved_order: &[String],
+    failed: bool,
+    now: f64,
+) -> Option<String> {
+    if failed {
+        return Some("Leftovers: last refresh failed".into());
+    }
+    let note = tickets_note(providers);
+    match best_pick_line(providers, names, saved_order, now) {
+        Some(l) if !note.is_empty() => Some(format!("{l} · {note}")),
+        Some(l) => Some(l),
+        None if !note.is_empty() => Some(format!("Leftovers: {note}")),
+        None => None,
+    }
+}
+
 // --- JS helpers ------------------------------------------------------------
 
 /// JS truthiness: everything but `false`, `0`, `""` and null/undefined.
@@ -1108,5 +1145,88 @@ mod tests {
             None,
             "nothing rankable -> None (the JS \"\" line)",
         );
+    }
+
+    // the tray tooltip's ticket note (the panel's per-account 🎟, summed for the tooltip)
+    #[test]
+    fn tickets_note_sums_accounts() {
+        eq(tickets_note(&[]), "", "no providers -> no note");
+        eq(
+            tickets_note(&[json!({"name": "Claude", "account": "a@x", "limits": []})]),
+            "",
+            "no tickets key -> no note",
+        );
+        eq(
+            tickets_note(&[px(
+                "Claude",
+                json!([]),
+                json!({"tickets": 0}),
+            )]),
+            "",
+            "zero tickets -> no note",
+        );
+        eq(
+            tickets_note(&[px("Claude", json!([]), json!({"tickets": 2}))]),
+            "🎟 2 resets",
+            "plural",
+        );
+        eq(
+            tickets_note(&[px("Claude", json!([]), json!({"tickets": 1}))]),
+            "🎟 1 reset",
+            "singular",
+        );
+        // several accounts sum; a negative or non-integer count counts as nothing
+        eq(
+            tickets_note(&[
+                px("Claude", json!([]), json!({"tickets": 2})),
+                px("Codex", json!([]), json!({"tickets": 3})),
+            ]),
+            "🎟 5 resets",
+            "summed over accounts",
+        );
+        eq(
+            tickets_note(&[
+                px("Claude", json!([]), json!({"tickets": -4})),
+                px("Codex", json!([]), json!({"tickets": 1.5})),
+            ]),
+            "",
+            "negative clamped to 0; a non-integer count reads as 0, like the panel's as_i64",
+        );
+    }
+
+    #[test]
+    fn tooltip_line_appends_the_note() {
+        let empty = Map::new();
+        let rows = vec![json!({
+            "name": "Claude", "account": "a@x", "tickets": 2,
+            "limits": [l("Weekly", json!(80), json!(NOW + 500.0))]
+        })];
+        eq(
+            tooltip_line(&rows, &empty, &[], false, NOW),
+            Some("Best pick: Claude · 20% left on Weekly · resets in 8m · 🎟 2 resets".to_owned()),
+            "best-pick line with the ticket note appended",
+        );
+        let no_pick = vec![px(
+            "Claude",
+            json!([]),
+            json!({"tickets": 1, "error": "rate limited"}),
+        )];
+        eq(
+            tooltip_line(&no_pick, &empty, &[], false, NOW),
+            Some("Leftovers: 🎟 1 reset".to_owned()),
+            "no rankable row but tickets: the note alone",
+        );
+        eq(
+            tooltip_line(&rows, &empty, &[], true, NOW),
+            Some("Leftovers: last refresh failed".to_owned()),
+            "failed refresh: no best pick and no note",
+        );
+        let plain = vec![json!({"name": "Claude", "account": "a@x", "limits": [l("Weekly", json!(80), json!(NOW + 500.0))]})];
+        eq(
+            tooltip_line(&plain, &empty, &[], false, NOW),
+            best_pick_line(&plain, &empty, &[], NOW),
+            "no tickets: the plain best-pick line",
+        );
+        eq(tooltip_line(&[], &empty, &[], false, NOW), None, "nothing at all -> None");
     }
 }

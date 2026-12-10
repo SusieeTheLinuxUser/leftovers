@@ -503,11 +503,13 @@ impl App {
     fn refresh_tooltip(&self) {
         if let Some(t) = &self.tray {
             // like the widget: no recommendation from rows a failed refresh left behind
-            let line = if self.failed {
-                Some("Leftovers: last refresh failed".into())
-            } else {
-                logic::best_pick_line(&self.providers, &self.cfg.names, &self.cfg.order, now())
-            };
+            let line = logic::tooltip_line(
+                &self.providers,
+                &self.cfg.names,
+                &self.cfg.order,
+                self.failed,
+                now(),
+            );
             t.set_tooltip(&config::tooltip(line));
         }
     }
@@ -710,7 +712,7 @@ fn panel(
                 // the session-log fallback: numbers from the last CLI run, not this refresh
                 ui.label(RichText::new("from the last CLI run · not this refresh").small().weak());
             }
-            let tickets = p["tickets"].as_i64().unwrap_or(0);
+            let tickets = p["tickets"].as_i64().unwrap_or(0).max(0);
             for (j, l) in limits.iter().enumerate() {
                 bar(ui, l, if j == 0 { tickets } else { 0 }, tint, now);
             }
