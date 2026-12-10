@@ -287,12 +287,14 @@ PlasmoidItem {
         onFitHeightChanged: fitContainer()
 
         // On the desktop, a card pushed against a screen edge grows into the leftover gap and squares
-        // the corners there, so a corner placement fills the corner; the content moves with the
-        // stretched edges. -1 = not near that edge.
+        // the corners there, so a corner placement fills the corner. The content moves with the
+        // stretched edges, so no blank strip is left on any side. -1 = not near that edge.
         property var gaps: [-1, -1, -1, -1]  // left, top, right, bottom
         readonly property bool onDesktop: Plasmoid.formFactor === PlasmaCore.Types.Planar
         function gap(i) { return Math.max(0, gaps[i]) }
         function square(i, j) { return gaps[i] >= 0 || gaps[j] >= 0 ? 0 : 10 }
+        // Where the drawn card starts: up at the top edge, else down by the bottom gap (0 when not near it).
+        readonly property real shift: gaps[1] >= 0 ? -gaps[1] : gap(3)
         // ponytail: polled since an applet can't easily watch its container being dragged; settles within 1s.
         Timer {
             interval: 1000
@@ -310,9 +312,9 @@ PlasmoidItem {
         }
         Rectangle {
             x: -card.gap(0)
-            y: -card.gap(1)
+            y: card.shift
             width: card.width + card.gap(0) + card.gap(2)
-            height: card.fitHeight + (card.gaps[3] >= 0 ? card.gap(1) + card.gap(3) : 0)
+            height: card.fitHeight + (card.gaps[1] >= 0 && card.gaps[3] >= 0 ? card.gap(1) + card.gap(3) : 0)  // both: spans them
             color: root.bg
             topLeftRadius: card.square(0, 1)
             topRightRadius: card.square(2, 1)
@@ -323,7 +325,7 @@ PlasmoidItem {
         ColumnLayout {
             id: content
             anchors { top: parent.top; left: parent.left; right: parent.right }
-            anchors.topMargin: card.pad - card.gap(1)
+            anchors.topMargin: card.pad + card.shift
             anchors.leftMargin: card.pad - card.gap(0)
             anchors.rightMargin: card.pad - card.gap(2)
             spacing: Kirigami.Units.largeSpacing
