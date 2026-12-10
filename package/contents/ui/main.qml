@@ -332,16 +332,20 @@ PlasmoidItem {
 
             RowLayout {
                 visible: !!root.best && Plasmoid.configuration.showBestPick
+                Layout.fillWidth: true
                 spacing: Kirigami.Units.smallSpacing
                 Rectangle {
+                    Layout.alignment: Qt.AlignTop
+                    Layout.topMargin: (bestPickLine.contentHeight / Math.max(1, bestPickLine.lineCount) - 6) / 2  // centred on the first line
                     implicitWidth: 6
                     implicitHeight: 6
                     radius: 3
                     color: root.best ? root.tint(root.best.provider, 3) : root.fg
                 }
                 Text {
+                    id: bestPickLine
                     Layout.fillWidth: true
-                    elide: Text.ElideRight
+                    wrapMode: Text.Wrap  // a long line wraps instead of cutting "resets in …"
                     text: root.bestPickText()
                     color: root.fg
                     font.weight: Font.DemiBold
