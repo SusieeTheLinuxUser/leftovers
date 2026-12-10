@@ -308,20 +308,70 @@ fn jwt(token: &str) -> Result<Value, Err> {
 
 // ---------- Claude ----------
 
-/// The native install's binary is named after its version; an npm one resolves to cli.js: ask it.
+/// Pinned fallback for [`claude_version`] when no installed CLI can be found to ask (common on
+/// Windows, where neither `~/.local/bin` nor the npm shim dir is on PATH). Source: the `latest`
+/// dist-tag of `@anthropic-ai/claude-code` on the npm registry
+/// (https://registry.npmjs.org/@anthropic-ai/claude-code/latest), checked 2026-12-10 = 2.1.337.
+/// Bump it when Anthropic starts treating old CLI versions in the User-Agent as another surface.
+const CLAUDE_CLI_PINNED_VERSION: &str = "2.1.337";
+
+/// The CLI's version for the usage request's User-Agent. Never a made-up "x": other surfaces
+/// aren't eligible for the free-reset grants, so a placeholder version loses the 🎟 tickets.
+/// The native install's binary is named after its version; an npm one resolves to cli.js or a
+/// `.cmd` shim: ask it. When nothing is on PATH, try the usual install spots, then the pinned
+/// version — anything version-looking, never "x".
 fn claude_version() -> &'static str {
     static V: OnceLock<String> = OnceLock::new();
     V.get_or_init(|| {
-        let found = env::var_os("PATH").and_then(|paths| env::split_paths(&paths).map(|d| d.join(exe("claude"))).find(|p| is_exec(p)));
-        let real = found.map_or_else(|| PathBuf::from("x"), |p| fs::canonicalize(&p).unwrap_or(p));
-        let mut v = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if !v.starts_with(|c: char| c.is_ascii_digit()) {
-            if let Some(out) = claude_version_cmd() {
-                v = out;
-            }
-        }
-        v
+        let on_path = env::var_os("PATH").and_then(|paths| env::split_paths(&paths).map(|d| d.join(exe("claude"))).find(|p| is_exec(p)));
+        on_path
+            .as_deref()
+            .and_then(version_at)
+            .or_else(|| version_at(Path::new(&format!("{}/.local/bin/{}", home(), exe("claude")))))
+            .or_else(claude_npm_shim_version)
+            .unwrap_or_else(|| CLAUDE_CLI_PINNED_VERSION.to_string())
     })
+    .as_str()
+}
+
+/// The version of the CLI at `p`: its file name when the native install names the binary after
+/// the version, else `<p> --version`'s first word (`.cmd`/`.bat` shims need `cmd /C` on
+/// Windows). Only a version-looking answer (leading digit) counts.
+fn version_at(p: &Path) -> Option<String> {
+    if !is_exec(p) {
+        return None;
+    }
+    let real = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if let Some(n) = real.file_name() {
+        let n = n.to_string_lossy();
+        if n.starts_with(|c: char| c.is_ascii_digit()) {
+            return Some(n.into_owned());
+        }
+    }
+    let path = real.to_string_lossy();
+    let out = if real.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")) {
+        cmd_stdout("cmd", &["/C", &path, "--version"]).ok()?
+    } else {
+        cmd_stdout(&path, &["--version"]).ok()?
+    };
+    out.split_whitespace().next().map(String::from).filter(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// The npm global install's version on Windows (`%APPDATA%`), None elsewhere.
+fn claude_npm_shim_version() -> Option<String> {
+    npm_shim_version_at(&env::var("APPDATA").ok()?)
+}
+
+/// The version of the npm global install under `<appdata>\npm`: read from the package.json next
+/// to the `claude.cmd` shim, or by running the shim itself.
+fn npm_shim_version_at(appdata: &str) -> Option<String> {
+    let pkg = format!("{appdata}/npm/node_modules/@anthropic-ai/claude-code/package.json");
+    if let Some(v) = read_json(&pkg).ok().and_then(|j| j.get("version")?.as_str().map(String::from)) {
+        if v.starts_with(|c: char| c.is_ascii_digit()) {
+            return Some(v);
+        }
+    }
+    version_at(Path::new(&format!("{appdata}/npm/claude.cmd")))
 }
 
 /// `name` plus the platform's program suffix (`.exe` on Windows, nothing elsewhere).
@@ -561,11 +611,6 @@ fn cmd_stdout(prog: &str, args: &[&str]) -> Result<String, Err> {
     Ok(cmd_stdout_status(prog, args)?.0)
 }
 
-/// `claude --version`, first word.
-fn claude_version_cmd() -> Option<String> {
-    cmd_stdout("claude", &["--version"]).ok()?.split_whitespace().next().map(String::from)
-}
-
 fn claude(d: &str) -> Fetch {
     let file = read_json(&format!("{d}/.credentials.json"))?;
     let creds = key(&file, "claudeAiOauth")?;
@@ -577,9 +622,10 @@ fn claude(d: &str) -> Fetch {
         .unwrap_or_default();
     fresh(num(key(creds, "expiresAt")?)? / 1000.0, "claude")?;
     let bearer = format!("Bearer {}", text(key(creds, "accessToken")?)?);
-    // cedar_ember=1 adds the free limit resets Anthropic grants (same request T3 Code makes).
+    // cedar_ember=1 adds the free limit resets Anthropic grants, skip_spend=1 matches T3 Code's
+    // request (apps/server/src/provider/claudeResetCredits.ts) — same request, same grants.
     let data = get(
-        "https://api.anthropic.com/api/oauth/usage?cedar_ember=1",
+        "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1",
         // Generic clients get 429 here, and other surfaces aren't eligible for resets: identify as the CLI.
         &[
             ("Authorization", &bearer),
@@ -3190,6 +3236,64 @@ mod tests {
         assert_eq!(dirs_with_prefix(p, ".nonexistent"), Vec::<String>::new());
         assert_eq!(star_sub(p, "shadow"), vec![d.join("a").join("shadow").to_string_lossy().into_owned()]);
         assert_eq!(star_sub(p, "nothing"), Vec::<String>::new());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    // ---- the Claude CLI version is never a placeholder: install spots first, then a pinned version ----
+
+    #[test]
+    fn claude_version_is_never_x() {
+        // whatever this machine has on PATH, the User-Agent gets a real version shape, never
+        // "x": a placeholder makes Anthropic treat the request as another surface and leave out
+        // the free-reset grants (the reset tickets)
+        let v = claude_version();
+        assert_ne!(v, "x");
+        assert!(v.starts_with(|c: char| c.is_ascii_digit()), "not a version: {v}");
+        assert_ne!(CLAUDE_CLI_PINNED_VERSION, "x");
+        assert!(CLAUDE_CLI_PINNED_VERSION.starts_with(|c: char| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn version_at_reads_the_binary_name_or_asks_it() {
+        let d = tmp("claude-version");
+        // nothing there, and a plain non-executable file, give no version
+        assert_eq!(version_at(&d.join("claude")), None);
+        // the native install names the binary after its version: read the name, don't run it
+        let native = d.join("9.9.9");
+        fs::write(&native, "not a real binary").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&native, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(version_at(&native).as_deref(), Some("9.9.9"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn version_at_asks_a_shim() {
+        let d = tmp("claude-version-shim");
+        // an npm-style shim: the name carries no version, so run it and take the first word
+        let shim = d.join("claude");
+        fs::write(&shim, "#!/bin/sh\necho '8.8.8 (Claude Code)'\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(version_at(&shim).as_deref(), Some("8.8.8"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn npm_shim_version_reads_the_package_json_next_to_the_shim() {
+        let d = tmp("npm-shim");
+        assert_eq!(npm_shim_version_at(d.to_str().unwrap()), None); // no package.json, no shim
+        let pkg = d.join("npm/node_modules/@anthropic-ai/claude-code/package.json");
+        fs::create_dir_all(pkg.parent().unwrap()).unwrap();
+        fs::write(&pkg, r#"{"name":"@anthropic-ai/claude-code","version":"7.7.7"}"#).unwrap();
+        assert_eq!(npm_shim_version_at(d.to_str().unwrap()).as_deref(), Some("7.7.7"));
+        // a non-version "version" is ignored, not passed on
+        fs::write(&pkg, r#"{"version":"latest"}"#).unwrap();
+        assert_eq!(npm_shim_version_at(d.to_str().unwrap()), None);
         let _ = fs::remove_dir_all(&d);
     }
 

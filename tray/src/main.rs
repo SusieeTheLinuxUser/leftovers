@@ -929,12 +929,13 @@ fn bar(ui: &mut Ui, l: &Value, tickets: i64, tint: Color32, now: f64) {
                 v.text_color()
             }));
             match pace {
+                // same size as the row's text: at .small() the hint is unreadable at normal Windows scaling
                 Some(logic::Pace::Over) => {
-                    ui.label(RichText::new("↑").small().color(v.error_fg_color))
+                    ui.label(RichText::new("↑").color(v.error_fg_color))
                         .on_hover_text("Over pace: at this rate you run out before the reset");
                 }
                 Some(logic::Pace::Under) => {
-                    ui.label(RichText::new("↓").small().color(v.weak_text_color()))
+                    ui.label(RichText::new("↓").color(v.weak_text_color()))
                         .on_hover_text("Under pace: room left for the rest of the window");
                 }
                 _ => {}
@@ -957,28 +958,24 @@ fn bar(ui: &mut Ui, l: &Value, tickets: i64, tint: Color32, now: f64) {
     let mut fill = rect;
     fill.set_width(rect.width() * remaining as f32 / 100.0);
     painter.rect_filled(fill, 2.0, if low { v.error_fg_color } else { tint });
-    // The pace marker: a 2px line with a 1px contrasting outline, readable over fill and track.
+    // The pace marker: a 3px line with a 1px contrasting outline, taller than the bar so it
+    // reads at normal Windows scaling (a bar-height 2px line vanished next to the fill).
     if let Some(m) = logic::marker(resets, window, now) {
         let x =
-            (rect.left() + rect.width() * m as f32).clamp(rect.left() + 2.0, rect.right() - 2.0);
+            (rect.left() + rect.width() * m as f32).clamp(rect.left() + 3.0, rect.right() - 3.0);
         let (core, edge) = if v.dark_mode {
             (Color32::WHITE, Color32::BLACK)
         } else {
             (Color32::BLACK, Color32::WHITE)
         };
+        let h = rect.height() + 4.0; // pokes 2px above and below the 4px bar
         painter.rect_filled(
-            egui::Rect::from_center_size(
-                egui::pos2(x, rect.center().y),
-                egui::vec2(4.0, rect.height()),
-            ),
+            egui::Rect::from_center_size(egui::pos2(x, rect.center().y), egui::vec2(5.0, h)),
             1.0,
             edge,
         );
         painter.rect_filled(
-            egui::Rect::from_center_size(
-                egui::pos2(x, rect.center().y),
-                egui::vec2(2.0, rect.height()),
-            ),
+            egui::Rect::from_center_size(egui::pos2(x, rect.center().y), egui::vec2(3.0, h)),
             1.0,
             core,
         );
