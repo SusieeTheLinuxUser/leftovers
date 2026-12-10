@@ -596,13 +596,16 @@ fn claude_parse(data: &Value, now: f64) -> Result<(Vec<Value>, i64), Err> {
     let eligible = grants.and_then(|g| g.get("eligible")).is_some_and(truthy);
     let mut tickets = 0i64;
     for g in grants.and_then(|g| g.get("grants")).and_then(Value::as_array).into_iter().flatten() {
+        // An ends_at that parses but is not in the future (epoch 0 included) has expired; an
+        // absent or unparseable one counts as no end date. A resets_left below 0 is clamped:
+        // it must not subtract from the count (T3 Code's schema requires Int >= 0).
         if eligible
             && g.get("usable_now").is_some_and(truthy)
             && !g.get("paused").is_some_and(truthy)
-            && ts(g.get("ends_at")).ok().flatten().filter(|t| *t != 0.0).unwrap_or(1e12) > now
+            && ts(g.get("ends_at")).ok().flatten().is_none_or(|t| t > now)
         {
             // saturate: a resets_left at the i64 bounds must not overflow the count
-            tickets = tickets.saturating_add(g.get("resets_left").map_or(0, to_i64));
+            tickets = tickets.saturating_add(g.get("resets_left").map_or(0, |v| to_i64(v).max(0)));
         }
     }
     let mut limits = vec![];
@@ -2562,6 +2565,20 @@ mod tests {
         assert_eq!(limits[1]["name"], "Weekly Sonnet");
         // a limit without "utilization" is a changed API
         assert_eq!(claude_parse(&json!({"five_hour": {"resets_at": null}}), now), Err(Err::Missing("utilization".into())));
+    }
+
+    #[test]
+    fn claude_tickets_expired_epoch_ends_at_and_negative_resets_left() {
+        // an ends_at that parses to epoch 0 (1970) is expired, not "no end date"; a negative
+        // resets_left is clamped to 0 (T3 Code's Grant schema requires Int >= 0), so it can't
+        // subtract from the count
+        let now = utc(2026, 11, 10, 0, 0);
+        let data = json!({"cedar_ember": {"eligible": true, "grants": [
+            {"usable_now": true, "resets_left": 2, "ends_at": "1970-01-01T00:00:00Z"},
+            {"usable_now": true, "resets_left": -5},
+            {"usable_now": true, "resets_left": 3}
+        ]}});
+        assert_eq!(claude_parse(&data, now).unwrap().1, 3);
     }
 
     #[test]
