@@ -834,7 +834,11 @@ fn cursor_token() -> Result<String, Err> {
     }
     if let Some(k) = env::var("CURSOR_API_KEY").ok().filter(|k| !k.is_empty()) {
         let bearer = format!("Bearer {k}");
-        let data = post_json("https://api2.cursor.sh/auth/exchange_user_api_key", &[("Authorization", bearer.as_str())], &json!({}))?;
+        let data = post_json(
+            "https://api2.cursor.sh/auth/exchange_user_api_key",
+            &[("Authorization", bearer.as_str()), ("Content-Type", "application/json")],
+            &json!({}),
+        )?;
         return Ok(text(key(&data, "accessToken")?)?.to_string());
     }
     Err(Err::NotFound)
@@ -850,6 +854,8 @@ fn cursor_usage() -> Fetch {
         "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage",
         &[
             ("Authorization", bearer.as_str()),
+            // Connect unary requires this content type on a JSON body (a missing one is a 415)
+            ("Content-Type", "application/json"),
             ("connect-protocol-version", "1"),
             ("x-cursor-client-type", "cli"),
         ],
@@ -2147,8 +2153,15 @@ fn row(
             provider.remove("id");
             if let Some(ls) = provider.get_mut("limits").and_then(Value::as_array_mut) {
                 clamp_used(ls);
-                // a cache entry from before `window` existed still gets the marker on its fixed windows
                 for l in ls.iter_mut() {
+                    // an old cache can still carry `window` on OpenRouter's key cap (written before
+                    // pay-as-you-go money lost it): drop it so the bar can't keep drawing a marker
+                    if name == "OpenRouter" {
+                        if let Some(o) = l.as_object_mut() {
+                            o.remove("window");
+                        }
+                    }
+                    // a cache entry from before `window` existed still gets the marker on its fixed windows
                     if l.get("window").is_none() {
                         if let Some(w) = known_window(name, &str_of(l.get("name"))) {
                             l["window"] = json!(w);
@@ -3066,14 +3079,16 @@ mod tests {
         grok.insert("Grok Build:/h/.grok".to_string(), json!({"account": "", "limits": [{"name": "Weekly", "used": 21.0, "resets": now + 500000.0}]}));
         let (provider, _) = row("Grok Build", "/h/.grok", &err, &grok, now).unwrap();
         assert_eq!(provider["limits"][0]["window"], json!(604800));
-        // pay-as-you-go money never gets one: OpenRouter's key budget stays marker-less even cached
+        // pay-as-you-go money never gets one: OpenRouter's key budget is marker-less even cached —
+        // including a cache entry written before the fix, which still carries `window` on the key cap
         let mut or = Map::new();
         or.insert("OpenRouter:openrouter".to_string(), json!({"account": "", "limits": [
             {"name": "Credits", "used": 32.9, "resets": null, "value": "$13.42 left"},
-            {"name": "Key this month", "used": 3.5, "resets": utc(2027, 1, 1, 0, 0), "value": "$0.70/$20"},
+            {"name": "Key this month", "used": 3.5, "resets": utc(2027, 1, 1, 0, 0), "value": "$0.70/$20", "window": 2678400},
         ]}));
         let (provider, _) = row("OpenRouter", "openrouter", &err, &or, now).unwrap();
-        assert!(provider["limits"].as_array().unwrap().iter().all(|l| l.get("window").is_none()));
+        assert!(provider["limits"].as_array().unwrap().iter().all(|l| l.get("window").is_none()),
+            "a cached OpenRouter window must be dropped on the error row, not drawn");
     }
 
     #[test]
@@ -3307,15 +3322,17 @@ mod tests {
         // missing login files
         assert_eq!(super::claude(p), Err(Err::NotFound));
         assert_eq!(super::codex(p), Err(Err::NotFound));
-        assert_eq!(super::grok(p), Err(Err::NotFound)); // super::: the test fn grok() above shadows it
+        // grok_proxy, not grok: the proxy validation must not fall through to the Cursor dashboard
+        // (that would read the real ~/.config/cursor/auth.json and touch the network)
+        assert_eq!(super::grok_proxy(p), Err(Err::NotFound)); // super::: the test fn grok() above shadows it
         assert_eq!(super::antigravity(p), Err(Err::NotFound)); // same, for the test fn antigravity()
         // empty / wrong-shaped login files: typed errors, no panic
         fs::write(d.join(".credentials.json"), "{}").unwrap();
         assert_eq!(super::claude(p), Err(Err::Missing("claudeAiOauth".into())));
         fs::write(d.join("auth.json"), "{}").unwrap();
-        assert_eq!(super::grok(p), Err(Err::Other("max() arg is an empty sequence".into())));
+        assert_eq!(super::grok_proxy(p), Err(Err::Other("max() arg is an empty sequence".into())));
         fs::write(d.join("auth.json"), r#"{"tokens": {}}"#).unwrap();
-        assert_eq!(super::grok(p), Err(Err::Missing("expires_at".into())));
+        assert_eq!(super::grok_proxy(p), Err(Err::Missing("expires_at".into())));
         // the API fallback path, directly (antigravity() would try the real CLI first on a dev machine)
         fs::write(d.join("acp_token.json"), "{}").unwrap();
         assert_eq!(super::antigravity_api(p), Err(Err::Missing("client_id".into())));
