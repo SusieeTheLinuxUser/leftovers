@@ -61,9 +61,9 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 ## Test
 - `CARGO_BUILD_JOBS=2 nice -n 19 cargo clippy --all-targets -- -D warnings && cargo test`: the parsers on
   synthetic fixtures (no real accounts). Add a test when you change the parsing.
-- `env -u CLAUDE_CONFIG_DIR -u CODEX_HOME -u OPENROUTER_API_KEY -u MISTRAL_API_KEY VIBE_TEST_DISABLE_KEYRING=1 HOME=/nonexistent target/release/leftovers` must print `{"providers":[]}`.
-  Unset those four, the only env vars the helper reads logins from: T3 sets `CLAUDE_CONFIG_DIR` in agent shells,
-  and `HOME=/nonexistent` alone still reads that account. `VIBE_TEST_DISABLE_KEYRING=1` (the same kill switch
+- `env -u CLAUDE_CONFIG_DIR -u CODEX_HOME -u OPENROUTER_API_KEY -u MISTRAL_API_KEY -u CURSOR_AUTH_TOKEN -u CURSOR_API_KEY VIBE_TEST_DISABLE_KEYRING=1 HOME=/nonexistent target/release/leftovers` must print `{"providers":[]}`.
+  Unset those six, the only env vars the helper reads logins from: T3 sets `CLAUDE_CONFIG_DIR` in agent shells,
+  and `HOME=/nonexistent` alone still reads that account; `CURSOR_AUTH_TOKEN`/`CURSOR_API_KEY` are what the Grok→Cursor-dashboard fallback reads. `VIBE_TEST_DISABLE_KEYRING=1` (the same kill switch
   Vibe's own keyring module honours) keeps Mistral's keyring read off too — the keyring is not under `$HOME`.
 - QML: `qmllint package/contents/ui/*.qml` must print nothing. To check QML logic without opening a window
   (the panel is the user's live one; never reload plasmashell), put it in a small `QtObject` file and run
