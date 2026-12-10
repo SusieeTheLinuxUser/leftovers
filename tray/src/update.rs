@@ -235,9 +235,16 @@ pub enum Check {
     Err(String),
 }
 
+/// The platform's roots (the Windows cert store), not bundled WebPki, so HTTPS still verifies
+/// behind antivirus HTTPS scanning (Avast/Bitdefender/Kaspersky/ESET install their own root).
+fn platform_tls() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build()
+}
+
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
+        .tls_config(platform_tls())
         .build()
         .into()
 }
@@ -248,6 +255,7 @@ fn no_redirect_agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .max_redirects(0)
+        .tls_config(platform_tls())
         .build()
         .into()
 }

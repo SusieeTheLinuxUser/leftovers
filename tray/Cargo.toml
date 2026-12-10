@@ -10,7 +10,7 @@ license = "MIT"
 leftovers = { path = ".." }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 # "Check for updates…": the GitHub releases API and the exe download.
-ureq = { version = "3.5.1", default-features = false, features = ["rustls"] }
+ureq = { version = "3.5.1", default-features = false, features = ["rustls", "platform-verifier"] }
 # Verifying a downloaded exe against the release's SHA256SUMS.
 sha2 = "0.11"
 # wgpu, not glow: it falls back to DirectX's software renderer on PCs (and VMs) without a GPU driver.
