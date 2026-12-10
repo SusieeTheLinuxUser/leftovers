@@ -74,6 +74,7 @@ jobs:
         run: |
           d=$(mktemp -d)
           out=$(env -u CLAUDE_CONFIG_DIR -u CODEX_HOME -u OPENROUTER_API_KEY -u MISTRAL_API_KEY \
+            -u CURSOR_AUTH_TOKEN -u CURSOR_API_KEY \
             HOME="$d" USERPROFILE="$d" VIBE_TEST_DISABLE_KEYRING=1 target/release/leftovers.exe)
           echo "$out"
           test "$out" = '{"providers":[]}'
