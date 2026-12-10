@@ -335,8 +335,10 @@ fn claude_version() -> &'static str {
 }
 
 /// The version of the CLI at `p`: its file name when the native install names the binary after
-/// the version, else `<p> --version`'s first word (`.cmd`/`.bat` shims need `cmd /C` on
-/// Windows). Only a version-looking answer (leading digit) counts.
+/// the version, else `<p> --version`'s first word. Only a version-looking answer (leading digit)
+/// counts. The canonical path is only for the name check: on Windows it is the `\\?\` form,
+/// which cmd.exe rejects, so `p` itself is what runs. A `.cmd` npm shim runs straight through
+/// `Command`, whose batch-file quoting copes with spaces in the user's profile path.
 fn version_at(p: &Path) -> Option<String> {
     if !is_exec(p) {
         return None;
@@ -348,12 +350,7 @@ fn version_at(p: &Path) -> Option<String> {
             return Some(n.into_owned());
         }
     }
-    let path = real.to_string_lossy();
-    let out = if real.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")) {
-        cmd_stdout("cmd", &["/C", &path, "--version"]).ok()?
-    } else {
-        cmd_stdout(&path, &["--version"]).ok()?
-    };
+    let out = cmd_stdout(&p.to_string_lossy(), &["--version"]).ok()?;
     out.split_whitespace().next().map(String::from).filter(|s| s.starts_with(|c: char| c.is_ascii_digit()))
 }
 
@@ -3280,7 +3277,27 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(version_at(&shim).as_deref(), Some("8.8.8"));
+        // a link runs as itself, not as its canonical target (on Windows that is the \\?\ form
+        // cmd.exe rejects): this script only answers when started under the link's name
+        let real = d.join("cli.sh");
+        fs::write(&real, "#!/bin/sh\n[ \"$(basename \"$0\")\" = claude-link ] && echo '6.6.6'\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&real, d.join("claude-link")).unwrap();
+        assert_eq!(version_at(&d.join("claude-link")).as_deref(), Some("6.6.6"));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn version_at_runs_a_cmd_shim_under_a_path_with_spaces() {
+        // the npm shim in a profile like C:\Users\first last\AppData\Roaming\npm: the canonical
+        // \\?\ path and cmd /C's quote stripping each lost the version here
+        let d = tmp("claude version cmd").join("first last");
+        fs::create_dir_all(&d).unwrap();
+        let shim = d.join("claude.cmd");
+        fs::write(&shim, "@echo 5.5.5 (Claude Code)\r\n").unwrap();
+        assert_eq!(version_at(&shim).as_deref(), Some("5.5.5"));
+        let _ = fs::remove_dir_all(d.parent().unwrap());
     }
 
     #[test]
