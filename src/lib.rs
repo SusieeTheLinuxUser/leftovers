@@ -4092,16 +4092,11 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn taskkill_runs_by_full_system_path() {
-        // no other test reads SystemRoot; save and restore around the change
-        let saved = env::var_os("SystemRoot");
-        env::set_var("SystemRoot", r"D:\Win");
-        assert_eq!(taskkill_exe(), r"D:\Win\System32\taskkill.exe");
-        env::remove_var("SystemRoot");
-        assert_eq!(taskkill_exe(), r"C:\Windows\System32\taskkill.exe");
-        match saved {
-            Some(v) => env::set_var("SystemRoot", v),
-            None => env::remove_var("SystemRoot"),
-        }
+        // read-only: cmd_run_on_windows calls taskkill in parallel, so SystemRoot stays as it is
+        let root = env::var("SystemRoot").expect("SystemRoot is set on Windows");
+        let exe = taskkill_exe();
+        assert_eq!(exe, format!(r"{root}\System32\taskkill.exe"));
+        assert!(Path::new(&exe).is_file(), "taskkill.exe not found");
     }
 
     #[test]
