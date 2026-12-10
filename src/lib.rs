@@ -842,7 +842,12 @@ fn grok(d: &str) -> Fetch {
         // the grok CLI's login is stale (or gone): the Cursor dashboard serves the same
         // current-period usage to cursor-agent's login — a read-only status call, no Grok spend
         Err(e) => match cursor_usage() {
-            Ok(f) => Ok(f),
+            Ok(f) if is_grok_week(&f.1) => Ok(f),
+            // a month-long cycle is Cursor's own plan (0% for a Grok-only X Premium user), not
+            // Grok Build's weekly allowance: keep the grok error so the card shows the last real numbers.
+            // A missing grok login (NotFound) would drop the row before the cache is read, so say why instead.
+            Ok(_) if matches!(e, Err::NotFound) => other("Cursor's plan is monthly, not Grok Build's week"),
+            Ok(_) => Err(e),
             Err(_) => Err(e), // no cursor login either: report the original grok error (cache shows)
         },
     }
@@ -859,6 +864,12 @@ fn grok_proxy(d: &str) -> Fetch {
     let bearer = format!("Bearer {}", text(key(auth, "key")?)?);
     let data = get("https://cli-chat-proxy.grok.com/v1/billing?format=credits", &[("Authorization", &bearer)])?;
     Ok((str_of(auth.get("email")), grok_limits(key(&data, "config")?)?, None))
+}
+
+/// Whether a Cursor dashboard reading is Grok Build's week: every bar has a 6–8 day cycle window.
+/// A month-long cycle (Cursor's own plan) or a reply without cycle bounds (no window) is not.
+fn is_grok_week(limits: &[Value]) -> bool {
+    !limits.is_empty() && limits.iter().all(|l| l["window"].as_i64().is_some_and(|w| (6 * 86400..=8 * 86400).contains(&w)))
 }
 
 /// cursor-agent's saved login file (`~/.config/cursor/auth.json` on Linux/macOS,
@@ -2526,9 +2537,14 @@ mod tests {
         assert_eq!(l["name"], json!("Monthly"));
         assert_eq!(l["window"], json!(2678400));
         assert_eq!(l["resets"], json!(1798761600.0));
+        // ...and a month-long cycle is Cursor's own plan, so grok() doesn't take it as Grok Build's week
+        assert!(!is_grok_week(&cursor_limits(&month).unwrap()));
+        assert!(is_grok_week(&cursor_limits(&data).unwrap()));
         // no cycle bounds: the used percent stays, but no reset and no window (no marker)
         let bare = json!({"planUsage": {"totalPercentUsed": 3}});
         assert_eq!(cursor_limits(&bare).unwrap(), vec![json!({"name": "Weekly", "used": 3.0, "resets": null})]);
+        // ...but without the bounds nothing proves it is a week, so grok() doesn't take it either
+        assert!(!is_grok_week(&cursor_limits(&bare).unwrap()));
         // ISO strings work too (reset_secs reads them)
         let iso = json!({"billingCycleStart": "2026-12-05T18:59:33Z", "billingCycleEnd": "2026-12-12T18:59:33Z", "planUsage": {"totalPercentUsed": 1}});
         assert_eq!(cursor_limits(&iso).unwrap()[0]["window"], json!(604800));
