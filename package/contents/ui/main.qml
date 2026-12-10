@@ -512,13 +512,11 @@ PlasmoidItem {
                             tint: provider.fill
                             tickets: index === 0 ? provider.account.tickets || 0 : 0  // once per account
                             value: modelData.value || ""
-                            ends: modelData.ends || null
                             warnLeft: Plasmoid.configuration.warnLeft
                             fg: root.fg
                             dim: root.dim
                             negative: root.negative
                             negativeFill: root.negativeFill
-                            neutral: root.neutral
                             now: root.now
                             showMarker: Plasmoid.configuration.showPaceMarker
                             marker: Pace.marker(modelData.resets, modelData.window, root.now / 1000)
