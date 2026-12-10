@@ -287,7 +287,8 @@ PlasmoidItem {
         onFitHeightChanged: fitContainer()
 
         // On the desktop, a card pushed against a screen edge grows into the leftover gap and squares
-        // the corners there, so a corner placement fills the corner. -1 = not near that edge.
+        // the corners there, so a corner placement fills the corner; the content moves with the
+        // stretched edges. -1 = not near that edge.
         property var gaps: [-1, -1, -1, -1]  // left, top, right, bottom
         readonly property bool onDesktop: Plasmoid.formFactor === PlasmaCore.Types.Planar
         function gap(i) { return Math.max(0, gaps[i]) }
@@ -311,7 +312,7 @@ PlasmoidItem {
             x: -card.gap(0)
             y: -card.gap(1)
             width: card.width + card.gap(0) + card.gap(2)
-            height: card.fitHeight + card.gap(1) + card.gap(3)
+            height: card.fitHeight + (card.gaps[3] >= 0 ? card.gap(1) + card.gap(3) : 0)
             color: root.bg
             topLeftRadius: card.square(0, 1)
             topRightRadius: card.square(2, 1)
@@ -321,7 +322,10 @@ PlasmoidItem {
 
         ColumnLayout {
             id: content
-            anchors { top: parent.top; left: parent.left; right: parent.right; margins: card.pad }
+            anchors { top: parent.top; left: parent.left; right: parent.right }
+            anchors.topMargin: card.pad - card.gap(1)
+            anchors.leftMargin: card.pad - card.gap(0)
+            anchors.rightMargin: card.pad - card.gap(2)
             spacing: Kirigami.Units.largeSpacing
 
             RowLayout {
@@ -426,13 +430,13 @@ PlasmoidItem {
                         // overflowing the card (the "k/n" counter below stays visible).
                         Text {
                             id: accountNameLabel
-                            readonly property string nm: Names.lookup(root.accountNames, provider.group.name, provider.account.account)
-                            visible: !provider.editing && nm !== ""
-                            text: provider.count > 1 ? `${nm} ·` : nm
+                            visible: !provider.editing && provider.acctName !== ""
+                            text: provider.count > 1 ? `${provider.acctName} ·` : provider.acctName
                             color: root.dim
                             font: Kirigami.Theme.smallFont
                             elide: Text.ElideRight
-                            Layout.maximumWidth: Kirigami.Units.gridUnit * 6
+                            Layout.fillWidth: true
+                            Layout.maximumWidth: Math.min(implicitWidth, Kirigami.Units.gridUnit * 6)
                             MouseArea {
                                 anchors.fill: parent
                                 enabled: !!provider.account.account  // no account string -> can't be named
@@ -442,7 +446,8 @@ PlasmoidItem {
                         }
                         Text {  // the "k/n" counter of a multi-account provider; click it to rename too
                             visible: !provider.editing && provider.count > 1
-                            text: `${provider.pick + 1}/${provider.count} ·`
+                            // The trailing " ·" only when the email follows (unnamed account).
+                            text: `${provider.pick + 1}/${provider.count}` + (provider.acctName === "" && provider.account.account ? " ·" : "")
                             color: root.dim
                             font: Kirigami.Theme.smallFont
                             MouseArea {
@@ -456,6 +461,8 @@ PlasmoidItem {
                             visible: provider.editing
                             placeholderText: "Account name (empty = remove)"
                             Layout.preferredWidth: Kirigami.Units.gridUnit * 9
+                            Layout.fillWidth: true
+                            Layout.maximumWidth: Kirigami.Units.gridUnit * 9
                             onVisibleChanged: if (visible) { text = provider.acctName; forceActiveFocus(); selectAll() }
                             onAccepted: provider.commitName(text)
                             onActiveFocusChanged: if (!activeFocus && provider.editing) provider.commitName(text)
@@ -463,12 +470,14 @@ PlasmoidItem {
                             Keys.onEscapePressed: provider.editing = false
                         }
                         Text {
+                            visible: !provider.editing && provider.acctName === ""  // the custom name replaces the email
                             text: provider.account.account
                             color: root.dim
                             font: Kirigami.Theme.smallFont
                             elide: Text.ElideMiddle
                             horizontalAlignment: Text.AlignRight
-                            Layout.maximumWidth: Kirigami.Units.gridUnit * 9
+                            Layout.fillWidth: true
+                            Layout.maximumWidth: Math.min(implicitWidth, Kirigami.Units.gridUnit * 9)
                             layer.enabled: !root.reveal && !!provider.account.account
                             layer.effect: MultiEffect { blurEnabled: true; blur: 1; blurMax: 32 }
                             MouseArea {
