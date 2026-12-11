@@ -569,4 +569,183 @@ mod tests {
         );
         assert_eq!(place((1920.0, 500.0), size, m, m), (1740.0, 188.0)); // not on this monitor: unclamped above the click
     }
+
+    #[test]
+    fn parse_wrong_typed_fields_are_the_default() {
+        // every field of a type it isn't: the default, not a panic or a half-read value
+        let c = parse(
+            r#"{"names": ["a"], "order": {"a": 1}, "hidden": "Kiro", "refresh_minutes": 2.5, "pin_tip_dismissed": "yes"}"#,
+        );
+        assert_eq!(c, Config::default());
+        // a document that isn't an object is all defaults too
+        for text in ["[1,2]", "null", "5", "\"x\"", "true"] {
+            assert_eq!(parse(text), Config::default(), "{text:?}");
+        }
+        // an interval that is no whole number of minutes: the default 5
+        for v in ["true", "null", "1e400", "18446744073709551616", "[5]"] {
+            assert_eq!(
+                parse(&format!(r#"{{"refresh_minutes": {v}}}"#)).refresh_minutes,
+                5,
+                "{v}"
+            );
+        }
+    }
+
+    #[test]
+    fn tooltip_edge_lengths() {
+        // 125 letters + an emoji = 127 units: fits as it is
+        let fits = format!("{}😀", "x".repeat(125));
+        assert_eq!(tooltip(Some(fits.clone())), fits);
+        // one unit more: the emoji goes whole (a lone half of it would show as a box)
+        let t = tooltip(Some(format!("{}😀{}", "x".repeat(126), "y".repeat(10))));
+        assert_eq!(t, format!("{}…", "x".repeat(126)));
+        assert_eq!(t.encode_utf16().count(), 127);
+        // an empty line stays empty
+        assert_eq!(tooltip(Some(String::new())), "");
+    }
+
+    #[test]
+    fn place_without_a_usable_monitor() {
+        let size = (360.0, 300.0);
+        // no monitor rect: the work area is unknown too, so the unclamped spot above the click
+        assert_eq!(place((500.0, 1060.0), size, None, None), (320.0, 748.0));
+        assert_eq!(
+            place(
+                (500.0, 1060.0),
+                size,
+                None,
+                Some((0.0, 0.0, 1920.0, 1032.0))
+            ),
+            (320.0, 748.0)
+        );
+        // a rect with no area is not a monitor the click can be on
+        assert_eq!(
+            place(
+                (0.0, 0.0),
+                size,
+                Some((0.0, 0.0, 0.0, 0.0)),
+                Some((0.0, 0.0, 0.0, 0.0))
+            ),
+            (-180.0, -312.0)
+        );
+        assert_eq!(
+            place(
+                (500.0, 1060.0),
+                size,
+                Some((0.0, 0.0, -1920.0, -1080.0)),
+                None
+            ),
+            (320.0, 748.0)
+        );
+    }
+
+    #[test]
+    fn place_sweep_8_inside_the_work_area_clear_of_a_taskbar_click() {
+        // monitor rect × taskbar side × popup size, clicks on a grid plus 1 point either side of
+        // every edge of the monitor and the work area (points are fractional at 125 %/150 % scale,
+        // so the grid steps are too)
+        let monitors = [
+            (0.0, 0.0, 1920.0, 1080.0),
+            (-1920.0, 0.0, 1920.0, 1080.0),
+            (0.0, -1080.0, 1920.0, 1080.0),
+            (-2560.0, 0.0, 1440.0, 900.0),
+            (0.0, 0.0, 1080.0, 1920.0),
+            (0.0, 0.0, 1366.0, 768.0),
+            (0.0, 0.0, 200.0, 200.0),
+        ];
+        let mut cases = 0u32;
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        for &(mx, my, mw, mh) in &monitors {
+            for &(bar, side) in &[
+                (0.0, "none"),
+                (40.0, "bottom"),
+                (48.0, "bottom"),
+                (60.0, "top"),
+                (48.0, "left"),
+                (62.0, "right"),
+            ] {
+                let (ax, ay, aw, ah) = match side {
+                    "none" => (mx, my, mw, mh),
+                    "bottom" => (mx, my, mw, mh - bar),
+                    "top" => (mx, my + bar, mw, mh - bar),
+                    "left" => (mx + bar, my, mw - bar, mh),
+                    _ => (mx, my, mw - bar, mh),
+                };
+                for &(w, h) in &[
+                    (120.0, 80.0),
+                    (360.0, 300.0),
+                    (372.5, 301.5),
+                    (700.0, 500.0),
+                    (2000.0, 300.0),
+                ] {
+                    let (fits_x, fits_y) = (w <= aw - 16.0, h <= ah - 16.0);
+                    let mut clicks = vec![];
+                    let mut row = 0.0;
+                    let mut cy = my - 3.0;
+                    while cy <= my + mh + 3.0 {
+                        let mut cx = mx - 3.0 + row;
+                        while cx <= mx + mw + 3.0 {
+                            clicks.push((cx, cy));
+                            cx += 47.3;
+                        }
+                        cy += 41.7;
+                        row += 7.1; // each row starts a little further in
+                    }
+                    for ex in [mx, ax, ax + aw, mx + mw] {
+                        for ey in [my, ay, ay + ah, my + mh] {
+                            for d in [-1.0, 0.0, 1.0] {
+                                clicks.extend([(ex + d, ey), (ex, ey + d), (ex + d, ey + d)]);
+                            }
+                        }
+                    }
+                    for (cx, cy) in clicks {
+                        let (x, y) = place(
+                            (cx, cy),
+                            (w, h),
+                            Some((mx, my, mw, mh)),
+                            Some((ax, ay, aw, ah)),
+                        );
+                        cases += 1;
+                        let at = format!(
+                            "{side} bar {bar}, monitor {mx},{my} {mw}x{mh}, popup {w}x{h}, click {cx},{cy} -> {x},{y}"
+                        );
+                        assert!(x.is_finite() && y.is_finite(), "{at}");
+                        // off the monitor: the unclamped spot above the click
+                        if !(cx >= mx && cx < mx + mw && cy >= my && cy < my + mh) {
+                            assert_eq!(
+                                (x, y),
+                                (cx - w / 2.0, cy - h - 12.0),
+                                "off the monitor: {at}"
+                            );
+                            continue;
+                        }
+                        // 8 inside the work area where the popup fits, pinned to that margin where
+                        // it doesn't
+                        let fit_x = |v: f32| v.clamp(ax + 8.0, (ax + aw - w - 8.0).max(ax + 8.0));
+                        let fit_y = |v: f32| v.clamp(ay + 8.0, (ay + ah - h - 8.0).max(ay + 8.0));
+                        assert!(
+                            near(x, fit_x(x)) && near(y, fit_y(y)),
+                            "not inside the work area: {at}"
+                        );
+                        if cy >= ay && cy < ay + ah && cx >= ax && cx < ax + aw {
+                            continue; // inside the work area (an auto-hidden taskbar): no strip to be clear of
+                        }
+                        // A click on the taskbar's strip: where the popup fits on the strip's axis it
+                        // sits at least 8 from the click on that axis (12, until the work area's edge
+                        // holds it back), and is centred on the click the other way.
+                        let (clear, centred) = match side {
+                            "bottom" if fits_y => (cy - (y + h), near(x, fit_x(cx - w / 2.0))),
+                            "top" if fits_y => (y - cy, near(x, fit_x(cx - w / 2.0))),
+                            "left" if fits_x => (x - cx, near(y, fit_y(cy - h / 2.0))),
+                            "right" if fits_x => (cx - (x + w), near(y, fit_y(cy - h / 2.0))),
+                            _ => continue,
+                        };
+                        assert!(clear >= 8.0 - 0.01, "not clear of the click: {at}");
+                        assert!(centred, "not centred on the click: {at}");
+                    }
+                }
+            }
+        }
+        assert!(cases > 100_000, "{cases}");
+    }
 }

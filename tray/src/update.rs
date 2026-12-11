@@ -624,4 +624,340 @@ mod tests {
         let no_sums = Release { sums_url: None, ..base };
         assert_eq!(no_sums.no_checksum_reason(), Some("This release publishes no SHA256SUMS"));
     }
+
+    // ---- audit r3: the published release, and odd inputs ----
+
+    #[test]
+    fn sha256sums_of_the_published_release() {
+        // win-v0.1.0-alpha.3's SHA256SUMS byte for byte (2026-12-11): Git bash's sha256sum on
+        // Windows marks every file binary (`*`), LF line ends, no byte order mark, a trailing
+        // newline. The exe's hash is also the `digest` GitHub's API reports for that asset, and
+        // the hash of the published exe.
+        let exe = "8d32312182ecf0cb723e7da8dbfbcbb0e6e306ecb7e28d272ff9bb4408ea9b8b";
+        let zip = "1dc47001a8b28faaa7e3f3d9b4a1df09e6d4a006543fb76b877542b66ea5fa9c";
+        let sums = format!(
+            "{exe} *leftovers-tray.exe\n{zip} *leftovers-tray-v0.1.0-alpha.3-windows-x64.zip\n"
+        );
+        assert_eq!(parse_sha256sums(&sums, EXE_ASSET).as_deref(), Some(exe));
+        assert_eq!(
+            parse_sha256sums(&sums, "leftovers-tray-v0.1.0-alpha.3-windows-x64.zip").as_deref(),
+            Some(zip)
+        );
+        // the names the release workflow uploads are the names the installer asks for
+        assert_eq!(
+            (EXE_ASSET, SUMS_ASSET),
+            ("leftovers-tray.exe", "SHA256SUMS")
+        );
+        // a real download URL and the hop GitHub redirects it to (release-assets…, signed query)
+        assert!(allowed_download_host("https://github.com/SusieeTheLinuxUser/leftovers/releases/download/win-v0.1.0-alpha.3/leftovers-tray.exe"));
+        let hop = redirect_target(
+            "https://github.com/SusieeTheLinuxUser/leftovers/releases/download/win-v0.1.0-alpha.3/leftovers-tray.exe",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1437846868/9cce5866-d13d-49dd-ae6d-546aff0e5ee4?sp=r&sv=2018-11-09&sr=b&spr=https&sig=EgOfuM75lj4gzZBYUUa7jRseyHe50Rs%2F%2BEx4OutT%2Bsc%3D&jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJnaXRodWIuY29tIn0.Fn83gZYuopyJyXCh5FmtQ9OomLRaI0CRdUe7haBKTDM",
+        )
+        .unwrap();
+        assert!(allowed_download_host(&hop), "{hop}");
+    }
+
+    #[test]
+    fn sha256sums_odd_layouts() {
+        let upper = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+        let lower = upper.to_ascii_lowercase();
+        let found =
+            |text: &str| parse_sha256sums(text, "leftovers-tray.exe") == Some(lower.clone());
+        // line ends: CRLF (a Windows editor), no trailing newline, blank lines, trailing blanks
+        assert!(found(&format!("{upper} *leftovers-tray.exe\r\n")));
+        assert!(found(&format!("{upper}  leftovers-tray.exe")));
+        assert!(found(&format!("\n\n{upper}  leftovers-tray.exe   \n\n")));
+        assert!(found(&format!("{upper}\t\t   leftovers-tray.exe\n"))); // tabs and many spaces
+                                                                        // a file listed more than once: the first line wins
+        let twice = format!(
+            "{}  leftovers-tray.exe\n{upper}  leftovers-tray.exe\n",
+            "0".repeat(64)
+        );
+        assert_eq!(
+            parse_sha256sums(&twice, "leftovers-tray.exe"),
+            Some("0".repeat(64))
+        );
+        // another file whose name only starts with the exe's name is not the exe
+        let others = format!("{upper}  leftovers-tray.exe.bak\n{upper}  leftovers-tray-0.1.0-windows-x64.zip\n{upper} *leftovers-tray.exe\n");
+        assert_eq!(
+            parse_sha256sums(&others, "leftovers-tray.exe").as_deref(),
+            Some(lower.as_str())
+        );
+        // not listed — or listed without a proper 64-hex-digit hash — is "no checksum", never a
+        // partial or empty one
+        for text in [
+            String::new(),
+            "\n".into(),
+            format!("{upper}  other.exe\n"),
+            format!("{upper}\n"),
+            format!("leftovers-tray.exe  {upper}\n"),
+            format!("{}  leftovers-tray.exe\n", &upper[..63]),
+            format!("{upper}0  leftovers-tray.exe\n"),
+            format!("{}  leftovers-tray.exe\n", "z".repeat(64)),
+            format!("{upper}  ./leftovers-tray.exe\n"),
+            format!("\u{feff}{upper}  leftovers-tray.exe\n"),
+        ] {
+            assert!(
+                parse_sha256sums(&text, "leftovers-tray.exe").is_none(),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn download_hosts_userinfo_ports_and_look_alikes() {
+        // The host is read the way the HTTP client reads it (after the last '@', before the first
+        // ':'), so what passes here is the host the client connects to.
+        for ok in [
+            "https://github.com",
+            "https://github.com/",
+            "https://github.com:443/x",
+            "https://user:pass@github.com/x",
+            "https://objects.githubusercontent.com:443/a?b=c",
+            "https://release-assets.githubusercontent.com/1/x?sig=a%2Bb",
+        ] {
+            assert!(allowed_download_host(ok), "{ok}");
+        }
+        for bad in [
+            "https://GITHUB.COM/x", // case matters: a refusal is always safe
+            "https://github.com./x",
+            "https://github.com@evil.example.com/x",
+            "https://github.com.evil.example.com/x",
+            "https://evilgithub.com/x",
+            "https://sub.github.com/x",
+            "https://codeload.github.com/x",
+            "https://avatars.githubusercontent.com/x",
+            "https://github-production-release-asset-2e65be.s3.amazonaws.com/x", // the redirect target of old
+            "https://github%2ecom/x",
+            "https://xn--gthub-zsa.com/x",
+            "https://127.0.0.1/x",
+            "https://[::1]/x",
+            "https://",
+            "https:///",
+            "https:///github.com/x",
+            "https:github.com",
+            "//github.com/x",
+            "github.com/x",
+            " https://github.com/x",
+            "https://github.com\n.evil.example.com/x",
+            "https://github.com\t.evil.example.com/x",
+            "HTTPS://github.com/x",
+            "http://github.com/x",
+            "ftp://github.com/x",
+            "",
+        ] {
+            assert!(!allowed_download_host(bad), "{bad:?}");
+        }
+        // A backslash is not a URL character. This check reads on past it and says "GitHub"; the
+        // HTTP client (http::Uri, through ureq) refuses the URL before anything is sent, so a
+        // `Location` that tries to smuggle a host past a backslash fetches nothing.
+        let smuggled = "https://evil.example.com\\@github.com/x";
+        assert!(allowed_download_host(smuggled));
+        assert!(smuggled.parse::<ureq::http::Uri>().is_err());
+    }
+
+    #[test]
+    fn redirect_locations_stay_on_github() {
+        let cur = "https://github.com/x/leftovers/releases/download/win-v0.1.0-alpha.3/leftovers-tray.exe";
+        // None of these is followed to another host: each is resolved as a path on github.com
+        // (which answers 404), never on the host it names
+        for loc in [
+            "//evil.example.com/x",
+            "HTTPS://evil.example.com/x",
+            "javascript:alert(1)",
+            "\\\\evil.example.com\\x",
+            "..\\..\\x",
+            "",
+            " ",
+            "/other/file",
+            "file",
+        ] {
+            let u = redirect_target(cur, loc).unwrap();
+            assert!(u.starts_with("https://github.com/"), "{loc:?} -> {u}");
+            assert!(allowed_download_host(&u), "{loc:?} -> {u}");
+        }
+        // an absolute location to another host resolves, and the host check is what refuses it
+        let away = redirect_target(cur, "https://evil.example.com/leftovers-tray.exe").unwrap();
+        assert!(!allowed_download_host(&away));
+        // a hop from a URL that isn't https:// can't be resolved at all
+        assert!(redirect_target("http://github.com/a/b", "/x").is_none());
+    }
+
+    #[test]
+    fn version_order_follows_semver() {
+        // semver.org's own precedence chain
+        let chain = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ];
+        for w in chain.windows(2) {
+            let (a, b) = (parse_version(w[0]).unwrap(), parse_version(w[1]).unwrap());
+            assert!(a < b, "{} < {}", w[0], w[1]);
+        }
+        // build metadata never counts, a short core is padded, leading zeros are just values
+        assert_eq!(
+            parse_version("0.1.0-alpha+build.5"),
+            parse_version("0.1.0-alpha")
+        );
+        assert_eq!(parse_version("0.1.0+build-alpha.2"), parse_version("0.1.0"));
+        assert_eq!(parse_version("0.1"), parse_version("0.1.0"));
+        assert_eq!(
+            parse_version("0.1.0-alpha.02"),
+            parse_version("0.1.0-alpha.2")
+        );
+        // not a version at all
+        for bad in [
+            "",
+            "v",
+            "V0.1.0",
+            " 0.1.0",
+            "0.1.0 ",
+            "0.1.0.1",
+            "0.1.x",
+            "0.1.0-",
+            "0.1.0-alpha.",
+            "0.1.0-alpha..1",
+            "99999999999999999999.0.0",
+            "0.1.0-alpha.99999999999999999999",
+            "win-v0.1.0",
+            "latest",
+        ] {
+            assert!(parse_version(bad).is_none(), "{bad:?}");
+        }
+        // the tags published so far, oldest first, and where a stable 0.1.0 would sort
+        let tag = |t: &str| parse_version(t.strip_prefix("win-v").unwrap()).unwrap();
+        let stable = tag("win-v0.1.0");
+        assert!(tag("win-v0.1.0-alpha.1") < tag("win-v0.1.0-alpha.2"));
+        assert!(tag("win-v0.1.0-alpha.2") < tag("win-v0.1.0-alpha.3"));
+        assert!(tag("win-v0.1.0-alpha.3") < stable);
+        // the tag of the running exe is the running version
+        assert_eq!(
+            tag(&format!("win-v{}", env!("CARGO_PKG_VERSION"))),
+            current_version()
+        );
+    }
+
+    #[test]
+    fn pick_release_on_the_real_release_list() {
+        // GitHub's /releases list of this repo on 2026-12-11, trimmed to the fields the picker
+        // reads: widget releases (`v*`, one .plasmoid) and the tray's prereleases, newest first.
+        let url = |tag: &str, name: &str| {
+            format!(
+                "https://github.com/SusieeTheLinuxUser/leftovers/releases/download/{tag}/{name}"
+            )
+        };
+        let asset =
+            |tag: &str, name: &str| json!({"name": name, "browser_download_url": url(tag, name)});
+        let exe = |tag: &str| asset(tag, "leftovers-tray.exe");
+        let sums = |tag: &str| asset(tag, "SHA256SUMS");
+        let zip = |tag: &str| asset(tag, &format!("leftovers-tray-v{tag}-windows-x64.zip"));
+        let widget = |tag: &str| {
+            json!({"tag_name": tag, "draft": false, "prerelease": false,
+                   "html_url": format!("https://github.com/SusieeTheLinuxUser/leftovers/releases/tag/{tag}"),
+                   "assets": [asset(tag, &format!("leftovers-{tag}.plasmoid"))]})
+        };
+        let tray = |tag: &str, assets: Value| {
+            json!({"tag_name": tag, "draft": false, "prerelease": true,
+                   "html_url": format!("https://github.com/SusieeTheLinuxUser/leftovers/releases/tag/{tag}"),
+                   "assets": assets})
+        };
+        // the newest tray release: the API also sends each asset's hash as `digest`, which the
+        // picker doesn't read (the exe's hash comes from SHA256SUMS)
+        let mut newest = json!([
+            zip("0.1.0-alpha.3"),
+            exe("win-v0.1.0-alpha.3"),
+            sums("win-v0.1.0-alpha.3")
+        ]);
+        newest[1]["digest"] =
+            json!("sha256:8d32312182ecf0cb723e7da8dbfbcbb0e6e306ecb7e28d272ff9bb4408ea9b8b");
+        let releases = json!([
+            widget("v0.14"),
+            tray("win-v0.1.0-alpha.3", newest),
+            widget("v0.13"),
+            tray(
+                "win-v0.1.0-alpha.2",
+                json!([
+                    zip("0.1.0-alpha.2"),
+                    exe("win-v0.1.0-alpha.2"),
+                    sums("win-v0.1.0-alpha.2")
+                ])
+            ),
+            widget("v0.12"),
+            tray("win-v0.1.0-alpha.1", json!([zip("0.1.0-alpha.1")])), // the first one: only the zip
+            widget("v0.11"),
+            widget("v0.10"),
+            widget("v0.9"),
+        ]);
+        let rel = pick_release(&releases).unwrap();
+        let tag = "win-v0.1.0-alpha.3";
+        assert_eq!(
+            (rel.tag.as_str(), rel.version.clone()),
+            (tag, parse_version("0.1.0-alpha.3").unwrap())
+        );
+        assert_eq!(
+            rel.page_url,
+            format!("https://github.com/SusieeTheLinuxUser/leftovers/releases/tag/{tag}")
+        );
+        assert_eq!(
+            rel.exe_url.as_deref(),
+            Some(url(tag, "leftovers-tray.exe").as_str())
+        );
+        assert_eq!(
+            rel.sums_url.as_deref(),
+            Some(url(tag, "SHA256SUMS").as_str())
+        );
+        assert_eq!(rel.exe_sha256.clone(), None);
+        assert_eq!(
+            rel.no_checksum_reason(),
+            Some("Its SHA256SUMS couldn't be downloaded")
+        );
+    }
+
+    #[test]
+    fn pick_release_odd_entries() {
+        let exe = json!({"name": "leftovers-tray.exe", "browser_download_url": "https://github.com/x/leftovers-tray.exe"});
+        // entries and fields of the wrong shape are skipped, never a panic
+        let releases = json!([
+            null, 5, "x",
+            {"tag_name": 5},
+            {"tag_name": "win-v0.1.0-alpha.1", "draft": null, "assets": null},
+            {"tag_name": "win-v0.1.0-alpha.2", "assets": [{"name": "other"}, exe, "junk"]},
+        ]);
+        let rel = pick_release(&releases).unwrap();
+        assert_eq!(rel.tag, "win-v0.1.0-alpha.2");
+        assert_eq!(
+            rel.exe_url.as_deref(),
+            Some("https://github.com/x/leftovers-tray.exe")
+        );
+        assert!(rel.sums_url.is_none());
+        assert_eq!(rel.page_url, "");
+        // the highest version wins whatever the list's order (the API sorts by date, and a re-tag or
+        // a hotfix of an older line can be the newest created)
+        let r = |tag: &str| json!({"tag_name": tag, "assets": [exe.clone()]});
+        let old_first = json!([r("win-v0.1.0-alpha.9"), r("win-v0.1.0-alpha.10")]);
+        assert_eq!(pick_release(&old_first).unwrap().tag, "win-v0.1.0-alpha.10");
+        let new_first = json!([r("win-v0.1.0-alpha.10"), r("win-v0.1.0-alpha.9")]);
+        assert_eq!(pick_release(&new_first).unwrap().tag, "win-v0.1.0-alpha.10");
+        // a newer release that carries no exe is still the newest one: nothing older is offered in its place
+        let bare = json!([{"tag_name": "win-v0.2.0", "assets": []}, r("win-v0.1.0-alpha.3")]);
+        let rel = pick_release(&bare).unwrap();
+        assert_eq!(
+            (rel.tag.as_str(), rel.exe_url.is_some()),
+            ("win-v0.2.0", false)
+        );
+        assert_eq!(
+            rel.no_checksum_reason(),
+            Some("This release has no exe download on GitHub")
+        );
+        // not a list of releases (GitHub's error object, a string): no release
+        assert!(pick_release(&json!({"message": "API rate limit exceeded"})).is_none());
+        assert!(pick_release(&json!("Not Found")).is_none());
+    }
 }
