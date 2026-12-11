@@ -96,9 +96,8 @@ first (a missing checksum or mismatch is refused), then the exe is swapped in at
 working. The previous exe is kept as `leftovers-tray.old.exe` and deleted on the next start.
 
 It reads the same logins as on Linux, under your user profile (`%USERPROFILE%\.claude`, `.codex`, `.grok`,
-`.vibe`, `.local\share\opencode`, …) and shares the cache file. Not on Windows yet: Mistral keys kept only in the
-Windows Credential Manager (set `MISTRAL_API_KEY` or put it in `%USERPROFILE%\.vibe\.env`), and CLIs installed only
-as npm `.cmd` shims (like `fx`).
+`.vibe`, `.local\share\opencode`, …) and shares the cache file. The Mistral key is also read from the Windows Credential Manager, where Vibe stores it. Not on Windows yet: CLIs
+installed only as npm `.cmd` shims (like `fx`).
 
 ## License
 
