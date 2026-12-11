@@ -34,7 +34,7 @@ against an edge and it fills the gap and squares off those corners.
 **Naming accounts:** click the account label next to a provider's ‹ › arrows on the card (or the small
 pencil button) and type a name — "Claude Uni" instead of "1/2". Enter saves, an empty field removes the
 name again. A named account shows its name in the section header and in the "Best pick" line (e.g.
-"Best pick: Claude Uni · 84% left on Weekly") and in the tooltip; the email stays blurred. Single-account
+"Best pick: Claude Uni · 84% left on Weekly") and in the tooltip; the header shows the name instead of the email. Single-account
 providers can be named too, and accounts without an account string can't be. Names live only in the
 widget's own config — **Clear all account names** in Configure… removes them all.
 
@@ -96,9 +96,8 @@ first (a missing checksum or mismatch is refused), then the exe is swapped in at
 working. The previous exe is kept as `leftovers-tray.old.exe` and deleted on the next start.
 
 It reads the same logins as on Linux, under your user profile (`%USERPROFILE%\.claude`, `.codex`, `.grok`,
-`.vibe`, `.local\share\opencode`, …) and shares the cache file. Not on Windows yet: Mistral keys kept only in the
-Windows Credential Manager (set `MISTRAL_API_KEY` or put it in `%USERPROFILE%\.vibe\.env`), and CLIs installed only
-as npm `.cmd` shims (like `fx`).
+`.vibe`, `.local\share\opencode`, …) and shares the cache file. The Mistral key is also read from the Windows Credential Manager, where Vibe stores it. Not on Windows yet: CLIs
+installed only as npm `.cmd` shims (like `fx`).
 
 ## License
 

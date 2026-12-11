@@ -52,7 +52,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false  # this job passes its own GH_TOKEN
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: plasmoid
       - run: gh release create "$GITHUB_REF_NAME" leftovers-*.plasmoid --generate-notes

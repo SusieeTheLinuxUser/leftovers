@@ -1,6 +1,6 @@
 [package]
 name = "leftovers"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2021"
 rust-version = "1.89"  # rusqlite needs it
 description = "Prints AI coding plan usage limits as JSON for the leftovers KDE widget"
@@ -22,4 +22,4 @@ base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
-ureq = { version = "3.5.1", default-features = false, features = ["rustls"] }
+ureq = { version = "3.5.1", default-features = false, features = ["rustls", "platform-verifier"] }

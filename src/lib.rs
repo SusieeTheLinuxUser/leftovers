@@ -242,7 +242,15 @@ fn fresh(expires: f64, cli: &str) -> Result<(), Err> {
 
 fn agent() -> &'static ureq::Agent {
     static A: OnceLock<ureq::Agent> = OnceLock::new();
-    A.get_or_init(|| ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).build().into())
+    A.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(15)))
+            // the platform's roots (the Windows cert store), not bundled WebPki: antivirus HTTPS
+            // scanning installs its own root there, and WebPki would reject every provider call
+            .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
+            .build()
+            .into()
+    })
 }
 
 /// GET (or POST with a body) and return the response text.
@@ -308,20 +316,67 @@ fn jwt(token: &str) -> Result<Value, Err> {
 
 // ---------- Claude ----------
 
-/// The native install's binary is named after its version; an npm one resolves to cli.js: ask it.
+/// Pinned fallback for [`claude_version`] when no installed CLI can be found to ask (common on
+/// Windows, where neither `~/.local/bin` nor the npm shim dir is on PATH). Source: the `latest`
+/// dist-tag of `@anthropic-ai/claude-code` on the npm registry
+/// (https://registry.npmjs.org/@anthropic-ai/claude-code/latest), checked 2026-12-10 = 2.1.337.
+/// Bump it when Anthropic starts treating old CLI versions in the User-Agent as another surface.
+const CLAUDE_CLI_PINNED_VERSION: &str = "2.1.337";
+
+/// The CLI's version for the usage request's User-Agent. Never a made-up "x": other surfaces
+/// aren't eligible for the free-reset grants, so a placeholder version loses the 🎟 tickets.
+/// The native install's binary is named after its version; an npm one resolves to cli.js or a
+/// `.cmd` shim: ask it. When nothing is on PATH, try the usual install spots, then the pinned
+/// version — anything version-looking, never "x".
 fn claude_version() -> &'static str {
     static V: OnceLock<String> = OnceLock::new();
     V.get_or_init(|| {
-        let found = env::var_os("PATH").and_then(|paths| env::split_paths(&paths).map(|d| d.join(exe("claude"))).find(|p| is_exec(p)));
-        let real = found.map_or_else(|| PathBuf::from("x"), |p| fs::canonicalize(&p).unwrap_or(p));
-        let mut v = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if !v.starts_with(|c: char| c.is_ascii_digit()) {
-            if let Some(out) = claude_version_cmd() {
-                v = out;
-            }
-        }
-        v
+        let on_path = env::var_os("PATH").and_then(|paths| env::split_paths(&paths).map(|d| d.join(exe("claude"))).find(|p| is_exec(p)));
+        on_path
+            .as_deref()
+            .and_then(version_at)
+            .or_else(|| version_at(Path::new(&format!("{}/.local/bin/{}", home(), exe("claude")))))
+            .or_else(claude_npm_shim_version)
+            .unwrap_or_else(|| CLAUDE_CLI_PINNED_VERSION.to_string())
     })
+    .as_str()
+}
+
+/// The version of the CLI at `p`: its file name when the native install names the binary after
+/// the version, else `<p> --version`'s first word. Only a version-looking answer (leading digit)
+/// counts. The canonical path is only for the name check: on Windows it is the `\\?\` form,
+/// which cmd.exe rejects, so `p` itself is what runs. A `.cmd` npm shim runs straight through
+/// `Command`, whose batch-file quoting copes with spaces in the user's profile path.
+fn version_at(p: &Path) -> Option<String> {
+    if !is_exec(p) {
+        return None;
+    }
+    let real = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if let Some(n) = real.file_name() {
+        let n = n.to_string_lossy();
+        if n.starts_with(|c: char| c.is_ascii_digit()) {
+            return Some(n.into_owned());
+        }
+    }
+    let out = cmd_stdout(&p.to_string_lossy(), &["--version"]).ok()?;
+    out.split_whitespace().next().map(String::from).filter(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// The npm global install's version on Windows (`%APPDATA%`), None elsewhere.
+fn claude_npm_shim_version() -> Option<String> {
+    npm_shim_version_at(&env::var("APPDATA").ok()?)
+}
+
+/// The version of the npm global install under `<appdata>\npm`: read from the package.json next
+/// to the `claude.cmd` shim, or by running the shim itself.
+fn npm_shim_version_at(appdata: &str) -> Option<String> {
+    let pkg = format!("{appdata}/npm/node_modules/@anthropic-ai/claude-code/package.json");
+    if let Some(v) = read_json(&pkg).ok().and_then(|j| j.get("version")?.as_str().map(String::from)) {
+        if v.starts_with(|c: char| c.is_ascii_digit()) {
+            return Some(v);
+        }
+    }
+    version_at(Path::new(&format!("{appdata}/npm/claude.cmd")))
 }
 
 /// `name` plus the platform's program suffix (`.exe` on Windows, nothing elsewhere).
@@ -456,6 +511,13 @@ fn cmd_run(prog: &str, args: &[&str], limit: Duration) -> Result<(String, bool),
     Ok((out, status.success()))
 }
 
+/// `%SystemRoot%\System32\taskkill.exe`. A bare `taskkill` would let Windows search the exe's own
+/// folder first — same reason the tray resolves explorer.exe and reg.exe by full path.
+#[cfg(windows)]
+fn taskkill_exe() -> String {
+    format!(r"{}\System32\taskkill.exe", env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()))
+}
+
 /// Windows: pipes can't be made non-blocking, so a thread reads and this one keeps the clock.
 /// On timeout `taskkill /T` ends the whole tree, so a grandchild holding the pipe dies too.
 /// ponytail: a reader stuck on a pipe taskkill couldn't close leaks one thread; a Job Object would fix that.
@@ -471,7 +533,7 @@ fn cmd_run(prog: &str, args: &[&str], limit: Duration) -> Result<(String, bool),
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
     let stop = |child: &mut std::process::Child| {
-        let _ = Command::new("taskkill")
+        let _ = Command::new(taskkill_exe())
             .args(["/F", "/T", "/PID", &child.id().to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -561,11 +623,6 @@ fn cmd_stdout(prog: &str, args: &[&str]) -> Result<String, Err> {
     Ok(cmd_stdout_status(prog, args)?.0)
 }
 
-/// `claude --version`, first word.
-fn claude_version_cmd() -> Option<String> {
-    cmd_stdout("claude", &["--version"]).ok()?.split_whitespace().next().map(String::from)
-}
-
 fn claude(d: &str) -> Fetch {
     let file = read_json(&format!("{d}/.credentials.json"))?;
     let creds = key(&file, "claudeAiOauth")?;
@@ -577,9 +634,10 @@ fn claude(d: &str) -> Fetch {
         .unwrap_or_default();
     fresh(num(key(creds, "expiresAt")?)? / 1000.0, "claude")?;
     let bearer = format!("Bearer {}", text(key(creds, "accessToken")?)?);
-    // cedar_ember=1 adds the free limit resets Anthropic grants (same request T3 Code makes).
+    // cedar_ember=1 adds the free limit resets Anthropic grants, skip_spend=1 matches T3 Code's
+    // request (apps/server/src/provider/claudeResetCredits.ts) — same request, same grants.
     let data = get(
-        "https://api.anthropic.com/api/oauth/usage?cedar_ember=1",
+        "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1",
         // Generic clients get 429 here, and other surfaces aren't eligible for resets: identify as the CLI.
         &[
             ("Authorization", &bearer),
@@ -596,13 +654,16 @@ fn claude_parse(data: &Value, now: f64) -> Result<(Vec<Value>, i64), Err> {
     let eligible = grants.and_then(|g| g.get("eligible")).is_some_and(truthy);
     let mut tickets = 0i64;
     for g in grants.and_then(|g| g.get("grants")).and_then(Value::as_array).into_iter().flatten() {
+        // An ends_at that parses but is not in the future (epoch 0 included) has expired; an
+        // absent or unparseable one counts as no end date. A resets_left below 0 is clamped:
+        // it must not subtract from the count (T3 Code's schema requires Int >= 0).
         if eligible
             && g.get("usable_now").is_some_and(truthy)
             && !g.get("paused").is_some_and(truthy)
-            && ts(g.get("ends_at")).ok().flatten().filter(|t| *t != 0.0).unwrap_or(1e12) > now
+            && ts(g.get("ends_at")).ok().flatten().is_none_or(|t| t > now)
         {
             // saturate: a resets_left at the i64 bounds must not overflow the count
-            tickets = tickets.saturating_add(g.get("resets_left").map_or(0, to_i64));
+            tickets = tickets.saturating_add(g.get("resets_left").map_or(0, |v| to_i64(v).max(0)));
         }
     }
     let mut limits = vec![];
@@ -796,7 +857,12 @@ fn grok(d: &str) -> Fetch {
         // the grok CLI's login is stale (or gone): the Cursor dashboard serves the same
         // current-period usage to cursor-agent's login — a read-only status call, no Grok spend
         Err(e) => match cursor_usage() {
-            Ok(f) => Ok(f),
+            Ok(f) if is_grok_week(&f.1) => Ok(f),
+            // a month-long cycle is Cursor's own plan (0% for a Grok-only X Premium user), not
+            // Grok Build's weekly allowance: keep the grok error so the card shows the last real numbers.
+            // A missing grok login (NotFound) would drop the row before the cache is read, so say why instead.
+            Ok(_) if matches!(e, Err::NotFound) => other("Cursor's plan is monthly, not Grok Build's week"),
+            Ok(_) => Err(e),
             Err(_) => Err(e), // no cursor login either: report the original grok error (cache shows)
         },
     }
@@ -813,6 +879,12 @@ fn grok_proxy(d: &str) -> Fetch {
     let bearer = format!("Bearer {}", text(key(auth, "key")?)?);
     let data = get("https://cli-chat-proxy.grok.com/v1/billing?format=credits", &[("Authorization", &bearer)])?;
     Ok((str_of(auth.get("email")), grok_limits(key(&data, "config")?)?, None))
+}
+
+/// Whether a Cursor dashboard reading is Grok Build's week: every bar has a 6–8 day cycle window.
+/// A month-long cycle (Cursor's own plan) or a reply without cycle bounds (no window) is not.
+fn is_grok_week(limits: &[Value]) -> bool {
+    !limits.is_empty() && limits.iter().all(|l| l["window"].as_i64().is_some_and(|w| (6 * 86400..=8 * 86400).contains(&w)))
 }
 
 /// cursor-agent's saved login file (`~/.config/cursor/auth.json` on Linux/macOS,
@@ -1329,7 +1401,6 @@ fn mistral_key() -> Option<String> {
     if env::var("VIBE_TEST_DISABLE_KEYRING").ok().as_deref() == Some("1") {
         return None;
     }
-    // ponytail: Windows Credential Manager (Vibe's keyring there) isn't read; env and ~/.vibe/.env still work.
     #[cfg(unix)]
     for service in ["ai.mistral.vibe", "vibe"] {
         // a locked or empty collection just exits non-zero; the cap keeps a hung D-Bus off the refresh
@@ -1340,7 +1411,86 @@ fn mistral_key() -> Option<String> {
             }
         }
     }
+    // Windows: Vibe's keyring backend stores the key in the Credential Manager there.
+    #[cfg(windows)]
+    if let Some(k) = credman_mistral_key() {
+        return Some(k);
+    }
     None
+}
+
+/// The Credential Manager entry `ai.mistral.vibe` / `MISTRAL_API_KEY` via `CredReadW` (advapi32,
+/// a small FFI like the tray's `extern` blocks — no extra crate). Python keyring (Vibe's keyring)
+/// stores it under the target `ai.mistral.vibe` with that user name, or under
+/// `MISTRAL_API_KEY@ai.mistral.vibe` when the plain target holds another user. The credential
+/// blob is UTF-16LE text. The key is never logged.
+#[cfg(windows)]
+fn credman_mistral_key() -> Option<String> {
+    use std::ffi::c_void;
+    // the CREDENTIALW layout (wincred.h); only the fields read here matter
+    #[repr(C)]
+    struct CredentialW {
+        flags: u32,
+        cred_type: u32,
+        target_name: *mut u16,
+        comment: *mut u16,
+        last_written: [u32; 2], // FILETIME
+        credential_blob_size: u32,
+        credential_blob: *mut u8,
+        persist: u32,
+        attribute_count: u32,
+        attributes: *mut c_void,
+        target_alias: *mut u16,
+        user_name: *mut u16,
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn CredReadW(target: *const u16, cred_type: u32, reserved: u32, out: *mut *mut CredentialW) -> i32;
+        fn CredFree(buffer: *const c_void);
+    }
+    const CRED_TYPE_GENERIC: u32 = 1;
+
+    /// A NUL-terminated UTF-16 string from Windows.
+    unsafe fn widestr(p: *const u16) -> String {
+        if p.is_null() {
+            return String::new();
+        }
+        let mut len = 0;
+        // SAFETY: p points at a NUL-terminated UTF-16 string owned by the caller.
+        while unsafe { *p.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: len counts the u16s up to the NUL.
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) })
+    }
+
+    /// The key stored at `target`, when its user name is `MISTRAL_API_KEY` (or any, for `None`).
+    fn read(target: &str, user: Option<&str>) -> Option<String> {
+        let target: Vec<u16> = target.encode_utf16().chain([0]).collect();
+        let mut cred: *mut CredentialW = std::ptr::null_mut();
+        // SAFETY: target is a valid NUL-terminated UTF-16 string; on success cred is a heap
+        // CREDENTIALW that must be released with CredFree.
+        if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) } == 0 || cred.is_null() {
+            return None;
+        }
+        // SAFETY: cred came from a successful CredReadW and is freed below, once.
+        let (blob, size, name) = unsafe { ((*cred).credential_blob, (*cred).credential_blob_size, (*cred).user_name) };
+        let user_ok = user.is_none_or(|u| unsafe { widestr(name) } == u);
+        let found = if user_ok && !blob.is_null() && size >= 2 {
+            // SAFETY: blob points at `size` bytes owned by cred. Read as bytes (no u16 alignment
+            // assumption), then decode UTF-16LE.
+            let bytes = unsafe { std::slice::from_raw_parts(blob, size as usize) };
+            let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+            Some(String::from_utf16_lossy(&units)).filter(|k| !k.is_empty())
+        } else {
+            None
+        };
+        // SAFETY: cred was returned by CredReadW; free it exactly once.
+        unsafe { CredFree(cred as *const c_void) };
+        found
+    }
+
+    read("ai.mistral.vibe", Some("MISTRAL_API_KEY")).or_else(|| read("MISTRAL_API_KEY@ai.mistral.vibe", None))
 }
 
 /// ISO 4217 -> the symbol the billing page shows; anything else keeps its code.
@@ -1609,11 +1759,28 @@ fn fx_limits(out: &str) -> Result<Vec<Value>, Err> {
 
 // ---------- Kiro ----------
 
-fn kiro(_: &str) -> Fetch {
-    let db = format!("{}/.local/share/kiro-cli/data.sqlite3", home());
-    if !Path::new(&db).exists() {
-        return Err(Err::NotFound);
+/// kiro-cli's database candidates, first existing one wins. Native Windows kiro-cli 2.x keeps it
+/// in `%LOCALAPPDATA%\Kiro-Cli`, older builds in `%APPDATA%\kiro-cli`; elsewhere `~/.local/share`.
+fn kiro_dbs() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let mut v = Vec::new();
+        if let Some(d) = env::var("LOCALAPPDATA").ok().filter(|d| !d.is_empty()) {
+            v.push(format!(r"{d}\Kiro-Cli\data.sqlite3"));
+        }
+        if let Some(d) = env::var("APPDATA").ok().filter(|d| !d.is_empty()) {
+            v.push(format!(r"{d}\kiro-cli\data.sqlite3"));
+        }
+        v
     }
+    #[cfg(not(windows))]
+    vec![format!("{}/.local/share/kiro-cli/data.sqlite3", home())]
+}
+
+fn kiro(_: &str) -> Fetch {
+    let Some(db) = kiro_dbs().into_iter().find(|p| Path::new(p).exists()) else {
+        return Err(Err::NotFound);
+    };
     let Some(row) = sqlite_text(&db, "SELECT value FROM auth_kv WHERE key = 'kirocli:social:token'")? else {
         return Err(Err::NotFound);
     };
@@ -1668,8 +1835,23 @@ fn kiro_limits(data: &Value, now: f64) -> Result<Vec<Value>, Err> {
 
 // ---------- Nous ----------
 
+/// Hermes' `auth.json`: `$HERMES_HOME` when set, else `%LOCALAPPDATA%\hermes` on Windows (where
+/// Hermes keeps its state natively) and `~/.hermes` elsewhere.
+fn hermes_auth_path() -> String {
+    if let Some(h) = env::var("HERMES_HOME").ok().filter(|h| !h.is_empty()) {
+        return format!("{h}/auth.json");
+    }
+    #[cfg(windows)]
+    {
+        let la = env::var("LOCALAPPDATA").unwrap_or_default();
+        format!(r"{la}\hermes\auth.json")
+    }
+    #[cfg(not(windows))]
+    format!("{}/.hermes/auth.json", home())
+}
+
 fn nous(_: &str) -> Fetch {
-    let auth = read_json(&format!("{}/.hermes/auth.json", home()))?;
+    let auth = read_json(&hermes_auth_path())?;
     let Some(n) = auth.get("providers").and_then(|p| p.get("nous")).filter(|n| n.is_object()) else {
         return Err(Err::NotFound);
     };
@@ -2480,9 +2662,14 @@ mod tests {
         assert_eq!(l["name"], json!("Monthly"));
         assert_eq!(l["window"], json!(2678400));
         assert_eq!(l["resets"], json!(1798761600.0));
+        // ...and a month-long cycle is Cursor's own plan, so grok() doesn't take it as Grok Build's week
+        assert!(!is_grok_week(&cursor_limits(&month).unwrap()));
+        assert!(is_grok_week(&cursor_limits(&data).unwrap()));
         // no cycle bounds: the used percent stays, but no reset and no window (no marker)
         let bare = json!({"planUsage": {"totalPercentUsed": 3}});
         assert_eq!(cursor_limits(&bare).unwrap(), vec![json!({"name": "Weekly", "used": 3.0, "resets": null})]);
+        // ...but without the bounds nothing proves it is a week, so grok() doesn't take it either
+        assert!(!is_grok_week(&cursor_limits(&bare).unwrap()));
         // ISO strings work too (reset_secs reads them)
         let iso = json!({"billingCycleStart": "2026-12-05T18:59:33Z", "billingCycleEnd": "2026-12-12T18:59:33Z", "planUsage": {"totalPercentUsed": 1}});
         assert_eq!(cursor_limits(&iso).unwrap()[0]["window"], json!(604800));
@@ -2562,6 +2749,20 @@ mod tests {
         assert_eq!(limits[1]["name"], "Weekly Sonnet");
         // a limit without "utilization" is a changed API
         assert_eq!(claude_parse(&json!({"five_hour": {"resets_at": null}}), now), Err(Err::Missing("utilization".into())));
+    }
+
+    #[test]
+    fn claude_tickets_expired_epoch_ends_at_and_negative_resets_left() {
+        // an ends_at that parses to epoch 0 (1970) is expired, not "no end date"; a negative
+        // resets_left is clamped to 0 (T3 Code's Grant schema requires Int >= 0), so it can't
+        // subtract from the count
+        let now = utc(2026, 11, 10, 0, 0);
+        let data = json!({"cedar_ember": {"eligible": true, "grants": [
+            {"usable_now": true, "resets_left": 2, "ends_at": "1970-01-01T00:00:00Z"},
+            {"usable_now": true, "resets_left": -5},
+            {"usable_now": true, "resets_left": 3}
+        ]}});
+        assert_eq!(claude_parse(&data, now).unwrap().1, 3);
     }
 
     #[test]
@@ -3176,6 +3377,84 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    // ---- the Claude CLI version is never a placeholder: install spots first, then a pinned version ----
+
+    #[test]
+    fn claude_version_is_never_x() {
+        // whatever this machine has on PATH, the User-Agent gets a real version shape, never
+        // "x": a placeholder makes Anthropic treat the request as another surface and leave out
+        // the free-reset grants (the reset tickets)
+        let v = claude_version();
+        assert_ne!(v, "x");
+        assert!(v.starts_with(|c: char| c.is_ascii_digit()), "not a version: {v}");
+        assert_ne!(CLAUDE_CLI_PINNED_VERSION, "x");
+        assert!(CLAUDE_CLI_PINNED_VERSION.starts_with(|c: char| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn version_at_reads_the_binary_name_or_asks_it() {
+        let d = tmp("claude-version");
+        // nothing there, and a plain non-executable file, give no version
+        assert_eq!(version_at(&d.join("claude")), None);
+        // the native install names the binary after its version: read the name, don't run it
+        let native = d.join("9.9.9");
+        fs::write(&native, "not a real binary").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&native, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(version_at(&native).as_deref(), Some("9.9.9"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn version_at_asks_a_shim() {
+        let d = tmp("claude-version-shim");
+        // an npm-style shim: the name carries no version, so run it and take the first word
+        let shim = d.join("claude");
+        fs::write(&shim, "#!/bin/sh\necho '8.8.8 (Claude Code)'\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(version_at(&shim).as_deref(), Some("8.8.8"));
+        // a link runs as itself, not as its canonical target (on Windows that is the \\?\ form
+        // cmd.exe rejects): this script only answers when started under the link's name
+        let real = d.join("cli.sh");
+        fs::write(&real, "#!/bin/sh\n[ \"$(basename \"$0\")\" = claude-link ] && echo '6.6.6'\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&real, d.join("claude-link")).unwrap();
+        assert_eq!(version_at(&d.join("claude-link")).as_deref(), Some("6.6.6"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn version_at_runs_a_cmd_shim_under_a_path_with_spaces() {
+        // the npm shim in a profile like C:\Users\first last\AppData\Roaming\npm: the canonical
+        // \\?\ path and cmd /C's quote stripping each lost the version here
+        let d = tmp("claude version cmd").join("first last");
+        fs::create_dir_all(&d).unwrap();
+        let shim = d.join("claude.cmd");
+        fs::write(&shim, "@echo 5.5.5 (Claude Code)\r\n").unwrap();
+        assert_eq!(version_at(&shim).as_deref(), Some("5.5.5"));
+        let _ = fs::remove_dir_all(d.parent().unwrap());
+    }
+
+    #[test]
+    fn npm_shim_version_reads_the_package_json_next_to_the_shim() {
+        let d = tmp("npm-shim");
+        assert_eq!(npm_shim_version_at(d.to_str().unwrap()), None); // no package.json, no shim
+        let pkg = d.join("npm/node_modules/@anthropic-ai/claude-code/package.json");
+        fs::create_dir_all(pkg.parent().unwrap()).unwrap();
+        fs::write(&pkg, r#"{"name":"@anthropic-ai/claude-code","version":"7.7.7"}"#).unwrap();
+        assert_eq!(npm_shim_version_at(d.to_str().unwrap()).as_deref(), Some("7.7.7"));
+        // a non-version "version" is ignored, not passed on
+        fs::write(&pkg, r#"{"version":"latest"}"#).unwrap();
+        assert_eq!(npm_shim_version_at(d.to_str().unwrap()), None);
+        let _ = fs::remove_dir_all(&d);
+    }
+
     // ---- the cache never breaks the run: empty, half-written, not JSON, older shape, future times ----
 
     #[test]
@@ -3776,6 +4055,64 @@ mod tests {
         assert_eq!(dotenv_value(c2, "TABBED").as_deref(), Some("abc123"));
         assert_eq!(dotenv_value(c2, "HASH").as_deref(), Some("abc#def"));
         assert_eq!(dotenv_value(c2, "ONLYCOMMENT"), None);
+    }
+
+    #[test]
+    fn hermes_auth_path_honors_hermes_home() {
+        // no other test reads HERMES_HOME; save and restore around the change
+        let saved = env::var_os("HERMES_HOME");
+        env::set_var("HERMES_HOME", "/tmp/hermes-home");
+        assert_eq!(hermes_auth_path(), "/tmp/hermes-home/auth.json");
+        env::remove_var("HERMES_HOME");
+        #[cfg(not(windows))]
+        assert_eq!(hermes_auth_path(), format!("{}/.hermes/auth.json", home()));
+        match saved {
+            Some(v) => env::set_var("HERMES_HOME", v),
+            None => env::remove_var("HERMES_HOME"),
+        }
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn kiro_db_defaults_to_local_share() {
+        assert_eq!(kiro_dbs(), vec![format!("{}/.local/share/kiro-cli/data.sqlite3", home())]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn kiro_dbs_prefer_local_app_data() {
+        // no other test reads these; save and restore around the change
+        let saved_la = env::var_os("LOCALAPPDATA");
+        let saved_ad = env::var_os("APPDATA");
+        env::set_var("LOCALAPPDATA", r"C:\Users\u\AppData\Local");
+        env::set_var("APPDATA", r"C:\Users\u\AppData\Roaming");
+        assert_eq!(
+            kiro_dbs(),
+            vec![
+                r"C:\Users\u\AppData\Local\Kiro-Cli\data.sqlite3".to_string(),
+                r"C:\Users\u\AppData\Roaming\kiro-cli\data.sqlite3".to_string(),
+            ]
+        );
+        env::remove_var("LOCALAPPDATA");
+        assert_eq!(kiro_dbs(), vec![r"C:\Users\u\AppData\Roaming\kiro-cli\data.sqlite3".to_string()]);
+        match saved_la {
+            Some(v) => env::set_var("LOCALAPPDATA", v),
+            None => env::remove_var("LOCALAPPDATA"),
+        }
+        match saved_ad {
+            Some(v) => env::set_var("APPDATA", v),
+            None => env::remove_var("APPDATA"),
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn taskkill_runs_by_full_system_path() {
+        // read-only: cmd_run_on_windows calls taskkill in parallel, so SystemRoot stays as it is
+        let root = env::var("SystemRoot").expect("SystemRoot is set on Windows");
+        let exe = taskkill_exe();
+        assert_eq!(exe, format!(r"{root}\System32\taskkill.exe"));
+        assert!(Path::new(&exe).is_file(), "taskkill.exe not found");
     }
 
     #[test]
