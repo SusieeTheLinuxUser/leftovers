@@ -4342,4 +4342,1088 @@ mod tests {
         hold.unlock().unwrap();
         let _ = fs::remove_dir_all(&d);
     }
+
+    // ---- audit r3: odd replies — missing fields, null, quoted numbers, out-of-range percents, empty lists ----
+
+    #[test]
+    fn claude_odd_usage_shapes() {
+        let now = utc(2026, 11, 10, 0, 0);
+        let session = |used: Value, resets_at: Value| {
+            claude_parse(
+                &json!({"five_hour": {"utilization": used, "resets_at": resets_at}}),
+                now,
+            )
+            .unwrap()
+            .0
+        };
+        // a null utilization is no measurement (the bar reads "?"): not 0, not 100% used, not a missing key
+        assert_eq!(
+            session(json!(null), json!(null)),
+            vec![json!({"name": "Session", "used": null, "resets": null, "window": 18000})]
+        );
+        // a quoted number is no number either: it stays a string, which the widget and the tray show as unknown
+        assert_eq!(session(json!("12"), json!(null))[0]["used"], json!("12"));
+        // out-of-range percents pass the parser unchanged; row() clamps them (out_of_range_percents_clamp_in_every_row)
+        assert_eq!(session(json!(150), json!(null))[0]["used"], json!(150));
+        assert_eq!(session(json!(-5), json!(null))[0]["used"], json!(-5));
+        // an empty reset string is no reset; anything else that isn't an ISO string fails the whole
+        // reply (the cached numbers stay), like any changed page
+        assert_eq!(session(json!(1), json!(""))[0]["resets"], Value::Null);
+        for resets_at in [json!(1797000000), json!("soon"), json!(true), json!([])] {
+            let bad = claude_parse(
+                &json!({"five_hour": {"utilization": 1, "resets_at": resets_at}}),
+                now,
+            )
+            .is_err();
+            assert!(bad, "{resets_at}");
+        }
+        // an empty window object counts as absent, like a null one
+        let (limits, _) = claude_parse(
+            &json!({"five_hour": {}, "seven_day": {"utilization": 3, "resets_at": null}}),
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            limits
+                .iter()
+                .map(|l| l["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["Weekly"]
+        );
+        // no window at all is a successful empty row: "no active plan"
+        assert_eq!(
+            claude_parse(&json!({}), now).unwrap(),
+            (Vec::<Value>::new(), 0)
+        );
+        assert_eq!(
+            claude_parse(
+                &json!({"five_hour": null, "seven_day": null, "limits": []}),
+                now
+            )
+            .unwrap(),
+            (Vec::<Value>::new(), 0)
+        );
+    }
+
+    #[test]
+    fn claude_limits_list_odd_entries() {
+        let now = utc(2026, 11, 10, 0, 0);
+        let data = json!({"limits": [
+            null, "junk", 5,
+            {"kind": "weekly_scoped", "group": "weekly", "percent": "19", "scope": {"model": {"display_name": "Quoted"}}},
+            {"kind": "weekly_scoped", "group": "weekly", "percent": 7, "scope": {}},
+            {"kind": "daily_scoped", "group": "daily", "percent": 8, "scope": {"model": {"id": "no display name"}}},
+            {"kind": "weekly_scoped", "group": "weekly", "percent": 9, "scope": {"surface": {"display_name": ""}}},
+            {"kind": "monthly_scoped", "group": "monthly", "percent": 10, "resets_at": 1797000000},
+            {"kind": "promo", "percent": 150, "resets_at": "2026-12-01T00:00:00Z"},
+            {"kind": "session", "group": "session", "percent": 70, "scope": {"model": {"display_name": "Scoped"}}},
+            {"kind": "weekly_all", "percent": 52},
+            {"kind": "", "percent": 1},
+            {"kind": "weekly_scoped", "group": "weekly", "percent": 11, "scope": {"model": {"display_name": "Fable"}}},
+            {"kind": "weekly_scoped", "group": "weekly", "percent": 12, "scope": {"model": {"display_name": "Fable"}}}
+        ]});
+        let (limits, _) = claude_parse(&data, now).unwrap();
+        assert_eq!(
+            limits,
+            vec![
+                // an empty scope reads as the kind in words; so does a scope without a display name
+                json!({"name": "Weekly scoped", "used": 7, "resets": null, "extra": true}),
+                json!({"name": "Daily scoped", "used": 8, "resets": null, "extra": true}),
+                // an empty display name leaves the group alone; a reset that isn't an ISO string is no reset;
+                // a percent over 100 passes through (row() clamps it)
+                json!({"name": "Weekly", "used": 9, "resets": null, "extra": true}),
+                json!({"name": "Monthly scoped", "used": 10, "resets": null, "extra": true}),
+                json!({"name": "Promo", "used": 150, "resets": t("2026-12-01T00:00:00Z"), "extra": true}),
+                json!({"name": "Weekly Fable", "used": 11, "resets": null, "extra": true}), // the second Fable entry is a duplicate
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_grants_odd_shapes() {
+        let now = utc(2026, 11, 10, 0, 0);
+        let tickets = |cedar: Value| claude_parse(&json!({"cedar_ember": cedar}), now).unwrap().1;
+        assert_eq!(tickets(json!(null)), 0);
+        assert_eq!(tickets(json!({})), 0); // no `eligible`: nothing counts
+                                           // a grants list that is missing, null or not a list counts nothing, like entries that aren't objects
+        for grants in [Value::Null, json!("two"), json!({}), json!([null, 5, "x"])] {
+            assert_eq!(
+                tickets(json!({"eligible": true, "grants": grants})),
+                0,
+                "{grants}"
+            );
+        }
+        // a usable grant without a count adds nothing; a quoted count is not a number
+        let counted = json!({"eligible": true, "grants": [
+            {"usable_now": true},
+            {"usable_now": true, "resets_left": "3"},
+            {"usable_now": true, "resets_left": 2},
+            {"usable_now": true, "resets_left": 1, "ends_at": ""}
+        ]});
+        assert_eq!(tickets(counted), 3);
+        // eligibility gates everything, and an empty `cedar_ember` is no block at all
+        assert_eq!(
+            tickets(json!({"eligible": false, "grants": [{"usable_now": true, "resets_left": 4}]})),
+            0
+        );
+        assert_eq!(tickets(json!({})), 0);
+    }
+
+    #[test]
+    fn codex_odd_usage_shapes() {
+        let window = |w: Value| {
+            codex_wham(&json!({"rate_limit": {"primary_window": w}}))
+                .unwrap()
+                .0
+        };
+        // a null or quoted used_percent is no measurement: it stays as it came (the bar reads "?"), never 0
+        assert_eq!(
+            window(json!({"limit_window_seconds": 18000, "used_percent": null, "reset_at": 10})),
+            vec![json!({"name": "Session", "used": null, "resets": 10, "window": 18000})]
+        );
+        assert_eq!(
+            window(json!({"limit_window_seconds": 18000, "used_percent": "3"}))[0]["used"],
+            json!("3")
+        );
+        // a reset that is missing or null is no reset (no countdown)
+        assert_eq!(
+            window(json!({"limit_window_seconds": 18000, "used_percent": 3}))[0]["resets"],
+            Value::Null
+        );
+        // a null window is no window; a window whose length is missing or quoted is a changed page
+        let null_window = codex_wham(&json!({"rate_limit": {"primary_window": null}}));
+        assert_eq!(null_window, Ok((Vec::<Value>::new(), 0)));
+        let length = |secs: Value| {
+            codex_wham(
+                &json!({"rate_limit": {"primary_window": {"limit_window_seconds": secs, "used_percent": 3}}}),
+            )
+        };
+        assert_eq!(
+            length(json!(null)),
+            Err(Err::Other("expected a number, got null".into()))
+        );
+        assert_eq!(
+            length(json!("18000")),
+            Err(Err::Other("expected a number, got \"18000\"".into()))
+        );
+        let no_key = codex_wham(&json!({"rate_limit": {"primary_window": {"used_percent": 3}}}));
+        assert_eq!(no_key, Err(Err::Missing("limit_window_seconds".into())));
+        // a rate_limit that is present but empty (or null, or not an object, or all windows null) is
+        // an empty row, not an error: "no active plan"; no rate_limit key at all is a changed page
+        for rl in [
+            json!({}),
+            Value::Null,
+            json!("soon"),
+            json!([]),
+            json!({"primary_window": null, "secondary_window": null}),
+        ] {
+            assert_eq!(
+                codex_wham(&json!({"rate_limit": rl})),
+                Ok((Vec::<Value>::new(), 0)),
+                "{rl}"
+            );
+        }
+        assert_eq!(
+            codex_wham(&json!({})),
+            Err(Err::Missing("rate_limit".into()))
+        );
+        // the ticket count: anything but a number reads as none
+        let tickets = |c: Value| {
+            codex_wham(&json!({"rate_limit": {"primary_window": {"limit_window_seconds": 18000, "used_percent": 3}}, "rate_limit_reset_credits": c}))
+        .unwrap()
+        .1
+        };
+        for credits in [
+            Value::Null,
+            json!({}),
+            json!({"available_count": null}),
+            json!({"available_count": "2"}),
+        ] {
+            assert_eq!(tickets(credits.clone()), 0, "{credits}");
+        }
+        assert_eq!(tickets(json!({"available_count": 2.0})), 2);
+    }
+
+    #[test]
+    fn codex_session_log_skips_the_non_window_keys() {
+        // shaped like a real token_count event (2026-12-11): rate_limits also carries limit_id, limit_name,
+        // credits (an object) and plan_type (a string). None of them is a window.
+        let line = r#"{"timestamp":"2026-12-11T10:00:00Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"codex","limit_name":null,"primary":{"used_percent":5.0,"window_minutes":300,"resets_at":1797000000},"secondary":{"used_percent":12,"window_minutes":10080,"resets_at":1797300000},"credits":{"has_credits":false,"unlimited":false,"balance":"0"},"plan_type":"plus"}}}"#;
+        assert_eq!(
+            codex_log_line(line).unwrap().unwrap(),
+            vec![
+                json!({"name": "Session", "used": 5.0, "resets": 1797000000, "window": 18000}),
+                json!({"name": "Weekly", "used": 12, "resets": 1797300000, "window": 604800}),
+            ]
+        );
+        // the same event once both windows went null (a login without Codex access): no bar at all, so
+        // the scan reaches an older line — as it does past a null rate_limits and a half-written last line
+        let none = r#"{"payload":{"rate_limits":{"limit_id":"codex","primary":null,"secondary":null,"credits":{"has_credits":false,"unlimited":false,"balance":"0"},"plan_type":"free"}}}"#;
+        assert_eq!(codex_log_line(none), Ok(None));
+        let d = tmp("log-real");
+        let day = d.join("sessions/2026/12/11");
+        fs::create_dir_all(&day).unwrap();
+        let content = format!("{line}\n{none}\n{{\"payload\":{{\"rate_limits\":null}}}}\n{{\"payload\":{{\"rate_limits\":{{\"primary\":{{\"used_percent\":9,\"window_min");
+        fs::write(day.join("rollout-a.jsonl"), content).unwrap();
+        let got = codex_logs(d.to_str().unwrap()).unwrap().unwrap();
+        assert_eq!(got[0]["used"], json!(5.0));
+        assert_eq!(got.len(), 2);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn grok_and_cursor_odd_shapes() {
+        let weekly =
+            json!({"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2026-12-18T18:59:33.334+00:00"});
+        // a null percent is no measurement: the weekly bar stays, with unknown usage
+        let null_used =
+            grok_limits(&json!({"creditUsagePercent": null, "currentPeriod": weekly})).unwrap();
+        assert_eq!(
+            null_used,
+            vec![
+                json!({"name": "Weekly", "used": null, "resets": t("2026-12-18T18:59:33.334+00:00"), "window": 604800})
+            ]
+        );
+        // no period at all: the bar stays, as "Credits" with no reset
+        for period in [Value::Null, json!({})] {
+            let credits = grok_limits(&json!({"creditUsagePercent": 40, "currentPeriod": period}));
+            assert_eq!(
+                credits.unwrap(),
+                vec![json!({"name": "Credits", "used": 40, "resets": null})]
+            );
+        }
+        // an end that isn't an ISO string fails the reply (the cached numbers stay)
+        let epoch_end = grok_limits(
+            &json!({"creditUsagePercent": 40, "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": 1797000000000i64}}),
+        );
+        assert!(epoch_end.is_err());
+        // the Cursor dashboard: no percent at all is a changed page, never 0%
+        let cycle =
+            json!({"billingCycleStart": 1796497173000i64, "billingCycleEnd": 1797101973000i64});
+        let mut null_plan = cycle.clone();
+        null_plan["planUsage"] = Value::Null;
+        // a present-but-null planUsage is the same changed page as a planUsage without a percent
+        assert_eq!(
+            cursor_limits(&null_plan),
+            Err(Err::Missing("planUsage percent".into()))
+        );
+        for usage in [
+            json!({"totalPercentUsed": null, "autoPercentUsed": null}),
+            json!({"totalPercentUsed": "42"}),
+            json!({}),
+        ] {
+            let mut data = cycle.clone();
+            data["planUsage"] = usage;
+            assert_eq!(
+                cursor_limits(&data),
+                Err(Err::Missing("planUsage percent".into())),
+                "{data}"
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_cli_odd_replies() {
+        let group = |buckets: &str| {
+            format!(
+                r#"{{"status":"SUCCESS","command":{{"data":{{"groups":[{{"name":"Gemini Models","buckets":[{buckets}]}}]}}}}}}"#
+            )
+        };
+        // a fraction outside 0..1 is more than full / less than empty: passed through, row() clamps it
+        assert_eq!(
+            antigravity_cli_limits(&group(r#"{"window":"weekly","remaining_fraction":1.5}"#))
+                .unwrap()[0]["used"],
+            json!(-50.0)
+        );
+        assert_eq!(
+            antigravity_cli_limits(&group(r#"{"window":"weekly","remaining_fraction":-0.5}"#))
+                .unwrap()[0]["used"],
+            json!(150.0)
+        );
+        // no reset time is fine (no countdown), and a null window counts as the weekly one
+        let no_reset = antigravity_cli_limits(&group(r#"{"remaining_fraction":0.5}"#)).unwrap();
+        assert_eq!(
+            no_reset,
+            vec![json!({"name": "Gemini", "used": 50.0, "resets": null, "window": 604800})]
+        );
+        assert_eq!(
+            antigravity_cli_limits(&group(
+                r#"{"window":null,"remaining_fraction":0.5,"reset_time":null}"#
+            ))
+            .unwrap()[0]["name"],
+            json!("Gemini")
+        );
+        // a bucket that isn't an object is a changed reply: the caller falls back to the API
+        assert!(antigravity_cli_limits(&group("null")).is_err());
+        // anything but "SUCCESS" (even "success") goes to the API
+        assert!(
+            antigravity_cli_limits(r#"{"status":"success","command":{"data":{"groups":[]}}}"#)
+                .is_err()
+        );
+        // a byte order mark, log lines after the JSON or no output at all are not JSON: the API is tried instead
+        assert!(antigravity_cli_limits(
+            "\u{feff}{\"status\":\"SUCCESS\",\"command\":{\"data\":{\"groups\":[]}}}"
+        )
+        .is_err());
+        assert!(antigravity_cli_limits(
+    "{\"status\":\"SUCCESS\",\"command\":{\"data\":{\"groups\":[]}}}\nI1211 extra log line\n"
+)
+.is_err());
+        assert!(antigravity_cli_limits("").is_err());
+    }
+
+    #[test]
+    fn openrouter_odd_shapes() {
+        let now = utc(2026, 11, 6, 18, 30);
+        let credits = |total: Value, spent: Value| {
+            openrouter_limits(
+                &json!({"total_credits": total, "total_usage": spent}),
+                &json!({}),
+                now,
+            )
+            .unwrap()
+        };
+        // more spent than bought: nothing left, and row() clamps the bar to full
+        assert_eq!(
+            credits(json!(10), json!(12)),
+            vec![json!({"name": "Credits", "used": 120.0, "resets": null, "value": "$0.00 left"})]
+        );
+        // nothing bought: an empty wallet reads as used up, not as 0%
+        assert_eq!(
+            credits(json!(0), json!(0)),
+            vec![json!({"name": "Credits", "used": 100, "resets": null, "value": "$0.00 left"})]
+        );
+        // a key limit of 0, false or null is "no limit": no key bar
+        for limit in [json!(0), json!(false), Value::Null] {
+            let limits = openrouter_limits(
+                &json!({"total_credits": 20, "total_usage": 4.9}),
+                &json!({"limit": limit, "limit_remaining": 0}),
+                now,
+            )
+            .unwrap();
+            assert_eq!(limits.len(), 1, "{limit}");
+        }
+        // a quoted limit or a missing balance is a changed page, and so is a limit without the remaining amount
+        let quoted = openrouter_limits(
+            &json!({"total_credits": 20, "total_usage": 4.9}),
+            &json!({"limit": "100", "limit_remaining": 90}),
+            now,
+        );
+        assert_eq!(
+            quoted,
+            Err(Err::Other("expected a number, got \"100\"".into()))
+        );
+        let no_total = openrouter_limits(
+            &json!({"total_credits": null, "total_usage": 1}),
+            &json!({}),
+            now,
+        );
+        assert_eq!(
+            no_total,
+            Err(Err::Other("expected a number, got null".into()))
+        );
+        let no_remaining = openrouter_limits(
+            &json!({"total_credits": 20, "total_usage": 4.9}),
+            &json!({"limit": 5, "usage": 2}),
+            now,
+        );
+        assert_eq!(no_remaining, Err(Err::Missing("limit_remaining".into())));
+    }
+
+    #[test]
+    fn mistral_odd_budget_shapes() {
+        let now = utc(2026, 11, 15, 12, 0);
+        let vibe = |b: Value| mistral_limits(&json!({"vibe_budget": b, "api_budget": null}), now);
+        // a usage percentage over 100 (spending past the included budget) passes the parser; row() clamps the bar
+        let over = vibe(json!({"usage_percentage": 150.0, "initial_budget": 255.0, "currency": "EUR", "reset_at": "2027-01-01T00:00:00Z"})).unwrap();
+        // the window runs from the 1st of the month containing `now`: Nov 1st to Jan 1st
+        assert_eq!(
+            over,
+            vec![
+                json!({"name": "Vibe", "used": 150.0, "resets": utc(2027, 1, 1, 0, 0), "value": "€382.50/€255", "window": (utc(2027, 1, 1, 0, 0) - utc(2026, 11, 1, 0, 0)) as i64})
+            ]
+        );
+        // a zero budget is unknown even with a currency: never 0% used
+        let zero = vibe(json!({"usage_percentage": 0.0, "initial_budget": 0.0, "currency": "EUR", "reset_at": "2027-01-01T00:00:00Z"})).unwrap();
+        assert_eq!(zero[0]["used"], Value::Null);
+        assert_eq!(zero[0]["value"], json!("no budget"));
+        // an epoch reset_at is read like an ISO one
+        let epoch = vibe(json!({"usage_percentage": 1.0, "initial_budget": 5.0, "currency": "EUR", "reset_at": 1798761600})).unwrap();
+        assert_eq!(epoch[0]["resets"], json!(1798761600.0));
+        // a reset that already passed still measures its window from the 1st (Nov 1st to Dec 1st);
+        // the printed row then reads as refilled (refill_passed)
+        let past = vibe(json!({"usage_percentage": 90.0, "initial_budget": 5.0, "currency": "EUR", "reset_at": "2026-12-01T00:00:00Z"})).unwrap();
+        assert_eq!(
+            past[0]["window"],
+            json!((utc(2026, 12, 1, 0, 0) - utc(2026, 11, 1, 0, 0)) as i64)
+        );
+        // a budget that isn't an object is a changed page
+        for b in [json!("x"), json!([]), json!(0)] {
+            assert_eq!(
+                vibe(b.clone()),
+                Err(Err::Missing("usage_percentage".into())),
+                "{b}"
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_odd_usage_shapes() {
+        let rolling = |w: Value| opencode_limits(&json!({"usage": {"rolling": w}}));
+        // a null or quoted percent is no measurement: it stays as it came (the bar reads "?")
+        assert_eq!(
+            rolling(json!({"status": "ok", "percent": null})).unwrap(),
+            vec![json!({"name": "5h", "used": null, "resets": null})]
+        );
+        assert_eq!(
+            rolling(json!({"status": "ok", "percent": "12"})).unwrap()[0]["used"],
+            json!("12")
+        );
+        // rate-limited is used up even without a percent; an unknown status is taken at its percent
+        assert_eq!(
+            rolling(json!({"status": "rate-limited"})).unwrap(),
+            vec![json!({"name": "5h", "used": 100, "resets": null})]
+        );
+        assert_eq!(
+            rolling(json!({"status": "warning", "percent": 90})).unwrap()[0]["used"],
+            json!(90)
+        );
+        // no percent and not rate-limited is a changed reply (the next login is tried, the cache kept)
+        assert_eq!(
+            rolling(json!({"status": "ok"})),
+            Err(Err::Missing("percent".into()))
+        );
+        // an unreadable reset is no reset; a window that is null or not an object is absent
+        assert_eq!(
+            rolling(json!({"status": "ok", "percent": 12, "resetsAt": "soon"})).unwrap()[0]
+                ["resets"],
+            Value::Null
+        );
+        // a window that isn't an object is a changed reply, and an absent one (null) is just absent
+        let not_object = opencode_limits(
+            &json!({"usage": {"rolling": "x", "weekly": null, "monthly": {"status": "ok", "percent": 1}}}),
+        );
+        assert_eq!(not_object, Err(Err::Missing("percent".into())));
+        let one = opencode_limits(&json!({"usage": {"rolling": null, "weekly": null, "monthly": {"status": "ok", "percent": 1}}})).unwrap();
+        assert_eq!(one.len(), 1);
+        let all_null =
+            opencode_limits(&json!({"usage": {"rolling": null, "weekly": null, "monthly": null}}));
+        assert_eq!(all_null, Err(Err::Missing("usage windows".into())));
+        assert_eq!(
+            opencode_limits(&json!({"usage": []})),
+            Err(Err::Missing("usage".into()))
+        );
+    }
+
+    #[test]
+    fn fx_odd_output() {
+        // an empty wallet reads as used up; CRLF line ends and trailing spaces parse like plain ones
+        let empty = fx_limits("[credits] balance=0\n[credits] used=0\n").unwrap();
+        assert_eq!(
+            empty,
+            vec![json!({"name": "Credits", "used": 100, "resets": null, "value": "$0.00 left"})]
+        );
+        let crlf = fx_limits("[credits] balance=4.7\r\n[credits] used=0.3\r\n").unwrap();
+        assert_eq!(
+            crlf,
+            vec![json!({"name": "Credits", "used": 6.0, "resets": null, "value": "$4.70 left"})]
+        );
+        let spaced =
+            fx_limits("noise\n[credits] balance=4.7  \n[credits] used=0.3  \nfx: done\n").unwrap();
+        assert_eq!(spaced, crlf);
+        // both numbers on one line, or a number that isn't one, is a missing value — never 0
+        for out in [
+            "[credits] balance=1 used=2\n",
+            "[credits] balance=abc\n[credits] used=1\n",
+            "[credits] balance=\n[credits] used=\n",
+            "[CREDITS] balance=1\n[credits] used=1\n",
+        ] {
+            assert_eq!(
+                fx_limits(out),
+                Err(Err::Missing("balance".into())),
+                "{out:?}"
+            );
+        }
+        assert_eq!(
+            fx_limits("[credits] balance=1\n[credits] used=\n"),
+            Err(Err::Missing("used".into()))
+        );
+    }
+
+    #[test]
+    fn kiro_odd_usage_shapes() {
+        let now = utc(2026, 12, 9, 12, 0);
+        // the precise fields win when present; a null one falls back to the rounded one
+        let rounded = json!({"usageBreakdownList": [{"displayNamePlural": "Credits", "currentUsage": 1, "currentUsageWithPrecision": null, "usageLimit": 50, "usageLimitWithPrecision": null}]});
+        assert_eq!(
+            kiro_limits(&rounded, now).unwrap(),
+            vec![json!({"name": "Credits", "used": 2.0, "resets": null, "value": "1/50"})]
+        );
+        // a reset in epoch milliseconds or as a quoted timestamp is read like the float of epoch seconds
+        for reset in [
+            json!(1798761600.0),
+            json!(1798761600000i64),
+            json!("1798761600"),
+        ] {
+            let data = json!({"usageBreakdownList": [{"displayNamePlural": "Credits", "currentUsage": 1, "usageLimit": 50, "nextDateReset": reset}]});
+            assert_eq!(
+                kiro_limits(&data, now).unwrap()[0]["resets"],
+                json!(1798761600.0),
+                "{reset}"
+            );
+        }
+        // a list item that isn't an object, or carries quoted numbers, makes the non-empty list a
+        // changed reply — not "no plan", which would wipe the cache
+        for list in [
+            json!([null]),
+            json!([{"displayNamePlural": "Credits", "currentUsage": "1", "usageLimit": "50"}]),
+            json!(["x"]),
+        ] {
+            let bad = kiro_limits(&json!({"usageBreakdownList": list}), now);
+            assert_eq!(
+                bad,
+                Err(Err::Missing("usage numbers in usageBreakdownList".into())),
+                "{bad:?}"
+            );
+        }
+        // a trial that is ACTIVE but carries no numbers adds no trial bar; neither does an expired one
+        for trial in [
+            json!({"freeTrialStatus": "ACTIVE"}),
+            json!({"freeTrialStatus": "EXPIRED", "currentUsageWithPrecision": 1.0, "usageLimitWithPrecision": 500.0}),
+            Value::Null,
+        ] {
+            let data = json!({"usageBreakdownList": [{"displayNamePlural": "Credits", "currentUsage": 1, "usageLimit": 50, "freeTrialInfo": trial}]});
+            assert_eq!(kiro_limits(&data, now).unwrap().len(), 1, "{data}");
+        }
+        // a missing name reads "Credits"
+        let unnamed = kiro_limits(
+            &json!({"usageBreakdownList": [{"currentUsage": 1, "usageLimit": 50}]}),
+            now,
+        )
+        .unwrap();
+        assert_eq!(unnamed[0]["name"], json!("Credits"));
+    }
+
+    #[test]
+    fn nous_odd_account_shapes() {
+        let empty = vec![
+            json!({"name": "Credits", "used": 100, "resets": null, "value": "$0.00 left", "extra": true}),
+        ];
+        // no subscription at all is an account with nothing in it: a $0 credits bar, out of the panel's pick
+        for data in [
+            json!({"subscription": null}),
+            json!({"subscription": {}}),
+            json!({"subscription": {"plan": "Free", "monthly_credits": 0, "credits_remaining": 0}}),
+        ] {
+            assert_eq!(nous_limits(&data).unwrap(), empty, "{data}");
+        }
+        // more left than the plan holds (a bonus): nothing spent, never a negative bar
+        let bonus =
+            nous_limits(&json!({"subscription": {"monthly_credits": 20, "credits_remaining": 30}}))
+                .unwrap();
+        assert_eq!(bonus[0]["used"], json!(0.0));
+        assert_eq!(bonus[0]["value"], json!("$30.00 left"));
+        // a reset that isn't an ISO string fails the reply (the cached numbers stay)
+        let epoch_end = nous_limits(
+            &json!({"subscription": {"monthly_credits": 20, "credits_remaining": 5, "current_period_end": 1798000000}}),
+        );
+        assert!(epoch_end.is_err());
+        // window plans: a gauge without a name reads "Usage"; a zero reset time is an epoch-0 reset
+        let gauges = json!({"usage_window": {"gauges": [{"used_bp": 100}, {"id": "d", "used_bp": 2500, "resets_at_ms": 0}]}, "subscription": {}});
+        assert_eq!(
+            nous_limits(&gauges).unwrap(),
+            vec![
+                json!({"name": "Usage", "used": 1.0, "resets": null}),
+                json!({"name": "d", "used": 25.0, "resets": 0.0})
+            ]
+        );
+        // gauges present but with quoted numbers are a changed reply, not "no plan"
+        let quoted = nous_limits(
+            &json!({"usage_window": {"gauges": [{"id": "d", "used_bp": "2500"}]}, "subscription": {}}),
+        );
+        assert_eq!(quoted, Err(Err::Missing("gauges with used_bp".into())));
+    }
+
+    #[test]
+    fn out_of_range_percents_clamp_in_every_row() {
+        // a parser may pass a percent outside 0..100 through (150 from Mistral's pay-as-you-go, -50 from
+        // an Antigravity fraction over 1): the printed row and its cache update clamp it, for every provider
+        let now = 0.0;
+        for name in [
+            "Claude",
+            "Codex",
+            "Grok Build",
+            "Antigravity",
+            "OpenRouter",
+            "Mistral",
+            "OpenCode",
+            "fx",
+            "Kiro",
+            "Nous",
+        ] {
+            for (used, want) in [
+                (json!(150), json!(100.0)),
+                (json!(-5), json!(0.0)),
+                (json!(90.4), json!(90.4)),
+            ] {
+                let limits = vec![json!({"name": "X", "used": used, "resets": null})];
+                // a ticket count, so Codex's row is a live fetch and not its session-log fallback (which writes nothing)
+                let (provider, update) = row(
+                    name,
+                    "/d",
+                    &Ok((String::new(), limits, Some(1))),
+                    &Map::new(),
+                    now,
+                )
+                .unwrap();
+                assert_eq!(provider["limits"][0]["used"], want, "{name} {used}");
+                assert_eq!(
+                    update.unwrap()["limits"][0]["used"],
+                    want,
+                    "{name} {used} (cache)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn error_replies_keep_the_cached_numbers() {
+        // HTTP 429 / 401 / 403 and an HTML error page (the body isn't JSON) all end as an error row that
+        // shows the cached numbers and says why; nothing is written back to the cache
+        let mut cache = Map::new();
+        cache.insert(
+    "Claude:/h/.claude".to_string(),
+    json!({"account": "a@e", "fetched": 5, "limits": [{"name": "Session", "used": 42.0, "resets": null, "window": 18000}], "tickets": 0}),
+);
+        let html = Err::from(
+            serde_json::from_str::<Value>(
+                "<html><body><h1>503 Service Unavailable</h1></body></html>",
+            )
+            .unwrap_err(),
+        );
+        let errors = [
+            (
+                Err::Other("HTTP Error 429: Too Many Requests".into()),
+                "HTTP Error 429: Too Many Requests",
+            ),
+            (
+                Err::Other("HTTP Error 401: Unauthorized".into()),
+                "HTTP Error 401: Unauthorized",
+            ),
+            (
+                Err::Other("HTTP Error 403: Forbidden".into()),
+                "HTTP Error 403: Forbidden",
+            ),
+            (html, "unexpected value in the reply"),
+        ];
+        for (e, want) in errors {
+            let (provider, update) = row("Claude", "/h/.claude", &Err(e), &cache, 0.0).unwrap();
+            assert_eq!(
+                provider["limits"], cache["Claude:/h/.claude"]["limits"],
+                "{want}"
+            );
+            assert_eq!(provider["error"], want);
+            assert_eq!(provider["account"], "a@e");
+            assert!(
+                update.is_none(),
+                "{want}: an error row never writes the cache"
+            );
+        }
+    }
+
+    // ---- audit r3: mutated replies never panic (deterministic, so a failure reproduces) ----
+
+    /// Mutate a random node of `v` in place: retype it, delete it, empty it, or replace it. The
+    /// leaves are the values a reply might carry by mistake: null, a bool, 0, -1, 101.5, 1e308,
+    /// "", a quoted number, an ISO time.
+    fn fuzz_mutate(v: &mut Value, r: &mut dyn FnMut(u64) -> u64, depth: u32) {
+        if depth > 6 {
+            return;
+        }
+        let leaf = |r: &mut dyn FnMut(u64) -> u64| match r(10) {
+            0 => Value::Null,
+            1 => json!(true),
+            2 => json!(0),
+            3 => json!(-1),
+            4 => json!(101.5),
+            5 => json!(1e308),
+            6 => json!(""),
+            7 => json!("12"),
+            _ => json!("2026-12-11T00:00:00Z"),
+        };
+        match v {
+            Value::Object(o) => {
+                let keys: Vec<String> = o.keys().cloned().collect();
+                if keys.is_empty() {
+                    *v = leaf(&mut *r);
+                    return;
+                }
+                let k = keys[r(keys.len() as u64) as usize].clone();
+                match r(6) {
+                    0 => {
+                        o.remove(&k);
+                    }
+                    1 => {
+                        o.insert(k, leaf(&mut *r));
+                    }
+                    2 | 3 => {
+                        o.insert(
+                            k,
+                            if r(2) == 0 {
+                                json!({})
+                            } else {
+                                json!([leaf(&mut *r), leaf(&mut *r)])
+                            },
+                        );
+                    }
+                    _ => {
+                        if let Some(mut x) = o.remove(&k) {
+                            fuzz_mutate(&mut x, &mut *r, depth + 1);
+                            o.insert(k, x);
+                        }
+                    }
+                }
+            }
+            Value::Array(a) => {
+                if a.is_empty() {
+                    *v = leaf(&mut *r);
+                    return;
+                }
+                let i = r(a.len() as u64) as usize;
+                match r(4) {
+                    0 => {
+                        a.remove(i);
+                    }
+                    1 => a[i] = leaf(&mut *r),
+                    2 => a.push(json!({})),
+                    _ => {
+                        let mut x = a.remove(i);
+                        fuzz_mutate(&mut x, &mut *r, depth + 1);
+                        a.insert(i.min(a.len()), x);
+                    }
+                }
+            }
+            _ => *v = leaf(&mut *r),
+        }
+    }
+
+    /// A random char-boundary index of `t`.
+    fn fuzz_index(t: &str, r: &mut dyn FnMut(u64) -> u64) -> usize {
+        let mut i = r(t.len() as u64 + 1) as usize;
+        while !t.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    }
+
+    /// One fuzz target: change its fixture a few times, then parse.
+    type FuzzTarget<'a> = Box<dyn FnMut(&mut dyn FnMut(u64) -> u64) + 'a>;
+
+    #[test]
+    fn mutated_replies_never_panic() {
+        // Every parser, the Codex session-log reader, the T3 settings reader and the row layer, on
+        // replies with a few random changes each. A failure prints the target and the case number;
+        // the generator is seeded, so the same replies come up on every run: turn that reply into
+        // a fixture above and fix the parser.
+        const CASES: u64 = 1500;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let now = 1797000000.0;
+        #[allow(clippy::type_complexity)]
+        let mut targets: Vec<(&str, FuzzTarget)> = vec![
+            (
+                "claude_parse",
+                Box::new(|r: &mut dyn FnMut(u64) -> u64| {
+                    let mut v = json!({
+                        "five_hour": {"utilization": 12.0, "resets_at": "2026-12-11T17:00:00+00:00"},
+                        "seven_day": {"utilization": 40, "resets_at": "2026-12-14T19:00:00+00:00"},
+                        "seven_day_opus": null,
+                        "seven_day_sonnet": {"utilization": 2, "resets_at": null},
+                        "limits": [{"kind": "weekly_scoped", "group": "weekly", "percent": 19, "resets_at": "2026-12-14T18:59:59.653870+00:00",
+                                    "scope": {"model": {"display_name": "Fable"}, "surface": null}}],
+                        "cedar_ember": {"eligible": true, "next_grant_id": "g1", "grants": [
+                            {"id": "g1", "usable_now": true, "paused": false, "resets_left": 2, "ends_at": "2027-01-01T00:00:00Z"}]}
+                    });
+                    for _ in 0..3 {
+                        fuzz_mutate(&mut v, &mut *r, 0);
+                    }
+                    let _ = claude_parse(&v, now);
+                }),
+            ),
+            (
+                "codex_wham",
+                Box::new(|r: &mut dyn FnMut(u64) -> u64| {
+                    let mut v = json!({"rate_limit": {"primary_window": {"limit_window_seconds": 18000, "used_percent": 3, "reset_at": 1797000000},
+                                          "secondary_window": {"limit_window_seconds": 604800, "used_percent": 4, "reset_at": 1797300000}},
+                           "rate_limit_reset_credits": {"available_count": 2}});
+                    for _ in 0..3 {
+                        fuzz_mutate(&mut v, &mut *r, 0);
+                    }
+                    let _ = codex_wham(&v);
+                }),
+            ),
+            (
+                "grok_limits",
+                Box::new(|r: &mut dyn FnMut(u64) -> u64| {
+                    let mut v = json!({"config": {"creditUsagePercent": 40.0, "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2026-12-18T18:59:33.334+00:00"}}});
+                    for _ in 0..3 {
+                        fuzz_mutate(&mut v, &mut *r, 0);
+                    }
+                    let _ = grok_limits(&v["config"]);
+                }),
+            ),
+            (
+                "grok_active",
+                Box::new(|r: &mut dyn FnMut(u64) -> u64| {
+                    let mut v = json!({"a": {"expires_at": "2026-12-11T01:00:00Z", "key": "k", "email": "a@x"}, "b": {"expires_at": "2026-12-12T01:00:00Z", "key": "k2"}});
+                    for _ in 0..3 {
+                        fuzz_mutate(&mut v, &mut *r, 0);
+                    }
+                    let _ = grok_active(&v);
+                }),
+            ),
+            (
+                "cursor_limits",
+                Box::new(|r: &mut dyn FnMut(u64) -> u64| {
+                    let mut v = json!({"billingCycleStart": 1796497173000i64, "billingCycleEnd": 1797101973000i64, "planUsage": {"totalPercentUsed": 42.0, "autoPercentUsed": 41.5, "apiPercentUsed": 0.5}});
+                    for _ in 0..3 {
+                        fuzz_mutate(&mut v, &mut *r, 0);
+                    }
+                    let _ = cursor_limits(&v).map(|l| is_grok_week(&l));
+                }),
+            ),
+            (
+                "antigravity models + summary",
+                Box::new(|r: &mut dyn FnMut(u64) -> u64| {
+                    let mut m = json!({"gemini-3-flash": {"displayName": "Gemini 3 Flash", "quotaInfo": {"remainingFraction": 0.5758, "resetTime": "2026-12-16T19:57:51Z"}},
+                           "claude-opus": {"displayName": "Claude Opus", "quotaInfo": {"remainingFraction": 0.75, "resetTime": "2026-12-15T12:48:24Z"}},
+                           "tab_flash": {"quotaInfo": {"remainingFraction": 0}}});
+                    let mut s = json!({"groups": [{"displayName": "Gemini Models", "buckets": [{"bucketId": "g-weekly", "window": "weekly", "resetTime": "2026-12-16T19:57:51Z", "remainingFraction": 0.5}]},
+                                      {"displayName": "Claude and GPT models", "buckets": [{"bucketId": "3p-5h", "window": "5h", "resetTime": "2026-12-12T17:48:24Z", "disabled": true, "remainingFraction": 0}]}]});
+                    for _ in 0..3 {
+                        fuzz_mutate(&mut m, &mut *r, 0);
+                        fuzz_mutate(&mut s, &mut *r, 0);
+                    }
+                    let _ = antigravity_limits(&m, now)
+                        .and_then(|l| antigravity_summary(&s).map(|x| antigravity_merge(l, x)));
+                }),
+            ),
+            (
+                "antigravity_cli_limits",
+                Box::new(|r: &mut dyn FnMut(u64) -> u64| {
+                    let mut v = json!({"status": "SUCCESS", "command": {"data": {"groups": [
+            {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.5, "reset_time": "2026-12-16T19:57:51Z"}]},
+            {"name": "Claude & GPT Models", "buckets": [{"window": "5h", "remaining_fraction": 0.25, "reset_time": "2026-12-12T17:48:24Z"}]}]}}});
+                    for _ in 0..3 {
+                        fuzz_mutate(&mut v, &mut *r, 0);
+                    }
+                    let _ = antigravity_cli_limits(&v.to_string());
+                    // and the text itself, cut or re-punctuated
+                    let mut t = v.to_string();
+                    for _ in 0..3 {
+                        let i = fuzz_index(&t, &mut *r);
+                        match r(3) {
+                            0 => t.insert(i, '"'),
+                            1 => t.truncate(i),
+                            _ => t.insert(i, ' '),
+                        }
+                    }
+                    let _ = antigravity_cli_limits(&t);
+                }),
+            ),
+            (
+                "openrouter_limits",
+                Box::new(|r: &mut dyn FnMut(u64) -> u64| {
+                    let mut c = json!({"data": {"total_credits": 20, "total_usage": 4.9}});
+                    let mut k = json!({"data": {"limit": 20, "limit_reset": "monthly", "limit_remaining": 18.5}});
+                    for _ in 0..3 {
+                        fuzz_mutate(&mut c, &mut *r, 0);
+                        fuzz_mutate(&mut k, &mut *r, 0);
+                    }
+                    let _ = openrouter_limits(&c["data"], &k["data"], now);
+                }),
+            ),
+            (
+                "mistral_limits",
+                Box::new(|r: &mut dyn FnMut(u64) -> u64| {
+                    let mut v = json!({"vibe_budget": {"usage_percentage": 11.35, "initial_budget": 255.0, "currency": "EUR", "reset_at": "2027-01-01T00:00:00Z", "payg_enabled": false},
+                           "api_budget": {"usage_percentage": 0.07, "initial_budget": 25.5, "currency": "EUR", "reset_at": "2027-01-01T00:00:00Z", "payg_enabled": true}});
+                    for _ in 0..3 {
+                        fuzz_mutate(&mut v, &mut *r, 0);
+                    }
+                    let _ = mistral_limits(&v, now);
+                }),
+            ),
+            (
+                "opencode_limits",
+                Box::new(|r: &mut dyn FnMut(u64) -> u64| {
+                    let mut v = json!({"usage": {"rolling": {"status": "ok", "percent": 12, "resetsAt": "2026-12-11T17:00:00Z"},
+                                     "weekly": {"status": "ok", "percent": 40.5, "resetsAt": 1797300000000i64},
+                                     "monthly": {"status": "rate-limited", "percent": 100, "resetsAt": 1798761600}}});
+                    for _ in 0..3 {
+                        fuzz_mutate(&mut v, &mut *r, 0);
+                    }
+                    let _ = opencode_limits(&v);
+                }),
+            ),
+            (
+                "opencode_login",
+                Box::new(|r: &mut dyn FnMut(u64) -> u64| {
+                    let mut v = json!({"type": "oauth", "access": "t", "metadata": {"orgID": "o"}});
+                    for _ in 0..3 {
+                        fuzz_mutate(&mut v, &mut *r, 0);
+                    }
+                    let _ = opencode_login(&v);
+                }),
+            ),
+            (
+                "kiro_limits",
+                Box::new(|r: &mut dyn FnMut(u64) -> u64| {
+                    let mut v = json!({"usageBreakdownList": [{"displayNamePlural": "Credits", "currentUsage": 0, "currentUsageWithPrecision": 12.5, "usageLimit": 50, "usageLimitWithPrecision": 50.0, "nextDateReset": 1.7987616E+9,
+                                                   "freeTrialInfo": {"freeTrialStatus": "ACTIVE", "currentUsageWithPrecision": 1.0, "usageLimitWithPrecision": 500.0}}]});
+                    for _ in 0..3 {
+                        fuzz_mutate(&mut v, &mut *r, 0);
+                    }
+                    let _ = kiro_limits(&v, now);
+                }),
+            ),
+            (
+                "nous_limits",
+                Box::new(|r: &mut dyn FnMut(u64) -> u64| {
+                    let mut v = json!({"usage_window": {"gauges": [{"id": "day", "scope": "all", "label": "Daily", "used_bp": 2500, "resets_at_ms": 1798761600000i64}]},
+                           "subscription": {"monthly_credits": 20, "credits_remaining": 5, "current_period_end": "2027-01-01T00:00:00Z"}, "purchased_credits_remaining": 0});
+                    for _ in 0..3 {
+                        fuzz_mutate(&mut v, &mut *r, 0);
+                    }
+                    let _ = nous_limits(&v);
+                }),
+            ),
+            (
+                "fx_limits",
+                Box::new(|r: &mut dyn FnMut(u64) -> u64| {
+                    let mut t =
+                        "[credits] balance=4.717307997\n[credits] used=0.282692003\n".to_string();
+                    for _ in 0..4 {
+                        let i = fuzz_index(&t, &mut *r);
+                        match r(5) {
+                            0 => t.insert(i, '='),
+                            1 => t.insert(i, '\n'),
+                            2 => t.truncate(i),
+                            3 => t.insert(i, '*'),
+                            _ => {
+                                let e = i + t[i..].chars().next().map_or(0, char::len_utf8);
+                                t.replace_range(i..e, "é");
+                            }
+                        }
+                    }
+                    let _ = fx_limits(&t);
+                }),
+            ),
+            (
+                "codex_log_line",
+                Box::new(|r: &mut dyn FnMut(u64) -> u64| {
+                    let mut t = r#"{"timestamp":"2026-12-11T10:00:00Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"codex","limit_name":null,"primary":{"used_percent":5.0,"window_minutes":300,"resets_at":1797000000},"secondary":{"used_percent":12,"window_minutes":10080,"resets_at":1797300000},"credits":{"has_credits":false,"unlimited":false,"balance":"0"},"plan_type":"plus"}}}"#.to_string();
+                    for _ in 0..4 {
+                        let i = fuzz_index(&t, &mut *r);
+                        match r(4) {
+                            0 => t.insert(i, '"'),
+                            1 => t.truncate(i),
+                            2 => t.insert(i, '0'),
+                            _ => {
+                                let e = i + t[i..].chars().next().map_or(0, char::len_utf8);
+                                t.replace_range(i..e, "-");
+                            }
+                        }
+                    }
+                    let _ = codex_log_line(&t);
+                }),
+            ),
+            (
+                "t3_instances",
+                Box::new(|r: &mut dyn FnMut(u64) -> u64| {
+                    let mut v = json!({"providerInstances": {"a": {"driver": "codex", "config": {"homePath": "~/c", "shadowHomePath": "~/s"}}}});
+                    for _ in 0..3 {
+                        fuzz_mutate(&mut v, &mut *r, 0);
+                    }
+                    let _ = t3_instances(&v, "codex", &["homePath", "shadowHomePath"]);
+                }),
+            ),
+            (
+                "row + refill_passed",
+                Box::new(|r: &mut dyn FnMut(u64) -> u64| {
+                    let mut entry = json!({"account": "a@e", "id": "acc", "fetched": 1796990000.0, "tickets": 2,
+                               "limits": [{"name": "Weekly", "used": 40, "resets": 1797300000.0, "window": 604800, "value": "x", "extra": true}]});
+                    for _ in 0..3 {
+                        fuzz_mutate(&mut entry, &mut *r, 0);
+                    }
+                    let mut cache = Map::new();
+                    cache.insert("Codex:/fuzz".to_string(), entry.clone());
+                    cache.insert("fx:/fuzz".to_string(), entry.clone());
+                    note_cache_id(
+                        "Codex",
+                        "/fuzz",
+                        if r(2) == 0 {
+                            "acc".into()
+                        } else {
+                            String::new()
+                        },
+                    );
+                    let (name, d) = if r(3) == 0 {
+                        ("Codex", "/fuzz")
+                    } else {
+                        ("fx", "/fuzz")
+                    };
+                    let limits = entry["limits"].as_array().cloned().unwrap_or_default();
+                    let fetched: Fetch = match r(4) {
+                        0 => Ok(("a@e".to_string(), limits.clone(), None)),
+                        1 => Ok((String::new(), limits, Some(-3))),
+                        2 => Err(Err::Other("HTTP Error 429: Too Many Requests".into())),
+                        _ => Err(Err::NotFound),
+                    };
+                    if let Some((mut p, _)) = row(name, d, &fetched, &cache, now) {
+                        if let Some(l) = p.get_mut("limits") {
+                            refill_passed(l, now);
+                        }
+                    }
+                }),
+            ),
+            (
+                "time helpers",
+                Box::new(|r: &mut dyn FnMut(u64) -> u64| {
+                    let mut leaf = json!("2026-12-11T00:00:00Z");
+                    fuzz_mutate(&mut leaf, &mut *r, 6);
+                    let _ = reset_secs(Some(&leaf));
+                    let _ = ts(Some(&leaf));
+                    let _ = when(&leaf);
+                    let _ = to_i64(&leaf);
+                    let _ = num(&leaf);
+                    // times anywhere from 1970 to past the year 10000, and absurd ones
+                    let when = r(4) as f64 * 1e9 - 1e9 + r(1000) as f64;
+                    let period = match r(3) {
+                        0 => Some("day"),
+                        1 => Some("week"),
+                        _ => Some("month"),
+                    };
+                    let _ = next_reset(period, if r(4) == 0 { when * 1e12 } else { when });
+                    let _ = month_window(when, when + r(8) as f64 * 1e7 - 4e7);
+                    let _ = fmt_g(r(1_000_000) as f64 / 7.0 - 7e4);
+                    let _ = window_name(r(200_000) as i64 - 100_000);
+                }),
+            ),
+        ];
+        for (name, run) in targets.iter_mut() {
+            for case in 0..CASES {
+                let outcome =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut rnd)));
+                if outcome.is_err() {
+                    panic!("{name} panicked on case {case} of {CASES} (fixed seed)");
+                }
+            }
+        }
+    }
 }
