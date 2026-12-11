@@ -25,7 +25,7 @@ QtObject {
         eq(Names.lookup(names, "Claude", ""), "", "no account string -> empty")
         eq(Names.lookup(names, "Codex", "uni@x"), "", "other provider's key doesn't match")
         eq(Names.lookup(names, "Claude", "empty@x"), "", "blank name counts as unnamed")
-        // a hand-edited config with a non-string or padded name: not a name, or trimmed
+        // a hand-edited config with a non-string name counts as unnamed
         eq(Names.lookup({ "Claude|uni@x": 5, "Claude|nil@x": null }, "Claude", "uni@x"), "", "non-string name counts as unnamed")
         eq(Names.lookup({ "Claude|nil@x": null }, "Claude", "nil@x"), "", "null name counts as unnamed")
 

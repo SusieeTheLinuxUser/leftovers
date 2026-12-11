@@ -648,11 +648,12 @@ mod tests {
             (EXE_ASSET, SUMS_ASSET),
             ("leftovers-tray.exe", "SHA256SUMS")
         );
-        // a real download URL and the hop GitHub redirects it to (release-assets…, signed query)
+        // a public download URL, and a hop shaped like GitHub's release-assets redirect
+        // (signed-looking query, obviously fake values)
         assert!(allowed_download_host("https://github.com/SusieeTheLinuxUser/leftovers/releases/download/win-v0.1.0-alpha.3/leftovers-tray.exe"));
         let hop = redirect_target(
             "https://github.com/SusieeTheLinuxUser/leftovers/releases/download/win-v0.1.0-alpha.3/leftovers-tray.exe",
-            "https://release-assets.githubusercontent.com/github-production-release-asset/1437846868/9cce5866-d13d-49dd-ae6d-546aff0e5ee4?sp=r&sv=2018-11-09&sr=b&spr=https&sig=EgOfuM75lj4gzZBYUUa7jRseyHe50Rs%2F%2BEx4OutT%2Bsc%3D&jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJnaXRodWIuY29tIn0.Fn83gZYuopyJyXCh5FmtQ9OomLRaI0CRdUe7haBKTDM",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/abc?sig=FAKE&jwt=FAKE",
         )
         .unwrap();
         assert!(allowed_download_host(&hop), "{hop}");
