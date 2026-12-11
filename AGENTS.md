@@ -101,7 +101,8 @@ Handoff notes for coding agents. User-facing docs are in README.md.
 - `home()` is `HOME` on Linux/macOS; on Windows always the user profile (`env::home_dir`: `USERPROFILE`, never `HOME`, which MSYS2/Cygwin may set elsewhere, while the CLIs keep logins under the profile), so every path stays `~/.claude`, `~/.codex`, `~/.cache/leftovers.json` … under the user profile. `normpath()` turns `\` into `/` on Windows only, so mixed-slash dirs dedupe.
 - The release profile unwinds on panic (no `panic = "abort"`, on purpose): `report()` runs in the tray's own process, so `joined()` turns a fetch thread's panic into that account's error row (cached numbers kept) instead of the whole app dying; the Linux helper gets the same per-account behaviour.
 - `cmd_run` has a Windows twin: a reader thread plus `recv_timeout`, `CREATE_NO_WINDOW` (no console flash), and `taskkill /F /T` on timeout so a grandchild holding the pipe dies too. `exe()`/`is_exec()` add `.exe` and drop the exec-bit check there.
-- Not on Windows: Vibe's keyring (Credential Manager isn't read; `MISTRAL_API_KEY` or `~/.vibe/.env` work), the cache's 0600 mode (the profile dir is already private), and npm `.cmd` shims (`fx.cmd`) — `Command` only finds `.exe`, so fx shows "fx CLI not found".
+- Not on Windows: the cache's 0600 mode (the profile dir is already private), and npm `.cmd` shims (`fx.cmd`) — `Command` only finds `.exe`, so fx shows "fx CLI not found".
+- Windows reads Vibe's keyring from the Credential Manager (`ai.mistral.vibe` / `MISTRAL_API_KEY`, via `CredReadW`), after `MISTRAL_API_KEY` and `~/.vibe/.env`.
 
 ## Cache
 - `~/.cache/leftovers.json` (0600, written via temp file + rename; the temp file is removed on ANY write error, not just a failed rename) keeps the last good numbers per `Provider:dir`. When a fetch fails, the
