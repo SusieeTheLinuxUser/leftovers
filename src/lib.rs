@@ -2334,7 +2334,14 @@ fn row(
         Err(Err::NotFound) => None, // not installed / not an account dir: just don't show it
         Err(e) => {
             // Usage endpoints rate-limit (429); last good numbers still count down correctly.
-            let last = cache.get(&cache_key).and_then(Value::as_object).cloned();
+            let (id, _) = row_cache_id(&cache_key);
+            // Legacy entries have no id, and a failed fetch may have no identity to compare.
+            let last = cache.get(&cache_key).and_then(Value::as_object).filter(|entry| {
+                match (id.as_deref(), entry.get("id")) {
+                    (Some(current), Some(stored)) if !current.is_empty() => stored == current,
+                    _ => true,
+                }
+            }).cloned();
             provider.extend(last.unwrap_or_else(|| {
                 json!({"account": "", "limits": []}).as_object().cloned().unwrap_or_default()
             }));
@@ -3716,7 +3723,46 @@ mod tests {
     }
 
     #[test]
+    fn codex_error_row_checks_cached_identity() {
+        let _guard = CACHE_ID_TEST.lock().unwrap();
+        let error = "HTTP Error 429: Too Many Requests";
+        let limits = json!([{"name": "Weekly", "used": 97, "resets": null}]);
+        for (current, stored, reuse) in [
+            ("acc-2", Some("acc-1"), false),
+            ("acc-2", Some("acc-2"), true),
+            ("acc-2", None, true),
+            ("", Some("acc-1"), true),
+        ] {
+            cache_ids().lock().unwrap().clear();
+            note_cache_id("Codex", "swap", current.into());
+            let mut entry = json!({"account": "old@x", "limits": limits, "tickets": 2});
+            if let Some(id) = stored {
+                entry["id"] = json!(id);
+            }
+            let mut cache = Map::new();
+            cache.insert("Codex:swap".into(), entry);
+            let (provider, update) = row("Codex", "swap", &Err(Err::Other(error.into())), &cache, 0.0).unwrap();
+            assert_eq!(provider["error"], error);
+            assert!(provider.get("id").is_none());
+            assert!(update.is_none());
+            if reuse {
+                assert!(provider["account"] == "old@x");
+                assert_eq!(provider["limits"], limits);
+                assert_eq!(provider["tickets"], 2);
+            } else {
+                assert!(provider["account"] == "");
+                assert_eq!(provider["limits"], json!([]));
+                assert!(provider.get("tickets").is_none());
+            }
+        }
+        cache_ids().lock().unwrap().clear();
+    }
+
+    static CACHE_ID_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
     fn codex_cache_identity_survives_malformed_id_token() {
+        let _guard = CACHE_ID_TEST.lock().unwrap();
         // A malformed id_token blanks the email label, but tokens.account_id still identifies the
         // account: the stale fallback row shows the same account's cached live limits, and the
         // cache identity is never printed in the provider row.
