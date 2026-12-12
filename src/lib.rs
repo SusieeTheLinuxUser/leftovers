@@ -872,7 +872,7 @@ fn grok_proxy(d: &str) -> Fetch {
     // One entry per login; the most recently refreshed one is the account grok is using.
     let file = read_json(&format!("{d}/auth.json"))?;
     let Some(auth) = grok_active(&file)? else { return other("max() arg is an empty sequence") };
-    let Some(expires) = ts(Some(&auth["expires_at"]))? else {
+    let Some(expires) = when(&auth["expires_at"]) else {
         return other("'<' not supported between instances of 'NoneType' and 'float'");
     };
     fresh(expires, "grok")?;
@@ -3210,6 +3210,21 @@ mod tests {
         assert_eq!(when(&json!(1798000000)), Some(1798000000.0));
         assert_eq!(when(&json!(null)), None);
         assert_eq!(when(&json!("garbage")), None);
+    }
+
+    #[test]
+    fn grok_proxy_accepts_numeric_and_iso_expiries() {
+        let d = tmp("grok-expiry");
+        let p = d.to_str().unwrap();
+        // No key: a fresh login stops at key validation before any network request.
+        for expiry in [json!(253402300799_i64), json!("9999-12-31T23:59:59Z")] {
+            let file = json!({"old": {"expires_at": "2000-01-01T00:00:00Z"}, "new": {"expires_at": expiry}});
+            fs::write(d.join("auth.json"), file.to_string()).unwrap();
+            assert_eq!(grok_proxy(p), Err(Err::Missing("key".into())));
+        }
+        fs::write(d.join("auth.json"), r#"{"bad":{"expires_at":"garbage"}}"#).unwrap();
+        assert_eq!(grok_proxy(p), Err(Err::Other("'<' not supported between instances of 'NoneType' and 'float'".into())));
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
