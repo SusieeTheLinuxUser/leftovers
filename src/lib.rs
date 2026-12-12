@@ -763,7 +763,7 @@ fn codex_wham(data: &Value) -> Result<(Vec<Value>, i64), Err> {
         let mut l = json!({
             "name": window_name(minutes),
             "used": key(w, "used_percent")?,
-            "resets": w.get("reset_at").unwrap_or(&Value::Null),
+            "resets": json!(reset_secs(w.get("reset_at"))),
         });
         l["window"] = json!(secs as i64); // the window length itself, for the pace marker
         limits.push(l);
@@ -872,7 +872,7 @@ fn grok_proxy(d: &str) -> Fetch {
     // One entry per login; the most recently refreshed one is the account grok is using.
     let file = read_json(&format!("{d}/auth.json"))?;
     let Some(auth) = grok_active(&file)? else { return other("max() arg is an empty sequence") };
-    let Some(expires) = ts(Some(&auth["expires_at"]))? else {
+    let Some(expires) = when(&auth["expires_at"]) else {
         return other("'<' not supported between instances of 'NoneType' and 'float'");
     };
     fresh(expires, "grok")?;
@@ -1354,7 +1354,7 @@ fn openrouter_limits(credits: &Value, info: &Value, now: f64) -> Result<Vec<Valu
         let resets = next_reset(period, now);
         // no `window`: this is a spend cap on prepaid credits (pay-as-you-go money), not a plan
         // allowance, so no pace marker — same as the "Credits" bar above
-        out.push(money_bar(&name, limit, used, format!("${used:.2}/${}", fmt_g(limit)), resets));
+        out.push(money_bar(&name, limit, used, format!("${:.2}/${}", used.min(limit).max(0.0), fmt_g(limit)), resets));
     }
     Ok(out)
 }
@@ -1754,7 +1754,7 @@ fn fx_limits(out: &str) -> Result<Vec<Value>, Err> {
         }
         return Err(if balance.is_none() { Err::Missing("balance".into()) } else { Err::Missing("used".into()) });
     };
-    Ok(vec![money_bar("Credits", balance + used, used, format!("${balance:.2} left"), None)])
+    Ok(vec![money_bar("Credits", balance + used, used, format!("${:.2} left", balance.max(0.0)), None)])
 }
 
 // ---------- Kiro ----------
@@ -1810,7 +1810,7 @@ fn kiro_limits(data: &Value, now: f64) -> Result<Vec<Value>, Err> {
         let (Some(used), Some(limit)) = (used, limit) else { continue };
         let name = item.get("displayNamePlural").and_then(Value::as_str).unwrap_or("Credits");
         let resets = reset_secs(item.get("nextDateReset"));
-        let mut bar = money_bar(name, limit, used, format!("{}/{}", fmt_g(used), fmt_g(limit)), resets);
+        let mut bar = money_bar(name, limit, used, format!("{}/{}", fmt_g(used.min(limit).max(0.0)), fmt_g(limit)), resets);
         // the plan's credits reset at 00:00 UTC on the 1st (a calendar month, like Mistral's
         // budgets): report the window so the bar gets a pace marker
         if let Some(w) = resets.and_then(|r| month_window(r, now)) {
@@ -1821,7 +1821,7 @@ fn kiro_limits(data: &Value, now: f64) -> Result<Vec<Value>, Err> {
             let t_used = ft.get("currentUsageWithPrecision").and_then(Value::as_f64).or_else(|| ft.get("currentUsage").and_then(Value::as_f64));
             let t_limit = ft.get("usageLimitWithPrecision").and_then(Value::as_f64).or_else(|| ft.get("usageLimit").and_then(Value::as_f64));
             if let (Some(tu), Some(tl)) = (t_used, t_limit) {
-                limits.push(money_bar("Trial credits", tl, tu, format!("{}/{}", fmt_g(tu), fmt_g(tl)), None)); // expiry isn't a reset: Bar would show an expired trial as refilled
+                limits.push(money_bar("Trial credits", tl, tu, format!("{}/{}", fmt_g(tu.min(tl).max(0.0)), fmt_g(tl)), None)); // expiry isn't a reset: Bar would show an expired trial as refilled
             }
         }
     }
@@ -2334,7 +2334,14 @@ fn row(
         Err(Err::NotFound) => None, // not installed / not an account dir: just don't show it
         Err(e) => {
             // Usage endpoints rate-limit (429); last good numbers still count down correctly.
-            let last = cache.get(&cache_key).and_then(Value::as_object).cloned();
+            let (id, _) = row_cache_id(&cache_key);
+            // Legacy entries have no id, and a failed fetch may have no identity to compare.
+            let last = cache.get(&cache_key).and_then(Value::as_object).filter(|entry| {
+                match (id.as_deref(), entry.get("id")) {
+                    (Some(current), Some(stored)) if !current.is_empty() => stored == current,
+                    _ => true,
+                }
+            }).cloned();
             provider.extend(last.unwrap_or_else(|| {
                 json!({"account": "", "limits": []}).as_object().cloned().unwrap_or_default()
             }));
@@ -2599,6 +2606,30 @@ mod tests {
     }
 
     #[test]
+    fn money_label_openrouter() {
+        let credits = json!({"total_credits": 20, "total_usage": 4.9});
+        for (remaining, expected) in [(0.0, "$20.00/$20"), (21.5, "$0.00/$20"), (-5.0, "$20.00/$20")] {
+            let info = json!({"limit": 20, "limit_remaining": remaining, "limit_reset": "weekly"});
+            assert_eq!(openrouter_limits(&credits, &info, 0.0).unwrap()[1]["value"], expected);
+        }
+    }
+
+    #[test]
+    fn money_label_kiro() {
+        let data = json!({"usageBreakdownList": [{"currentUsage": 25, "usageLimit": 20,
+            "freeTrialInfo": {"freeTrialStatus": "ACTIVE", "currentUsage": -1, "usageLimit": 5}}]});
+        let bars = kiro_limits(&data, 0.0).unwrap();
+        assert_eq!(bars[0]["value"], "20/20");
+        assert_eq!(bars[1]["value"], "0/5");
+    }
+
+    #[test]
+    fn money_label_fx() {
+        let bars = fx_limits("[credits] balance=-0.5\n[credits] used=2\n").unwrap();
+        assert_eq!(bars[0]["value"], "$0.00 left");
+    }
+
+    #[test]
     fn openrouter() {
         let now = utc(2026, 11, 6, 18, 30);
         let credits = json!({"total_credits": 20, "total_usage": 4.9});
@@ -2826,7 +2857,7 @@ mod tests {
         });
         assert_eq!(
             codex_wham(&data).unwrap(),
-            (vec![json!({"name": "Monthly", "used": 12.5, "resets": 1794000000, "window": 2592000})], 2)
+            (vec![json!({"name": "Monthly", "used": 12.5, "resets": 1794000000.0, "window": 2592000})], 2)
         );
         // Plus-style: 5 h and 7 d windows, no credits block
         let data = json!({"rate_limit": {
@@ -2835,7 +2866,7 @@ mod tests {
         }});
         let (limits, tickets) = codex_wham(&data).unwrap();
         assert_eq!(tickets, 0);
-        assert_eq!(limits[0], json!({"name": "Session", "used": 3, "resets": 10, "window": 18000}));
+        assert_eq!(limits[0], json!({"name": "Session", "used": 3, "resets": 10.0, "window": 18000}));
         assert_eq!(limits[1], json!({"name": "Weekly", "used": 4, "resets": null, "window": 604800}));
         assert_eq!(codex_wham(&json!({})), Err(Err::Missing("rate_limit".into())));
         assert_eq!(window_name(120), "2h");
@@ -2969,6 +3000,23 @@ mod tests {
                 json!({"name": "Weekly Fable Chat", "used": 8, "resets": null, "extra": true}),
             ]
         );
+    }
+
+    #[test]
+    fn codex_wham_normalizes_reset_at() {
+        let reset = |at: Value| {
+            let data = json!({"rate_limit": {"primary_window": {
+                "limit_window_seconds": 18000, "used_percent": 12.5, "reset_at": at
+            }}});
+            codex_wham(&data).unwrap().0[0]["resets"].clone()
+        };
+        assert_eq!(
+            [reset(json!(1794000000000i64)), reset(json!("1794000000000"))],
+            [json!(1794000000.0), json!(1794000000.0)]
+        );
+        assert_eq!(reset(json!("2026-12-10T00:00:00Z")), json!(1796860800.0));
+        assert_eq!(reset(json!(1794000000)), json!(1794000000.0));
+        assert_eq!(reset(Value::Null), Value::Null);
     }
 
     #[test]
@@ -3203,6 +3251,21 @@ mod tests {
         assert_eq!(when(&json!(1798000000)), Some(1798000000.0));
         assert_eq!(when(&json!(null)), None);
         assert_eq!(when(&json!("garbage")), None);
+    }
+
+    #[test]
+    fn grok_proxy_accepts_numeric_and_iso_expiries() {
+        let d = tmp("grok-expiry");
+        let p = d.to_str().unwrap();
+        // No key: a fresh login stops at key validation before any network request.
+        for expiry in [json!(253402300799_i64), json!("9999-12-31T23:59:59Z")] {
+            let file = json!({"old": {"expires_at": "2000-01-01T00:00:00Z"}, "new": {"expires_at": expiry}});
+            fs::write(d.join("auth.json"), file.to_string()).unwrap();
+            assert_eq!(grok_proxy(p), Err(Err::Missing("key".into())));
+        }
+        fs::write(d.join("auth.json"), r#"{"bad":{"expires_at":"garbage"}}"#).unwrap();
+        assert_eq!(grok_proxy(p), Err(Err::Other("'<' not supported between instances of 'NoneType' and 'float'".into())));
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
@@ -3716,7 +3779,46 @@ mod tests {
     }
 
     #[test]
+    fn codex_error_row_checks_cached_identity() {
+        let _guard = CACHE_ID_TEST.lock().unwrap();
+        let error = "HTTP Error 429: Too Many Requests";
+        let limits = json!([{"name": "Weekly", "used": 97, "resets": null}]);
+        for (current, stored, reuse) in [
+            ("acc-2", Some("acc-1"), false),
+            ("acc-2", Some("acc-2"), true),
+            ("acc-2", None, true),
+            ("", Some("acc-1"), true),
+        ] {
+            cache_ids().lock().unwrap().clear();
+            note_cache_id("Codex", "swap", current.into());
+            let mut entry = json!({"account": "old@x", "limits": limits, "tickets": 2});
+            if let Some(id) = stored {
+                entry["id"] = json!(id);
+            }
+            let mut cache = Map::new();
+            cache.insert("Codex:swap".into(), entry);
+            let (provider, update) = row("Codex", "swap", &Err(Err::Other(error.into())), &cache, 0.0).unwrap();
+            assert_eq!(provider["error"], error);
+            assert!(provider.get("id").is_none());
+            assert!(update.is_none());
+            if reuse {
+                assert!(provider["account"] == "old@x");
+                assert_eq!(provider["limits"], limits);
+                assert_eq!(provider["tickets"], 2);
+            } else {
+                assert!(provider["account"] == "");
+                assert_eq!(provider["limits"], json!([]));
+                assert!(provider.get("tickets").is_none());
+            }
+        }
+        cache_ids().lock().unwrap().clear();
+    }
+
+    static CACHE_ID_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
     fn codex_cache_identity_survives_malformed_id_token() {
+        let _guard = CACHE_ID_TEST.lock().unwrap();
         // A malformed id_token blanks the email label, but tokens.account_id still identifies the
         // account: the stale fallback row shows the same account's cached live limits, and the
         // cache identity is never printed in the provider row.
