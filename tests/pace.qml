@@ -48,6 +48,10 @@ QtObject {
         eq(Pace.state(50, null, 100, 1000), null, "no reset: no state")
         eq(Pace.marker(1100, 0, 1000), null, "zero window: no marker")
         eq(Pace.state(50, 1100, 0, 1000), null, "zero window: no state")
+        eq(Pace.marker(1100, -100, 1000), null, "negative window: no marker")
+        eq(Pace.state(50, 1100, -100, 1000), null, "negative window: no state")
+        // the window's last second: the marker has almost reached the left edge
+        eq(Pace.marker(1101, 100, 1100) < 0.02, true, "last second of the window: marker near the left edge")
         eq(Pace.state(null, 1100, 100, 1000), null, "null used: no state (the marker itself still draws)")
         eq(Pace.marker(1100, 100, 1000), 1 - Pace.elapsed(1100, 100, 1000), "marker is on the fill's scale: marker = 1 - elapsed")
         // a custom margin widens the "on pace" band

@@ -178,6 +178,23 @@ QtObject {
         const nullReset = R([p("OpenCode", [l("Weekly", null, now - 10)])], { "OpenCode|OpenCode@x|Weekly": 97 })
         eq(nullReset.notify, [], "null used past its reset does not notify either")
         eq(nullReset.lastUsed["OpenCode|OpenCode@x|Weekly"], 97, "null used past its reset keeps the stored reading")
+        // "refilled" is a drop from at least 95 to at most 50: both edges count, one past either doesn't
+        eq(R([p("Codex", [l("Weekly", 50, null)])], { [key]: 95 }).notify, [{ provider: "Codex", name: "Weekly" }], "95 -> 50 refills (both edges count)")
+        eq(R([p("Codex", [l("Weekly", 51, null)])], { [key]: 95 }).notify, [], "95 -> 51 is not a refill yet")
+        eq(R([p("Codex", [l("Weekly", 50, null)])], { [key]: 94 }).notify, [], "94 was never used up: no refill")
+        eq(R([p("Codex", [l("Weekly", 50, null)])], { [key]: 95 }).lastUsed[key], 50, "the edge reading is stored")
+        // a fresh reading whose reset has already passed (the helper prints it as 0 used) is a refill too
+        const passedR = R([p("Codex", [l("Weekly", 97, now - 5)])], { [key]: 97 })
+        eq(passedR.notify, [{ provider: "Codex", name: "Weekly" }], "fresh row past its reset refills")
+        eq(passedR.lastUsed[key], 0, "a passed reset stores 0 on a fresh row")
+        // a row that drops out of one fetch and comes back refilled still notifies (its key was kept)
+        const backR = R([p("Other", [l("Weekly", 10, null)])], R([p("Codex", [l("Weekly", 97, null)])], { [key]: 97 }).lastUsed)
+        eq(backR.lastUsed[key], 97, "kept across a fetch without the provider")
+        eq(R([p("Codex", [l("Weekly", 20, null)])], backR.lastUsed).notify, [{ provider: "Codex", name: "Weekly" }], "and counts when it comes back")
+        // the duration label at whole units and at zero
+        eq(BestPick.fmt(86400), "1d 0h", "fmt whole day")
+        eq(BestPick.fmt(3600), "1h 0m", "fmt whole hour")
+        eq(BestPick.fmt(0), "1m", "fmt zero")
 
         Qt.quit()
     }
