@@ -763,7 +763,7 @@ fn codex_wham(data: &Value) -> Result<(Vec<Value>, i64), Err> {
         let mut l = json!({
             "name": window_name(minutes),
             "used": key(w, "used_percent")?,
-            "resets": w.get("reset_at").unwrap_or(&Value::Null),
+            "resets": json!(reset_secs(w.get("reset_at"))),
         });
         l["window"] = json!(secs as i64); // the window length itself, for the pace marker
         limits.push(l);
@@ -2833,7 +2833,7 @@ mod tests {
         });
         assert_eq!(
             codex_wham(&data).unwrap(),
-            (vec![json!({"name": "Monthly", "used": 12.5, "resets": 1794000000, "window": 2592000})], 2)
+            (vec![json!({"name": "Monthly", "used": 12.5, "resets": 1794000000.0, "window": 2592000})], 2)
         );
         // Plus-style: 5 h and 7 d windows, no credits block
         let data = json!({"rate_limit": {
@@ -2842,7 +2842,7 @@ mod tests {
         }});
         let (limits, tickets) = codex_wham(&data).unwrap();
         assert_eq!(tickets, 0);
-        assert_eq!(limits[0], json!({"name": "Session", "used": 3, "resets": 10, "window": 18000}));
+        assert_eq!(limits[0], json!({"name": "Session", "used": 3, "resets": 10.0, "window": 18000}));
         assert_eq!(limits[1], json!({"name": "Weekly", "used": 4, "resets": null, "window": 604800}));
         assert_eq!(codex_wham(&json!({})), Err(Err::Missing("rate_limit".into())));
         assert_eq!(window_name(120), "2h");
@@ -2976,6 +2976,23 @@ mod tests {
                 json!({"name": "Weekly Fable Chat", "used": 8, "resets": null, "extra": true}),
             ]
         );
+    }
+
+    #[test]
+    fn codex_wham_normalizes_reset_at() {
+        let reset = |at: Value| {
+            let data = json!({"rate_limit": {"primary_window": {
+                "limit_window_seconds": 18000, "used_percent": 12.5, "reset_at": at
+            }}});
+            codex_wham(&data).unwrap().0[0]["resets"].clone()
+        };
+        assert_eq!(
+            [reset(json!(1794000000000i64)), reset(json!("1794000000000"))],
+            [json!(1794000000.0), json!(1794000000.0)]
+        );
+        assert_eq!(reset(json!("2026-12-10T00:00:00Z")), json!(1796860800.0));
+        assert_eq!(reset(json!(1794000000)), json!(1794000000.0));
+        assert_eq!(reset(Value::Null), Value::Null);
     }
 
     #[test]
