@@ -1354,7 +1354,7 @@ fn openrouter_limits(credits: &Value, info: &Value, now: f64) -> Result<Vec<Valu
         let resets = next_reset(period, now);
         // no `window`: this is a spend cap on prepaid credits (pay-as-you-go money), not a plan
         // allowance, so no pace marker — same as the "Credits" bar above
-        out.push(money_bar(&name, limit, used, format!("${used:.2}/${}", fmt_g(limit)), resets));
+        out.push(money_bar(&name, limit, used, format!("${:.2}/${}", used.min(limit).max(0.0), fmt_g(limit)), resets));
     }
     Ok(out)
 }
@@ -1754,7 +1754,7 @@ fn fx_limits(out: &str) -> Result<Vec<Value>, Err> {
         }
         return Err(if balance.is_none() { Err::Missing("balance".into()) } else { Err::Missing("used".into()) });
     };
-    Ok(vec![money_bar("Credits", balance + used, used, format!("${balance:.2} left"), None)])
+    Ok(vec![money_bar("Credits", balance + used, used, format!("${:.2} left", balance.max(0.0)), None)])
 }
 
 // ---------- Kiro ----------
@@ -1810,7 +1810,7 @@ fn kiro_limits(data: &Value, now: f64) -> Result<Vec<Value>, Err> {
         let (Some(used), Some(limit)) = (used, limit) else { continue };
         let name = item.get("displayNamePlural").and_then(Value::as_str).unwrap_or("Credits");
         let resets = reset_secs(item.get("nextDateReset"));
-        let mut bar = money_bar(name, limit, used, format!("{}/{}", fmt_g(used), fmt_g(limit)), resets);
+        let mut bar = money_bar(name, limit, used, format!("{}/{}", fmt_g(used.min(limit).max(0.0)), fmt_g(limit)), resets);
         // the plan's credits reset at 00:00 UTC on the 1st (a calendar month, like Mistral's
         // budgets): report the window so the bar gets a pace marker
         if let Some(w) = resets.and_then(|r| month_window(r, now)) {
@@ -1821,7 +1821,7 @@ fn kiro_limits(data: &Value, now: f64) -> Result<Vec<Value>, Err> {
             let t_used = ft.get("currentUsageWithPrecision").and_then(Value::as_f64).or_else(|| ft.get("currentUsage").and_then(Value::as_f64));
             let t_limit = ft.get("usageLimitWithPrecision").and_then(Value::as_f64).or_else(|| ft.get("usageLimit").and_then(Value::as_f64));
             if let (Some(tu), Some(tl)) = (t_used, t_limit) {
-                limits.push(money_bar("Trial credits", tl, tu, format!("{}/{}", fmt_g(tu), fmt_g(tl)), None)); // expiry isn't a reset: Bar would show an expired trial as refilled
+                limits.push(money_bar("Trial credits", tl, tu, format!("{}/{}", fmt_g(tu.min(tl).max(0.0)), fmt_g(tl)), None)); // expiry isn't a reset: Bar would show an expired trial as refilled
             }
         }
     }
@@ -2603,6 +2603,30 @@ mod tests {
         // Antigravity's model-level bars (fetchAvailableModels) have a rolling reset, not a fixed window
         let models = json!({"gemini-3-flash": {"displayName": "Gemini", "quotaInfo": {"remainingFraction": 0.5, "resetTime": "2026-12-09T19:57:51Z"}}});
         no_window(antigravity_limits(&models, 0.0).unwrap(), "antigravity models");
+    }
+
+    #[test]
+    fn money_label_openrouter() {
+        let credits = json!({"total_credits": 20, "total_usage": 4.9});
+        for (remaining, expected) in [(0.0, "$20.00/$20"), (21.5, "$0.00/$20"), (-5.0, "$20.00/$20")] {
+            let info = json!({"limit": 20, "limit_remaining": remaining, "limit_reset": "weekly"});
+            assert_eq!(openrouter_limits(&credits, &info, 0.0).unwrap()[1]["value"], expected);
+        }
+    }
+
+    #[test]
+    fn money_label_kiro() {
+        let data = json!({"usageBreakdownList": [{"currentUsage": 25, "usageLimit": 20,
+            "freeTrialInfo": {"freeTrialStatus": "ACTIVE", "currentUsage": -1, "usageLimit": 5}}]});
+        let bars = kiro_limits(&data, 0.0).unwrap();
+        assert_eq!(bars[0]["value"], "20/20");
+        assert_eq!(bars[1]["value"], "0/5");
+    }
+
+    #[test]
+    fn money_label_fx() {
+        let bars = fx_limits("[credits] balance=-0.5\n[credits] used=2\n").unwrap();
+        assert_eq!(bars[0]["value"], "$0.00 left");
     }
 
     #[test]
