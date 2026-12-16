@@ -70,14 +70,15 @@ function fmt(secs) {
 // The panel's flat row list: every limit of every provider, with provider/account attached. A reset
 // that already passed counts as unused, like the helper's refill_passed — but only for a numeric
 // `used`; a nonnumeric one (no measurement, e.g. an unknown budget) stays null so lowest() skips it
-// instead of reading 100 - null as 100%. The provider's `stale` flag (the session-log fallback) is
-// carried onto the row so lowest() can skip it too.
+// instead of reading 100 - null as 100%. Its `value` ("€28.95/€255") goes too: that was last period's
+// spend. The provider's `stale` flag (the session-log fallback) is carried onto the row so lowest()
+// can skip it too.
 function allLimits(providers, nowMs) {
     const out = []
     for (const p of providers)
         for (const l of p.limits)
             out.push(Object.assign({ provider: p.name, account: p.account, stale: !!p.stale }, l,
-                l.resets && l.resets * 1000 <= nowMs && typeof l.used === "number" ? { used: 0 } : {}))
+                l.resets && l.resets * 1000 <= nowMs && typeof l.used === "number" ? { used: 0, value: undefined } : {}))
     return out
 }
 
@@ -125,4 +126,23 @@ function refills(providers, lastUsed, nowSecs) {
         }
     }
     return { notify: notify, lastUsed: out }
+}
+
+// The line under an account whose fetch failed: the error, and how old the cached numbers are (the
+// helper's `fetched`; a cache entry from before it existed has none).
+function cachedNote(p, nowSecs) {
+    if (!p.limits.length) return p.error
+    return `last known numbers${p.fetched ? `, ${fmt(Math.max(0, nowSecs - p.fetched))} old` : ""} · ${p.error}`
+}
+
+// Whether the next refresh is due. By the wall clock: a QML Timer stops while the PC sleeps, which
+// left the numbers from before the sleep on screen for up to a whole interval after waking.
+function refreshDue(nowMs, lastMs, everyMs) {
+    return nowMs - lastMs >= everyMs || nowMs < lastMs
+}
+
+// No network: no provider answered this refresh and at least one couldn't even connect. main.qml then
+// tries again after a minute (Wi-Fi is often not back yet right after waking or logging in).
+function offline(providers) {
+    return providers.every(p => p.error || p.stale) && providers.some(p => p.error === "couldn't connect")
 }

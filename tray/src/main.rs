@@ -267,8 +267,13 @@ fn refresher(tx: Sender<Msg>, wake: Receiver<()>, ctx: egui::Context) {
                 std::panic::catch_unwind(|| leftovers::report(&skip)).ok()
             }
         };
+        let mut offline = false;
         let msg = match data {
-            Some(v) => Msg::Data(v["providers"].as_array().cloned().unwrap_or_default()),
+            Some(v) => {
+                let rows = v["providers"].as_array().cloned().unwrap_or_default();
+                offline = logic::offline(&rows);
+                Msg::Data(rows)
+            }
             None => Msg::Failed,
         };
         if tx.send(msg).is_err() {
@@ -295,7 +300,8 @@ fn refresher(tx: Sender<Msg>, wake: Receiver<()>, ctx: egui::Context) {
         if requested {
             continue; // a wake arrived during the fetch: reload the config and fetch again now
         }
-        let period = Duration::from_secs(cfg.refresh_minutes * 60);
+        // offline, nothing reaches a provider: look again soon instead of waiting out the interval
+        let period = Duration::from_secs(if offline { 60 } else { cfg.refresh_minutes * 60 });
         // Whether Instant counts time spent asleep depends on the OS; the wall clock does, so a
         // refresh that came due during a sleep runs at the next 30 s check after resuming.
         let (deadline, wall_deadline) = (Instant::now() + period, SystemTime::now() + period);
@@ -700,13 +706,8 @@ fn panel(
                 ui.add(egui::Label::new(RichText::new(who).weak()).truncate());
             });
             let limits = p["limits"].as_array().map_or(&[][..], Vec::as_slice);
-            if let Some(err) = p["error"].as_str().filter(|e| !e.is_empty()) {
-                let pre = if limits.is_empty() {
-                    ""
-                } else {
-                    "last known numbers · "
-                };
-                ui.label(RichText::new(format!("{pre}{err}")).small().weak());
+            if p["error"].as_str().is_some_and(|e| !e.is_empty()) {
+                ui.label(RichText::new(logic::cached_note(p, now)).small().weak());
             }
             if p["stale"].as_bool().unwrap_or(false) {
                 // the session-log fallback: numbers from the last CLI run, not this refresh

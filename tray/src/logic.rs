@@ -211,6 +211,27 @@ pub fn fmt_dur(secs: f64) -> String {
     }
 }
 
+/// The line under an account whose fetch failed: the error, and how old the cached numbers are
+/// (the helper's `fetched`; a cache entry from before it existed has none).
+pub fn cached_note(p: &Value, now: f64) -> String {
+    let error = field_str(p, "error");
+    if p["limits"].as_array().is_none_or(Vec::is_empty) {
+        return error;
+    }
+    let age = match p["fetched"].as_f64().filter(|f| *f != 0.0) {
+        Some(f) => format!(", {} old", fmt_dur((now - f).max(0.0))),
+        None => String::new(),
+    };
+    format!("last known numbers{age} · {error}")
+}
+
+/// No network: no provider answered this refresh and at least one couldn't even connect. The
+/// refresher then tries again after a minute (Wi-Fi is often not back yet right after waking).
+pub fn offline(providers: &[Value]) -> bool {
+    providers.iter().all(|p| truthy_field(p, "error") || truthy_field(p, "stale"))
+        && providers.iter().any(|p| p["error"] == "couldn't connect")
+}
+
 // --- names.js (read-only: the tray reads names from a config file) ----------
 
 /// The name for an account, or "" when it has none (or no account string to key
@@ -940,6 +961,28 @@ mod tests {
     }
     // tests/names.qml (lookup / bestPickLabel / end to end; parse and set are not
     // ported: the tray reads names from a config file, read-only)
+    #[test]
+    fn bestpick_cached_note() {
+        let note = |limits: Value, extra: Value| cached_note(&px("Claude", limits, extra), NOW);
+        let w = || json!([l("Weekly", json!(40), Value::Null)]);
+        eq(note(w(), json!({"error": "HTTP Error 429", "fetched": NOW - 2100.0})), "last known numbers, 35m old · HTTP Error 429", "cached note with its age");
+        eq(note(w(), json!({"error": "HTTP Error 429", "fetched": NOW - 90000.0})), "last known numbers, 1d 1h old · HTTP Error 429", "cached note a day old");
+        eq(note(w(), json!({"error": "HTTP Error 429", "fetched": NOW + 5.0})), "last known numbers, 1m old · HTTP Error 429", "a clock set back never gives a negative age");
+        eq(note(w(), json!({"error": "HTTP Error 429"})), "last known numbers · HTTP Error 429", "cached note without an age");
+        eq(note(json!([]), json!({"error": "no active plan", "fetched": NOW - 2100.0})), "no active plan", "no numbers -> just the error");
+    }
+
+    #[test]
+    fn bestpick_offline() {
+        let down = || json!({"error": "couldn't connect"});
+        let w = || json!([l("Weekly", json!(4), Value::Null)]);
+        let rows = [px("A", json!([]), down()), px("Codex", w(), json!({"stale": true})), px("B", json!([]), json!({"error": "updates after next hermes use"}))];
+        eq(offline(&rows), true, "offline");
+        eq(offline(&[px("A", json!([]), down()), p("B", w())]), false, "one provider answered: online");
+        eq(offline(&[px("A", json!([]), json!({"error": "HTTP Error 429: Too Many Requests"}))]), false, "rate limited is not offline");
+        eq(offline(&[]), false, "no providers is not offline");
+    }
+
     #[test]
     fn names_lookup() {
         let names: Map =

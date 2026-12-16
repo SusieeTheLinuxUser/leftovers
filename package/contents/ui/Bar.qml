@@ -76,7 +76,7 @@ ColumnLayout {
                 : "Under pace: room left for the rest of the window"
         }
         Text {
-            text: (bar.value || (bar.unknown ? "?" : bar.remaining <= 0 ? "empty" : `${Math.round(bar.remaining)}%`)) + (bar.low ? " !" : "")
+            text: (bar.value && !(bar.resets && bar.secs <= 0 && !bar.unknown) ? bar.value : (bar.unknown ? "?" : bar.remaining <= 0 ? "empty" : `${Math.round(bar.remaining)}%`)) + (bar.low ? " !" : "")
             color: bar.low ? bar.negative : bar.fg
             font.weight: Font.DemiBold
             font.features: { "tnum": 1 }
