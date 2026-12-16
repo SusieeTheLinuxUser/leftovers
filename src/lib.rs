@@ -824,7 +824,11 @@ fn shares_sessions(d: &str, dirs: &[String]) -> bool {
 
 /// Remove the internal `seen` (when Codex logged these numbers) from session-log limits and return it.
 fn take_seen(limits: &mut [Value]) -> Option<f64> {
-    limits.iter_mut().filter_map(|l| l.as_object_mut()?.remove("seen")?.as_f64()).next_back()
+    let mut seen = None;
+    for l in limits.iter_mut().filter_map(Value::as_object_mut) {
+        seen = l.remove("seen").and_then(|s| s.as_f64()).or(seen); // every limit of a line carries the same time
+    }
+    seen
 }
 
 /// The newest session log with rate limits in it (sessions/Y/M/D/rollout-*.jsonl), newest line first.
@@ -5310,6 +5314,19 @@ mod tests {
         assert_eq!(shown(&e, Some("acc-3/org-1")), limits);
         assert_eq!(shown(&e, Some("acc-1/org-1")), json!([]));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn codex_shared_log_line_with_two_windows_never_beats_the_cache() {
+        // a real line has Session and Weekly: `seen` must go from both, or the shared-folder guard fails
+        let line = r#"{"timestamp":"2026-12-13T10:00:00Z","payload":{"rate_limits":{"primary":{"window_minutes":300,"used_percent":95,"resets_at":1797660634},"secondary":{"window_minutes":10080,"used_percent":96,"resets_at":1797660634}}}}"#;
+        let mut limits = codex_log_line(line).unwrap().unwrap();
+        let cached = json!({"fetched": t("2026-12-12T12:00:00Z"), "limits": [{"name": "Weekly", "used": 20}]});
+        assert_eq!(stale_limits(Some(&cached), limits.clone())[0]["used"], 95, "own folder: the newer line wins");
+        assert!(stale_limits(None, limits.clone()).iter().all(|l| l.get("seen").is_none()), "never printed");
+        assert_eq!(take_seen(&mut limits), Some(t("2026-12-13T10:00:00Z")));
+        assert!(limits.iter().all(|l| l.get("seen").is_none()), "{limits:?}");
+        assert_eq!(stale_limits(Some(&cached), limits)[0]["used"], 20, "shared folder: our own numbers stay");
     }
 
     #[test]

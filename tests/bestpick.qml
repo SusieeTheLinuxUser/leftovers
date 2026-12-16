@@ -176,6 +176,7 @@ QtObject {
         eq(BestPick.offline([p("A", [], down), p("Codex", [l("Weekly", 4, null)], { stale: true }), p("B", [], { error: "updates after next hermes use" })]), true, "offline")
         eq(BestPick.offline([p("A", [], down), p("B", [l("Weekly", 4, null)])]), false, "one provider answered: online")
         eq(BestPick.offline([p("A", [], { error: "HTTP Error 429: Too Many Requests" })]), false, "rate limited is not offline")
+        eq(BestPick.offline([p("A", [], down), p("Claude", [], { error: "HTTP Error 429: Too Many Requests" })]), false, "a 429 is an answer: don't retry it every minute")
         eq(BestPick.offline([]), false, "no providers is not offline")
 
         // the refill scan (main.qml's notifyRefills calls this): a stale row can never fire "refilled"

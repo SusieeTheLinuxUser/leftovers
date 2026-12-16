@@ -141,8 +141,9 @@ function refreshDue(nowMs, lastMs, everyMs) {
     return nowMs - lastMs >= everyMs || nowMs < lastMs
 }
 
-// No network: no provider answered this refresh and at least one couldn't even connect. main.qml then
-// tries again after a minute (Wi-Fi is often not back yet right after waking or logging in).
+// No network: no provider answered this refresh (an HTTP error such as a 429 is an answer, and must
+// not be retried every minute) and at least one couldn't even connect. main.qml then tries again
+// after a minute (Wi-Fi is often not back yet right after waking or logging in).
 function offline(providers) {
-    return providers.every(p => p.error || p.stale) && providers.some(p => p.error === "couldn't connect")
+    return providers.every(p => p.stale || (p.error && !p.error.startsWith("HTTP Error"))) && providers.some(p => p.error === "couldn't connect")
 }

@@ -225,10 +225,12 @@ pub fn cached_note(p: &Value, now: f64) -> String {
     format!("last known numbers{age} · {error}")
 }
 
-/// No network: no provider answered this refresh and at least one couldn't even connect. The
-/// refresher then tries again after a minute (Wi-Fi is often not back yet right after waking).
+/// No network: no provider answered this refresh (an HTTP error such as a 429 is an answer, and
+/// must not be retried every minute) and at least one couldn't even connect. The refresher then
+/// tries again after a minute (Wi-Fi is often not back yet right after waking).
 pub fn offline(providers: &[Value]) -> bool {
-    providers.iter().all(|p| truthy_field(p, "error") || truthy_field(p, "stale"))
+    let no_answer = |p: &Value| p["error"].as_str().is_some_and(|e| !e.is_empty() && !e.starts_with("HTTP Error"));
+    providers.iter().all(|p| truthy_field(p, "stale") || no_answer(p))
         && providers.iter().any(|p| p["error"] == "couldn't connect")
 }
 
@@ -980,6 +982,7 @@ mod tests {
         eq(offline(&rows), true, "offline");
         eq(offline(&[px("A", json!([]), down()), p("B", w())]), false, "one provider answered: online");
         eq(offline(&[px("A", json!([]), json!({"error": "HTTP Error 429: Too Many Requests"}))]), false, "rate limited is not offline");
+        eq(offline(&[px("A", json!([]), down()), px("Claude", json!([]), json!({"error": "HTTP Error 429: Too Many Requests"}))]), false, "a 429 is an answer: don't retry it every minute");
         eq(offline(&[]), false, "no providers is not offline");
     }
 
