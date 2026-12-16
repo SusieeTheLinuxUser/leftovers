@@ -2417,6 +2417,10 @@ fn row(
                             o.remove("window");
                         }
                     }
+                    // a cache entry from before these two were marked as one model's week (see claude_parse)
+                    if name == "Claude" && matches!(str_of(l.get("name")).as_str(), "Weekly Opus" | "Weekly Sonnet") {
+                        l["extra"] = json!(true);
+                    }
                     // a cache entry from before `window` existed still gets the marker on its fixed windows
                     if l.get("window").is_none() {
                         if let Some(w) = known_window(name, &str_of(l.get("name"))) {
@@ -5273,12 +5277,19 @@ mod tests {
         .unwrap();
         let extra: Vec<_> = limits.iter().map(|l| (l["name"].as_str().unwrap(), l["extra"] == json!(true))).collect();
         assert_eq!(extra, [("Weekly", false), ("Weekly Opus", true), ("Weekly Sonnet", true)]);
+        // a cache from before this says nothing: the failed-fetch row adds it
+        let mut cache = Map::new();
+        cache.insert("Claude:/h/extra".into(), json!({"account": "a@e", "limits": [{"name": "Weekly", "used": 20}, {"name": "Weekly Opus", "used": 3}, {"name": "Weekly Sonnet", "used": 100}]}));
+        let (provider, _) = row("Claude", "/h/extra", &other("timed out"), &cache, 0.0).unwrap();
+        let extra: Vec<_> = provider["limits"].as_array().unwrap().iter().map(|l| l["extra"] == json!(true)).collect();
+        assert_eq!(extra, [false, true, true]);
     }
 
     #[test]
     fn claude_error_row_drops_another_accounts_numbers() {
         // `claude /login` into another account in the same dir, then a 429: the cached bars are the
         // old account's and must not stand in for the new one's
+        let _guard = CACHE_ID_TEST.lock().unwrap(); // another test clears the identity map
         let d = tmp("claude-switch");
         let p = d.to_str().unwrap();
         let login = |account: &str, org: &str| {
