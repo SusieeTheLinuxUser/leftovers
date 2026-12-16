@@ -39,6 +39,10 @@ impl From<serde_json::Error> for Err {
 }
 impl From<rusqlite::Error> for Err {
     fn from(e: rusqlite::Error) -> Self {
+        // A CLI database from before its login table existed (older opencode) holds no login.
+        if e.to_string().contains("no such table") {
+            return Err::NotFound;
+        }
         Err::Other(e.to_string())
     }
 }
@@ -281,6 +285,11 @@ fn http_err(e: ureq::Error) -> Err {
         ureq::Error::StatusCode(c) => {
             let reason = ureq::http::StatusCode::from_u16(c).ok().and_then(|s| s.canonical_reason()).unwrap_or("");
             Err::Other(format!("HTTP Error {c}: {reason}"))
+        }
+        ureq::Error::Timeout(_) => Err::Other("timed out".into()),
+        // offline, DNS, refused, TLS: the reply never came, so don't blame its contents
+        ureq::Error::Io(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed | ureq::Error::Tls(_) | ureq::Error::Rustls(_) => {
+            Err::Other("couldn't connect".into())
         }
         e => Err::Other(e.to_string()),
     }
@@ -625,13 +634,19 @@ fn cmd_stdout(prog: &str, args: &[&str]) -> Result<String, Err> {
 
 fn claude(d: &str) -> Fetch {
     let file = read_json(&format!("{d}/.credentials.json"))?;
-    let creds = key(&file, "claudeAiOauth")?;
+    // Claude Code keeps MCP logins in this file too, so it outlives a signed-out account.
+    let Some(creds) = file.get("claudeAiOauth").filter(|c| truthy(c)) else { return Err(Err::NotFound) };
     // The default dir keeps its account info next to it, CLAUDE_CONFIG_DIR ones keep it inside.
     let info = if d == normpath(&format!("{}/.claude", home())) { format!("{}/.claude.json", home()) } else { format!("{d}/.claude.json") };
-    let email = read_json(&info)
-        .ok()
-        .and_then(|j| j.get("oauthAccount")?.get("emailAddress")?.as_str().map(String::from))
-        .unwrap_or_default();
+    let info = read_json(&info).ok().and_then(|j| j.get("oauthAccount").cloned()).unwrap_or_default();
+    let email = info.get("emailAddress").and_then(Value::as_str).unwrap_or_default().to_string();
+    // Which account and organisation the numbers belong to: after a `/login` into another one, a
+    // failed fetch must not show the old account's cached bars.
+    let id = [creds, &info].into_iter().find_map(|v| {
+        let part = |k: &str| v.get(k)?.as_str().filter(|s| !s.is_empty());
+        Some(format!("{}/{}", part("accountUuid")?, part("organizationUuid")?))
+    });
+    note_cache_id("Claude", d, id.unwrap_or_default());
     fresh(num(key(creds, "expiresAt")?)? / 1000.0, "claude")?;
     let bearer = format!("Bearer {}", text(key(creds, "accessToken")?)?);
     // cedar_ember=1 adds the free limit resets Anthropic grants, skip_spend=1 matches T3 Code's
@@ -678,6 +693,10 @@ fn claude_parse(data: &Value, now: f64) -> Result<(Vec<Value>, i64), Err> {
             let window = if k == "five_hour" { 5 * 3600 } else { 7 * 86400 };
             let mut l = json!({"name": name, "used": key(v, "utilization")?, "resets": ts(v.get("resets_at"))?});
             l["window"] = json!(window);
+            // one model's week, like the `limits` list's model buckets below: used up, it leaves the others usable
+            if matches!(k, "seven_day_opus" | "seven_day_sonnet") {
+                l["extra"] = json!(true);
+            }
             limits.push(l);
         }
     }
@@ -734,7 +753,12 @@ fn codex(d: &str) -> Fetch {
         Ok((limits, tickets)) => Ok((email, limits, Some(tickets))),
         // Expired login or API hiccup: the newest local session log still has the numbers from your last run.
         Err(e) => match codex_logs(d)? {
-            Some(limits) => Ok((email, limits, None)),
+            Some(mut limits) => {
+                if shares_sessions(d, &codex_dirs()) {
+                    take_seen(&mut limits); // may be another account's line: never newer than our own live numbers
+                }
+                Ok((email, limits, None))
+            }
             None => Err(e),
         },
     }
@@ -790,6 +814,23 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// Whether another Codex dir uses the same sessions folder: T3 Code links its extra accounts' one to
+/// the main home's, and a log line doesn't say which account wrote it.
+fn shares_sessions(d: &str, dirs: &[String]) -> bool {
+    let real = |p: &str| fs::canonicalize(Path::new(p).join("sessions")).ok();
+    let Some(mine) = real(d) else { return false };
+    dirs.iter().filter(|o| !o.is_empty() && normpath(o) != normpath(d)).any(|o| real(o).as_ref() == Some(&mine))
+}
+
+/// Remove the internal `seen` (when Codex logged these numbers) from session-log limits and return it.
+fn take_seen(limits: &mut [Value]) -> Option<f64> {
+    let mut seen = None;
+    for l in limits.iter_mut().filter_map(Value::as_object_mut) {
+        seen = l.remove("seen").and_then(|s| s.as_f64()).or(seen); // every limit of a line carries the same time
+    }
+    seen
+}
+
 /// The newest session log with rate limits in it (sessions/Y/M/D/rollout-*.jsonl), newest line first.
 fn codex_logs(d: &str) -> Result<Option<Vec<Value>>, Err> {
     let mut files: Vec<(SystemTime, PathBuf)> = vec![];
@@ -828,6 +869,7 @@ fn codex_log_line(line: &str) -> Result<Option<Vec<Value>>, Err> {
     let Some(rl) = v.get("payload").and_then(|p| p.get("rate_limits")).and_then(Value::as_object) else {
         return Ok(None);
     };
+    let seen = v.get("timestamp").and_then(Value::as_str).and_then(|s| ts_str(s).ok());
     let mut out = vec![];
     for w in rl.values() {
         let Some(obj) = w.as_object() else { continue };
@@ -844,12 +886,20 @@ fn codex_log_line(line: &str) -> Result<Option<Vec<Value>>, Err> {
             "resets": obj.get("resets_at").unwrap_or(&Value::Null),
         });
         l["window"] = json!(window); // window_minutes is the window length in minutes
+        if let Some(seen) = seen {
+            l["seen"] = json!(seen); // for stale_limits; never printed or cached
+        }
         out.push(l);
     }
     Ok(Some(out).filter(|o| !o.is_empty()))
 }
 
 // ---------- Grok ----------
+
+/// What an empty Grok row says: its reply had no percentage (see grok_limits).
+const GROK_NO_PERCENT: &str = "nothing used yet this week, or no active plan";
+/// No grok login, and the Cursor one is a plan of its own: only said when there are old Grok numbers to explain.
+const CURSOR_MONTHLY: &str = "Cursor's plan is monthly, not Grok Build's week";
 
 fn grok(d: &str) -> Fetch {
     match grok_proxy(d) {
@@ -861,7 +911,7 @@ fn grok(d: &str) -> Fetch {
             // a month-long cycle is Cursor's own plan (0% for a Grok-only X Premium user), not
             // Grok Build's weekly allowance: keep the grok error so the card shows the last real numbers.
             // A missing grok login (NotFound) would drop the row before the cache is read, so say why instead.
-            Ok(_) if matches!(e, Err::NotFound) => other("Cursor's plan is monthly, not Grok Build's week"),
+            Ok(_) if matches!(e, Err::NotFound) => other(CURSOR_MONTHLY),
             Ok(_) => Err(e),
             Err(_) => Err(e), // no cursor login either: report the original grok error (cache shows)
         },
@@ -871,7 +921,7 @@ fn grok(d: &str) -> Fetch {
 fn grok_proxy(d: &str) -> Fetch {
     // One entry per login; the most recently refreshed one is the account grok is using.
     let file = read_json(&format!("{d}/auth.json"))?;
-    let Some(auth) = grok_active(&file)? else { return other("max() arg is an empty sequence") };
+    let Some(auth) = grok_active(&file)? else { return Err(Err::NotFound) }; // signed out
     let Some(expires) = when(&auth["expires_at"]) else {
         return other("'<' not supported between instances of 'NoneType' and 'float'");
     };
@@ -994,7 +1044,9 @@ fn when(v: &Value) -> Option<f64> {
 }
 
 fn grok_limits(data: &Value) -> Result<Vec<Value>, Err> {
-    // A lapsed plan still answers, but with no creditUsagePercent: nothing to show.
+    // No creditUsagePercent: nothing used since the reset (Grok leaves a 0 out), or the plan ended.
+    // Both replies carry the same running period (the ended one seen live 2026-11-08), so there is
+    // no number to show: a 0 here would advertise a dead plan as 100% left. See GROK_NO_PERCENT.
     let Some(used) = data.get("creditUsagePercent") else { return Ok(vec![]) };
     let period = data.get("currentPeriod").filter(|p| truthy(p));
     let weekly = period.and_then(|p| p.get("type")).and_then(Value::as_str).is_some_and(|t| t.contains("WEEKLY"));
@@ -1992,6 +2044,7 @@ fn clean_other(m: &str) -> String {
             "updates after next claude use" | "updates after next codex use" | "updates after next grok use"
                 | "updates after next kiro-cli use" | "updates after next hermes use"
                 | "updates after next opencode use" | "updates after next Antigravity use"
+                | "couldn't connect" | "timed out" | CURSOR_MONTHLY
                 | "fx timed out" | "fx CLI not found" | "fx credits failed" | "no data returned by gateway"
                 | "crashed while reading the reply" | "Antigravity CLI didn't answer"
                 | "Antigravity sent no quota numbers" | "output too large"
@@ -2199,12 +2252,14 @@ fn joined(name: &'static str, d: &str, row: std::thread::Result<(&'static str, S
 }
 
 /// The limits a stale (session-log) row shows: the same account's cached limits when the cache
-/// entry is a live fetch (it carries `fetched`), else the log's own numbers. Either way the stale
-/// row is never written back to the cache, so it cannot overwrite a newer live entry — the session
-/// logs on disk are its own persistence.
-fn stale_limits(cache_entry: Option<&Value>, log_limits: Vec<Value>) -> Vec<Value> {
+/// entry is a live fetch (it carries `fetched`) and the log line isn't newer, else the log's own
+/// numbers. A newer line means the usage page has been failing while codex itself kept working.
+/// Either way the stale row is never written back to the cache, so it cannot overwrite a newer live
+/// entry — the session logs on disk are their own persistence.
+fn stale_limits(cache_entry: Option<&Value>, mut log_limits: Vec<Value>) -> Vec<Value> {
+    let seen = take_seen(&mut log_limits);
     cache_entry
-        .filter(|c| c.get("fetched").and_then(Value::as_f64).is_some())
+        .filter(|c| c.get("fetched").and_then(Value::as_f64).is_some_and(|f| seen.is_none_or(|s| s <= f)))
         .and_then(|c| c.get("limits").and_then(Value::as_array).cloned())
         .unwrap_or(log_limits)
 }
@@ -2304,7 +2359,8 @@ fn row(
             // No limits at all (e.g. the plan lapsed): say so instead of an empty card. Cache keeps [] so
             // an old bar never comes back as "last known numbers".
             if no_plan {
-                provider.insert("error".into(), "no active plan".into());
+                let text = if name == "Grok Build" { GROK_NO_PERCENT } else { "no active plan" };
+                provider.insert("error".into(), text.into());
             }
             // Session-log numbers are from the last CLI run, not this fetch: say so, so the widget can
             // leave the row out of its picks and refill checks (fresh rows stay eligible).
@@ -2342,6 +2398,10 @@ fn row(
                     _ => true,
                 }
             }).cloned();
+            let cached = last.as_ref().and_then(|c| c.get("limits")?.as_array()).is_some_and(|l| !l.is_empty());
+            if !cached && *e == Err::Other(CURSOR_MONTHLY.into()) {
+                return None; // a Cursor user who never had Grok Build: no card
+            }
             provider.extend(last.unwrap_or_else(|| {
                 json!({"account": "", "limits": []}).as_object().cloned().unwrap_or_default()
             }));
@@ -2356,6 +2416,10 @@ fn row(
                         if let Some(o) = l.as_object_mut() {
                             o.remove("window");
                         }
+                    }
+                    // a cache entry from before these two were marked as one model's week (see claude_parse)
+                    if name == "Claude" && matches!(str_of(l.get("name")).as_str(), "Weekly Opus" | "Weekly Sonnet") {
+                        l["extra"] = json!(true);
                     }
                     // a cache entry from before `window` existed still gets the marker on its fixed windows
                     if l.get("window").is_none() {
@@ -3209,7 +3273,7 @@ mod tests {
 
     #[test]
     fn grok_zero_usage() {
-        // 0% used is a live bar; only a MISSING creditUsagePercent means "no active plan"
+        // 0% used is a live bar; only a MISSING creditUsagePercent means no bar
         let live = json!({"creditUsagePercent": 0, "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2026-11-14T18:59:33.334+00:00"}});
         assert_eq!(
             grok_limits(&live).unwrap(),
@@ -3677,9 +3741,9 @@ mod tests {
         assert_eq!(super::antigravity(p), Err(Err::NotFound)); // same, for the test fn antigravity()
         // empty / wrong-shaped login files: typed errors, no panic
         fs::write(d.join(".credentials.json"), "{}").unwrap();
-        assert_eq!(super::claude(p), Err(Err::Missing("claudeAiOauth".into())));
+        assert_eq!(super::claude(p), Err(Err::NotFound));
         fs::write(d.join("auth.json"), "{}").unwrap();
-        assert_eq!(super::grok_proxy(p), Err(Err::Other("max() arg is an empty sequence".into())));
+        assert_eq!(super::grok_proxy(p), Err(Err::NotFound));
         fs::write(d.join("auth.json"), r#"{"tokens": {}}"#).unwrap();
         assert_eq!(super::grok_proxy(p), Err(Err::Missing("expires_at".into())));
         // the API fallback path, directly (antigravity() would try the real CLI first on a dev machine)
@@ -4581,7 +4645,7 @@ mod tests {
         // a null or quoted used_percent is no measurement: it stays as it came (the bar reads "?"), never 0
         assert_eq!(
             window(json!({"limit_window_seconds": 18000, "used_percent": null, "reset_at": 10})),
-            vec![json!({"name": "Session", "used": null, "resets": 10, "window": 18000})]
+            vec![json!({"name": "Session", "used": null, "resets": 10.0, "window": 18000})]
         );
         assert_eq!(
             window(json!({"limit_window_seconds": 18000, "used_percent": "3"}))[0]["used"],
@@ -4654,8 +4718,8 @@ mod tests {
         assert_eq!(
             codex_log_line(line).unwrap().unwrap(),
             vec![
-                json!({"name": "Session", "used": 5.0, "resets": 1797000000, "window": 18000}),
-                json!({"name": "Weekly", "used": 12, "resets": 1797300000, "window": 604800}),
+                json!({"name": "Session", "used": 5.0, "resets": 1797000000, "window": 18000, "seen": t("2026-12-11T10:00:00Z")}),
+                json!({"name": "Weekly", "used": 12, "resets": 1797300000, "window": 604800, "seen": t("2026-12-11T10:00:00Z")}),
             ]
         );
         // the same event once both windows went null (a login without Codex access): no bar at all, so
@@ -5132,6 +5196,194 @@ mod tests {
             );
         }
     }
+
+    // ---- 0.15 bug hunt ----
+
+    #[test]
+    fn network_failures_say_so() {
+        // offline used to read "unexpected value in the reply", as if the provider had changed its page
+        let refused = {
+            // a port nothing listens on: bound once to learn a free one, then closed again
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            super::get(&format!("http://127.0.0.1:{port}/"), &[]).unwrap_err()
+        };
+        assert_eq!(why("Claude", &refused), "couldn't connect");
+        assert_eq!(why("Claude", &http_err(ureq::Error::HostNotFound)), "couldn't connect");
+        assert_eq!(why("Claude", &http_err(ureq::Error::Timeout(ureq::Timeout::Global))), "timed out");
+        assert_eq!(why("Claude", &http_err(ureq::Error::StatusCode(429))), "HTTP Error 429: Too Many Requests");
+        // anything else still goes through the same cleaning as before
+        assert_eq!(why("Claude", &http_err(ureq::Error::BadUri("user@example.com".into()))), "unexpected value in the reply");
+    }
+
+    #[test]
+    fn grok_without_a_percent_claims_neither_a_plan_nor_its_end() {
+        // the whole real reply after the plan ended (2026-11-08). One from a live plan with nothing used
+        // since the reset has the same fields (T3 Code's grok provider), so it must not read as 0% used,
+        // and "no active plan" alone is wrong for the live one
+        let reply = json!({"currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "start": "2026-11-07T18:59:33.334+00:00", "end": "2026-11-14T18:59:33.334+00:00"},
+                           "isUnifiedBillingUser": true, "prepaidBalance": {"val": 0}, "topUpMethod": "TOP_UP_METHOD_SAVED_PAYMENT_METHOD",
+                           "billingPeriodStart": "2026-11-07T18:59:33.334+00:00", "billingPeriodEnd": "2026-11-14T18:59:33.334+00:00"});
+        let limits = grok_limits(&reply).unwrap();
+        assert_eq!(limits, Vec::<Value>::new());
+        let (provider, _) = row("Grok Build", "/h/.grok", &Ok(("a@e".into(), limits, None)), &Map::new(), 0.0).unwrap();
+        assert_eq!(provider["error"], "nothing used yet this week, or no active plan");
+        let (provider, _) = row("Kiro", "/h/k", &Ok((String::new(), vec![], None)), &Map::new(), 0.0).unwrap();
+        assert_eq!(provider["error"], "no active plan");
+    }
+
+    #[test]
+    fn signed_out_accounts_are_hidden() {
+        let d = tmp("signed-out");
+        let p = d.to_str().unwrap();
+        // Claude Code keeps MCP logins in the same file, so it outlives the account's own login
+        for file in [r#"{"mcpOAuth": {"linear": {}}}"#, r#"{"claudeAiOauth": null}"#, "{}"] {
+            fs::write(d.join(".credentials.json"), file).unwrap();
+            assert_eq!(super::claude(p), Err(Err::NotFound), "{file}");
+        }
+        // grok's login file with no login left in it
+        fs::write(d.join("auth.json"), "{}").unwrap();
+        assert_eq!(super::grok_proxy(p), Err(Err::NotFound));
+        // an opencode (or kiro-cli) database from before the table existed holds no login either
+        let db = d.join("old.db");
+        rusqlite::Connection::open(&db).unwrap().execute_batch("CREATE TABLE session (id TEXT);").unwrap();
+        assert_eq!(sqlite_texts(db.to_str().unwrap(), "SELECT value FROM credential"), Err(Err::NotFound));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_monthly_cursor_plan_alone_shows_no_grok_card() {
+        // someone with Cursor and no Grok login got an empty "Grok Build" card with an error on it
+        let e: Fetch = other(CURSOR_MONTHLY);
+        let key = "Grok Build:/h/.grok".to_string();
+        assert!(row("Grok Build", "/h/.grok", &e, &Map::new(), 0.0).is_none());
+        let mut cache = Map::new();
+        cache.insert(key.clone(), json!({"account": "", "limits": [], "fetched": 5}));
+        assert!(row("Grok Build", "/h/.grok", &e, &cache, 0.0).is_none());
+        // with real Grok numbers cached the card stays, and says why they are old
+        cache.insert(key, json!({"account": "a@e", "fetched": 5, "limits": [{"name": "Weekly", "used": 12, "resets": null}]}));
+        let (provider, _) = row("Grok Build", "/h/.grok", &e, &cache, 0.0).unwrap();
+        assert_eq!(provider["limits"][0]["used"], 12);
+        assert_eq!(provider["error"], CURSOR_MONTHLY);
+    }
+
+    #[test]
+    fn claude_single_model_weeks_are_extra() {
+        // a used-up Opus or Sonnet week leaves the other models usable, like the `limits` list's
+        // model buckets: it must not drag the panel to 0% or Claude out of the best pick
+        let (limits, _) = claude_parse(
+            &json!({"seven_day": {"utilization": 20}, "seven_day_opus": {"utilization": 3}, "seven_day_sonnet": {"utilization": 100}}),
+            0.0,
+        )
+        .unwrap();
+        let extra: Vec<_> = limits.iter().map(|l| (l["name"].as_str().unwrap(), l["extra"] == json!(true))).collect();
+        assert_eq!(extra, [("Weekly", false), ("Weekly Opus", true), ("Weekly Sonnet", true)]);
+        // a cache from before this says nothing: the failed-fetch row adds it
+        let mut cache = Map::new();
+        cache.insert("Claude:/h/extra".into(), json!({"account": "a@e", "limits": [{"name": "Weekly", "used": 20}, {"name": "Weekly Opus", "used": 3}, {"name": "Weekly Sonnet", "used": 100}]}));
+        let (provider, _) = row("Claude", "/h/extra", &other("timed out"), &cache, 0.0).unwrap();
+        let extra: Vec<_> = provider["limits"].as_array().unwrap().iter().map(|l| l["extra"] == json!(true)).collect();
+        assert_eq!(extra, [false, true, true]);
+    }
+
+    #[test]
+    fn claude_error_row_drops_another_accounts_numbers() {
+        // `claude /login` into another account in the same dir, then a 429: the cached bars are the
+        // old account's and must not stand in for the new one's
+        let _guard = CACHE_ID_TEST.lock().unwrap(); // another test clears the identity map
+        let d = tmp("claude-switch");
+        let p = d.to_str().unwrap();
+        let login = |account: &str, org: &str| {
+            let creds = json!({"claudeAiOauth": {"accessToken": "x", "expiresAt": 1, "accountUuid": account, "organizationUuid": org}});
+            fs::write(d.join(".credentials.json"), creds.to_string()).unwrap();
+            super::claude(p) // expired, so this stops before any request
+        };
+        let limits = json!([{"name": "Weekly", "used": 91, "resets": null, "window": 604800}]);
+        let shown = |fetch: &Fetch, id: Option<&str>| {
+            let mut entry = json!({"account": "a@e", "fetched": 5, "limits": limits, "tickets": 0});
+            if let Some(id) = id {
+                entry["id"] = json!(id);
+            }
+            let mut cache = Map::new();
+            cache.insert(format!("Claude:{p}"), entry);
+            let (provider, _) = row("Claude", p, fetch, &cache, 0.0).unwrap();
+            assert!(provider.get("id").is_none(), "the identity is cache-only");
+            provider["limits"].clone()
+        };
+        let e = login("acc-1", "org-1");
+        assert_eq!(e, other("updates after next claude use"));
+        assert_eq!(shown(&e, Some("acc-1/org-1")), limits);
+        assert_eq!(shown(&e, None), limits, "an entry from before ids were stored still shows");
+        // the same person in another organisation has other limits too
+        let e = login("acc-1", "org-2");
+        assert_eq!(shown(&e, Some("acc-1/org-1")), json!([]));
+        let e = login("acc-2", "org-1");
+        assert_eq!(shown(&e, Some("acc-1/org-1")), json!([]));
+        // an older Claude Code names the account only in .claude.json
+        let info = json!({"oauthAccount": {"emailAddress": "a@e", "accountUuid": "acc-3", "organizationUuid": "org-1"}});
+        fs::write(d.join(".claude.json"), info.to_string()).unwrap();
+        let e = login("", "");
+        assert_eq!(shown(&e, Some("acc-3/org-1")), limits);
+        assert_eq!(shown(&e, Some("acc-1/org-1")), json!([]));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn codex_shared_log_line_with_two_windows_never_beats_the_cache() {
+        // a real line has Session and Weekly: `seen` must go from both, or the shared-folder guard fails
+        let line = r#"{"timestamp":"2026-12-13T10:00:00Z","payload":{"rate_limits":{"primary":{"window_minutes":300,"used_percent":95,"resets_at":1797660634},"secondary":{"window_minutes":10080,"used_percent":96,"resets_at":1797660634}}}}"#;
+        let mut limits = codex_log_line(line).unwrap().unwrap();
+        let cached = json!({"fetched": t("2026-12-12T12:00:00Z"), "limits": [{"name": "Weekly", "used": 20}]});
+        assert_eq!(stale_limits(Some(&cached), limits.clone())[0]["used"], 95, "own folder: the newer line wins");
+        assert!(stale_limits(None, limits.clone()).iter().all(|l| l.get("seen").is_none()), "never printed");
+        assert_eq!(take_seen(&mut limits), Some(t("2026-12-13T10:00:00Z")));
+        assert!(limits.iter().all(|l| l.get("seen").is_none()), "{limits:?}");
+        assert_eq!(stale_limits(Some(&cached), limits)[0]["used"], 20, "shared folder: our own numbers stay");
+    }
+
+    #[test]
+    fn codex_newer_session_log_beats_an_older_live_fetch() {
+        // the usage page has been failing for a day while codex itself kept working: yesterday's
+        // cached 20% must not hide the 95% codex logged since
+        let line = |stamp: &str| {
+            format!(r#"{{"timestamp":"{stamp}","payload":{{"rate_limits":{{"primary":{{"window_minutes":10080,"used_percent":95,"resets_at":1797660634}}}}}}}}"#)
+        };
+        let now = t("2026-12-13T12:00:00Z");
+        let mut cache = Map::new();
+        cache.insert(
+            "Codex:/h/.codex".to_string(),
+            json!({"account": "a@e", "fetched": t("2026-12-12T12:00:00Z"), "tickets": 2,
+                   "limits": [{"name": "Weekly", "used": 20, "resets": 1797660634, "window": 604800}]}),
+        );
+        let used = |stamp: &str| {
+            let log = codex_log_line(&line(stamp)).unwrap().unwrap();
+            let (provider, update) = row("Codex", "/h/.codex", &Ok(("a@e".into(), log, None)), &cache, now).unwrap();
+            assert!(update.is_none());
+            assert_eq!(provider["stale"], json!(true));
+            assert!(provider["limits"][0].get("seen").is_none(), "the log time is internal");
+            provider["limits"][0]["used"].clone()
+        };
+        assert_eq!(used("2026-12-13T11:00:00.677Z"), 95);
+        assert_eq!(used("2026-12-12T11:00:00.677Z"), 20, "an older log still loses to the live fetch");
+
+        // T3 Code's extra Codex accounts link to one sessions folder: a newer line there can be the
+        // other account's, so its time is dropped and the account's own live numbers win
+        let d = tmp("codex-shared");
+        let (a, b) = (d.join("a"), d.join("b"));
+        fs::create_dir_all(a.join("sessions")).unwrap();
+        fs::create_dir_all(b.join("sessions")).unwrap();
+        let s = |p: &Path| p.to_str().unwrap().to_string();
+        assert!(!shares_sessions(&s(&a), &[s(&a), s(&b), String::new()]));
+        #[cfg(unix)]
+        {
+            let c = d.join("c");
+            fs::create_dir_all(&c).unwrap();
+            std::os::unix::fs::symlink(a.join("sessions"), c.join("sessions")).unwrap();
+            assert!(shares_sessions(&s(&a), &[s(&a), s(&b), s(&c)]));
+            assert!(shares_sessions(&s(&c), &[s(&a), s(&c)]));
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
 
     // ---- audit r3: mutated replies never panic (deterministic, so a failure reproduces) ----
 

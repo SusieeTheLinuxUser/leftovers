@@ -152,6 +152,33 @@ QtObject {
         eq(BestPick.leftText(l("Weekly", 97, null)), "3% left", "numeric used -> % left")
         eq(BestPick.leftText(l("Credits", 42, null, { value: "$3.00 left" })), "$3.00 left", "a value label wins")
 
+        // money bars keep their "€28.95/€255" until the reset passes: then it's last period's spend
+        const allV = BestPick.allLimits([p("M", [l("API", 30, now - 10, { value: "€28.95/€255" }), l("Vibe", 30, now + 900, { value: "€1/€255" }), l("Old", null, now - 10, { value: "no budget" })])], now * 1000)
+        eq(allV.map(x => BestPick.leftText(x)), ["100% left", "€1/€255", "no budget"], "a passed reset drops the old value label")
+
+        // how old the cached numbers under an error are; entries from before `fetched` say it without an age
+        const note = (extra, limits) => BestPick.cachedNote(p("Claude", limits || [l("Weekly", 40, null)], extra), now)
+        eq(note({ error: "HTTP Error 429", fetched: now - 2100 }), "last known numbers, 35m old · HTTP Error 429", "cached note with its age")
+        eq(note({ error: "HTTP Error 429", fetched: now - 90000 }), "last known numbers, 1d 1h old · HTTP Error 429", "cached note a day old")
+        eq(note({ error: "HTTP Error 429", fetched: now + 5 }), "last known numbers, 1m old · HTTP Error 429", "a clock set back never gives a negative age")
+        eq(note({ error: "HTTP Error 429" }), "last known numbers · HTTP Error 429", "cached note without an age")
+        eq(note({ error: "no active plan", fetched: now - 2100 }, []), "no active plan", "no numbers -> just the error")
+
+        // the refresh runs off the wall clock, so one that came due while the PC slept runs on waking
+        const every = 5 * 60 * 1000
+        eq(BestPick.refreshDue(1000, 0, every), false, "not due yet")
+        eq(BestPick.refreshDue(every, 0, every), true, "due after the interval")
+        eq(BestPick.refreshDue(8 * 3600 * 1000, 1000, every), true, "due after a night asleep")
+        eq(BestPick.refreshDue(1000, 5000, every), true, "the clock was set back: refresh instead of waiting")
+
+        // no network at all: every row failed or is the session-log fallback, and one says it couldn't connect
+        const down = { error: "couldn't connect" }
+        eq(BestPick.offline([p("A", [], down), p("Codex", [l("Weekly", 4, null)], { stale: true }), p("B", [], { error: "updates after next hermes use" })]), true, "offline")
+        eq(BestPick.offline([p("A", [], down), p("B", [l("Weekly", 4, null)])]), false, "one provider answered: online")
+        eq(BestPick.offline([p("A", [], { error: "HTTP Error 429: Too Many Requests" })]), false, "rate limited is not offline")
+        eq(BestPick.offline([p("A", [], down), p("Claude", [], { error: "HTTP Error 429: Too Many Requests" })]), false, "a 429 is an answer: don't retry it every minute")
+        eq(BestPick.offline([]), false, "no providers is not offline")
+
         // the refill scan (main.qml's notifyRefills calls this): a stale row can never fire "refilled"
         const R = (providers, last) => BestPick.refills(providers, last, now)
         const key = "Codex|Codex@x|Weekly"

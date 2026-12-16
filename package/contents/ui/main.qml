@@ -136,7 +136,11 @@ PlasmoidItem {
             ? lightTints[name] || Qt.darker(color, 1.35) : color
         return min ? onBg(out, min) : out
     }
-    function fetch() { exec.connectSource(command) }
+    property real lastFetch: 0  // Date.now() of the last refresh started
+    function fetch() {
+        lastFetch = Date.now()
+        exec.connectSource(command)
+    }
 
     // "provider|account|limit" -> % used at the last fetch. Starts empty, so the first load never notifies;
     // keys are kept when a provider drops out for a fetch, so its refill still counts when it comes back.
@@ -209,19 +213,18 @@ PlasmoidItem {
         }
     }
 
-    // Claude's usage endpoint returns 429 when polled much faster than this.
-    Timer {
-        interval: 5 * 60 * 1000
-        running: true
-        repeat: true
-        triggeredOnStart: true
-        onTriggered: root.fetch()
-    }
+    // Every 30 s: move the countdowns on, and refresh when one is due. Claude's usage endpoint returns
+    // 429 when polled much faster than every 5 min; offline, nothing reaches it, so retry sooner.
     Timer {
         interval: 30 * 1000
         running: true
         repeat: true
-        onTriggered: root.now = Date.now()
+        triggeredOnStart: true
+        onTriggered: {
+            root.now = Date.now()
+            if (BestPick.refreshDue(root.now, root.lastFetch, (BestPick.offline(root.providers) ? 1 : 5) * 60 * 1000 - 1000))  // 1 s early, or a tick that fires a hair too soon costs 30 s
+                root.fetch()
+        }
     }
 
     compactRepresentation: MouseArea {
@@ -501,7 +504,7 @@ PlasmoidItem {
                     }
                     Text {
                         visible: !!provider.account.error
-                        text: (provider.account.limits.length ? "last known numbers · " : "") + provider.account.error
+                        text: BestPick.cachedNote(provider.account, root.now / 1000)
                         color: root.dim
                         font: Kirigami.Theme.smallFont
                         wrapMode: Text.Wrap
