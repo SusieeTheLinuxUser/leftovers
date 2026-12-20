@@ -883,7 +883,9 @@ fn codex_log_line(line: &str) -> Result<Option<Vec<Value>>, Err> {
         let mut l = json!({
             "name": window_name(to_i64(minutes)),
             "used": used,
-            "resets": obj.get("resets_at").unwrap_or(&Value::Null),
+            // normalize like the live wham path: epoch ms, a quoted timestamp or an ISO string
+            // all become epoch seconds, so the countdown and refill_passed work on the fallback row
+            "resets": json!(reset_secs(obj.get("resets_at"))),
         });
         l["window"] = json!(window); // window_minutes is the window length in minutes
         if let Some(seen) = seen {
@@ -923,7 +925,13 @@ fn grok_proxy(d: &str) -> Fetch {
     let file = read_json(&format!("{d}/auth.json"))?;
     let Some(auth) = grok_active(&file)? else { return Err(Err::NotFound) }; // signed out
     let Some(expires) = when(&auth["expires_at"]) else {
-        return other("'<' not supported between instances of 'NoneType' and 'float'");
+        // the picked entry has no readable expiry: a missing key is a changed file shape, a
+        // present-but-unparseable one is the Python comparison error (kept for the card's text)
+        return if auth.get("expires_at").is_none() {
+            Err(Err::Missing("expires_at".into()))
+        } else {
+            other("'<' not supported between instances of 'NoneType' and 'float'")
+        };
     };
     fresh(expires, "grok")?;
     let bearer = format!("Bearer {}", text(key(auth, "key")?)?);
@@ -1024,8 +1032,9 @@ fn cursor_limits(data: &Value) -> Result<Vec<Value>, Err> {
 fn grok_active(file: &Value) -> Result<Option<&Value>, Err> {
     let mut best: Option<(&Value, Option<f64>)> = None;
     for a in file.as_object().into_iter().flat_map(Map::values) {
-        let t = when(key(a, "expires_at")?);
-        // an unreadable expiry sorts lowest: it must not win over one that parses
+        // a missing or unreadable expiry sorts lowest: it must not win over one that parses —
+        // and one malformed saved login must not fail the whole file (the other entries still count)
+        let t = a.get("expires_at").and_then(when);
         if best.as_ref().is_none_or(|(_, bt)| t > *bt) {
             best = Some((a, t));
         }
@@ -1106,6 +1115,30 @@ fn antigravity_cli() -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
+/// Where the CLI's `--log-file` goes: `$XDG_RUNTIME_DIR` (a per-user 0700 dir) when set. Without
+/// one (cron, a bare ssh session) the system temp dir would do — but it is world-readable and the
+/// log holds the signed-in account's email (and possibly tokens), so fall back to a private 0700
+/// dir under the cache instead; only when even that can't be made is the temp dir used.
+fn antigravity_log_dir() -> PathBuf {
+    if let Some(d) = env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
+    let d = PathBuf::from(home()).join(".cache/leftovers");
+    match fs::create_dir_all(&d) {
+        Ok(()) => {
+            // best effort: tighten to 0700 (the dir may predate this and be 0755); a file inside
+            // a 0700 dir is unreadable to other users whatever its own mode is
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
+            }
+            d
+        }
+        Err(_) => env::temp_dir(),
+    }
+}
+
 /// `antigravity usage --json`; None when there is no binary, it times out, exits non-zero, reports
 /// a status other than SUCCESS, or isn't signed in to `email` — the caller then falls back to the
 /// API. The usage JSON names no account, so the signed-in one is read from the CLI's own log.
@@ -1114,7 +1147,7 @@ fn antigravity_cli_usage(email: &str) -> Option<Vec<Value>> {
         eprintln!("leftovers: Antigravity CLI usage skipped: no CLI binary found");
         return None;
     };
-    let dir = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(env::temp_dir);
+    let dir = antigravity_log_dir();
     // Accounts are fetched in parallel threads: one log per call, not just per process.
     static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2954,7 +2987,7 @@ mod tests {
         fs::write(day.join("rollout-a.jsonl"), content).unwrap();
         fs::write(day.join("notes.txt"), "ignored").unwrap();
         let got = codex_logs(d.to_str().unwrap()).unwrap().unwrap();
-        assert_eq!(got, vec![json!({"name": "Monthly", "used": 20, "resets": 1794000000, "window": 2592000})]);
+        assert_eq!(got, vec![json!({"name": "Monthly", "used": 20, "resets": 1794000000.0, "window": 2592000})]);
         // a window with no numeric used_percent is skipped, not turned into a bar
         assert_eq!(codex_log_line(r#"{"payload":{"rate_limits":{"primary":{"window_minutes":300}}}}"#), Ok(None));
         assert_eq!(
@@ -2983,8 +3016,30 @@ mod tests {
         let ok = r#"{"payload":{"rate_limits":{"primary":{"window_minutes":300,"used_percent":10,"resets_at":1}}}}"#;
         assert_eq!(
             codex_log_line(ok).unwrap().unwrap(),
-            vec![json!({"name": "Session", "used": 10, "resets": 1, "window": 18000})]
+            vec![json!({"name": "Session", "used": 10, "resets": 1.0, "window": 18000})]
         );
+    }
+
+    #[test]
+    fn codex_log_line_normalizes_resets_at() {
+        // the live wham path normalizes reset_at through reset_secs; the session-log path must
+        // too, or a millisecond / quoted / ISO resets_at draws a countdown thousands of years
+        // out (or none at all) and refill_passed never sees the reset as passed
+        let resets = |at: Value| {
+            let line = json!({
+                "payload": {"rate_limits": {"primary": {"window_minutes": 300, "used_percent": 10, "resets_at": at}}}
+            })
+            .to_string();
+            codex_log_line(&line).unwrap().unwrap()[0]["resets"].clone()
+        };
+        assert_eq!(resets(json!(1794000000)), json!(1794000000.0)); // epoch seconds pass through
+        assert_eq!(resets(json!(1794000000000i64)), json!(1794000000.0)); // epoch milliseconds
+        assert_eq!(resets(json!("1794000000000")), json!(1794000000.0)); // quoted milliseconds
+        assert_eq!(resets(json!("1794000000")), json!(1794000000.0)); // quoted seconds
+        assert_eq!(resets(json!("2026-12-10T00:00:00Z")), json!(1796860800.0)); // ISO
+        assert_eq!(resets(json!(null)), Value::Null); // missing/null: no reset, like the live path
+        assert_eq!(resets(json!("soon")), Value::Null); // garbage: no reset, never a bogus one
+        assert_eq!(resets(json!(true)), Value::Null);
     }
 
     #[test]
@@ -3171,6 +3226,31 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_log_dir_is_private_without_xdg_runtime_dir() {
+        // no other test reads XDG_RUNTIME_DIR; save and restore around the change
+        let saved = env::var_os("XDG_RUNTIME_DIR");
+        env::set_var("XDG_RUNTIME_DIR", "/run/user/1000");
+        assert_eq!(antigravity_log_dir(), PathBuf::from("/run/user/1000"));
+        env::remove_var("XDG_RUNTIME_DIR");
+        // unset: the CLI log (which names the signed-in account) must not land in world-readable /tmp
+        let d = antigravity_log_dir();
+        assert_eq!(d, PathBuf::from(home()).join(".cache/leftovers"));
+        assert!(d.is_dir(), "the fallback dir is created");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700, "private to the user");
+        }
+        // an empty XDG_RUNTIME_DIR counts as unset too
+        env::set_var("XDG_RUNTIME_DIR", "");
+        assert_eq!(antigravity_log_dir(), d);
+        match saved {
+            Some(v) => env::set_var("XDG_RUNTIME_DIR", v),
+            None => env::remove_var("XDG_RUNTIME_DIR"),
+        }
+    }
+
+    #[test]
     fn antigravity_group_names() {
         assert_eq!(antigravity_group_name("Gemini Models"), "Gemini");
         assert_eq!(antigravity_group_name("Claude & GPT Models"), "Claude & GPT");
@@ -3353,7 +3433,14 @@ mod tests {
         let file2 = json!({"a": {"expires_at": "garbage"}, "b": {"expires_at": "2026-11-14T18:59:33Z"}});
         assert_eq!(grok_active(&file2).unwrap().unwrap()["expires_at"], json!("2026-11-14T18:59:33Z"));
         assert_eq!(grok_active(&json!({})).unwrap(), None);
-        assert_eq!(grok_active(&json!({"a": {}})), Err(Err::Missing("expires_at".into())));
+        // a MISSING expiry sorts lowest too: it neither wins nor fails the whole file — one
+        // malformed saved login (older CLI shape, partial write) must not hide a valid one
+        assert!(grok_active(&json!({"a": {}})).unwrap().is_some()); // the only entry: it is picked
+        let mixed = json!({"bad": {}, "good": {"expires_at": "2026-11-14T18:59:33Z", "key": "k"}});
+        assert_eq!(grok_active(&mixed).unwrap().unwrap()["key"], json!("k"), "the entry without expires_at does not hide the valid login");
+        // an entry with a parseable expiry beats one without, whatever the object's order
+        let mixed2 = json!({"worse": {}, "bad": {"expires_at": "2027-01-01T00:00:00Z"}});
+        assert_eq!(grok_active(&mixed2).unwrap().unwrap()["expires_at"], json!("2027-01-01T00:00:00Z"));
     }
 
     #[test]
@@ -3467,7 +3554,7 @@ mod tests {
         .unwrap();
         let (account, limits, tickets) = super::codex(p).unwrap();
         assert_eq!(account, ""); // no email, but the fallback still ran
-        assert_eq!(limits, vec![json!({"name": "Monthly", "used": 20, "resets": 1794000000, "window": 2592000})]);
+        assert_eq!(limits, vec![json!({"name": "Monthly", "used": 20, "resets": 1794000000.0, "window": 2592000})]);
         assert_eq!(tickets, None);
         let _ = fs::remove_dir_all(&d);
     }
@@ -3774,7 +3861,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             super::codex(p).unwrap(),
-            ("user@example.com".to_string(), vec![json!({"name": "Monthly", "used": 20, "resets": 1794000000, "window": 2592000})], None)
+            ("user@example.com".to_string(), vec![json!({"name": "Monthly", "used": 20, "resets": 1794000000.0, "window": 2592000})], None)
         );
         // without any log the original error comes back instead of a panic
         fs::remove_dir_all(d.join("sessions")).unwrap();
@@ -4718,8 +4805,8 @@ mod tests {
         assert_eq!(
             codex_log_line(line).unwrap().unwrap(),
             vec![
-                json!({"name": "Session", "used": 5.0, "resets": 1797000000, "window": 18000, "seen": t("2026-12-11T10:00:00Z")}),
-                json!({"name": "Weekly", "used": 12, "resets": 1797300000, "window": 604800, "seen": t("2026-12-11T10:00:00Z")}),
+                json!({"name": "Session", "used": 5.0, "resets": 1797000000.0, "window": 18000, "seen": t("2026-12-11T10:00:00Z")}),
+                json!({"name": "Weekly", "used": 12, "resets": 1797300000.0, "window": 604800, "seen": t("2026-12-11T10:00:00Z")}),
             ]
         );
         // the same event once both windows went null (a login without Codex access): no bar at all, so
