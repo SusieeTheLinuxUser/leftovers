@@ -706,19 +706,25 @@ const CLAUDE_PAUSE: f64 = 3.0 * 60.0;
 /// The longest pause, whatever Retry-After says (and whatever a wrong clock once stored).
 const MAX_PAUSE: f64 = 3600.0;
 
+/// Where an account's pause after a 429 is kept: under the account, so two folders with one login share
+/// it (or under the folder, when the login names no account).
+fn pause_key(d: &str, id: &str) -> String {
+    format!("pause:Claude:{}", if id.is_empty() { d } else { id })
+}
+
 /// May Claude be asked for this dir's account now? Not while its cached read is recent (`live` asks
 /// anyway), nor during the pause after a 429 (`live` waits too).
 // ponytail: a helper that starts while another is still asking asks too; share the answer through the cache as
 // soon as it is in, not at the end of the run, if that ever matters
 fn claude_may_ask(d: &str, cache: &Map<String, Value>, live: bool) -> Result<(), Err> {
     let (email, id, _) = claude_login(d)?;
-    let (key, at) = (format!("Claude:{d}"), now());
-    let read = cache.get(&key).filter(|c| same_account(c, Some(&json!(email)), Some(&id), true)).and_then(|c| c.get("fetched")?.as_f64());
+    let at = now();
+    let read = cache.get(&format!("Claude:{d}")).filter(|c| same_account(c, Some(&json!(email)), Some(&id), true)).and_then(|c| c.get("fetched")?.as_f64());
     // an age below 0 (the clock was set back) is no age at all: ask
     if !live && read.is_some_and(|f| (0.0..CLAUDE_RECENT).contains(&(at - f))) {
         return Err(Err::Recent);
     }
-    let until = cache.get(&format!("pause:{key}")).filter(|p| p["id"] == id).and_then(|p| p["until"].as_f64());
+    let until = cache.get(&pause_key(d, &id)).and_then(|p| p["until"].as_f64());
     until.filter(|u| (at..at + MAX_PAUSE).contains(u)).map_or(Ok(()), |u| Err(Err::Limited(u)))
 }
 
@@ -2606,7 +2612,8 @@ fn run(tasks: &[Task], cache_path: &str, live: bool) -> Vec<Value> {
     for (name, d, fetched) in fetched {
         let cache_key = format!("{name}:{d}");
         if let Err(Err::Limited(until)) = fetched {
-            updates.insert(format!("pause:{cache_key}"), json!({"id": row_cache_id(&cache_key).0, "until": until}));
+            let id = row_cache_id(&cache_key).0.unwrap_or_default();
+            updates.insert(pause_key(&d, &id), json!({"until": until}));
         }
         if let Some((mut provider, update)) = row(name, &d, &fetched, &cache, at) {
             if let Some(limits) = provider.get_mut("limits") {
@@ -5664,6 +5671,16 @@ mod tests {
         let rows = rig.run(true);
         assert_eq!((rig.asked("a"), rig.asked("b")), (1, 2));
         assert_eq!((&rows[0]["error"], &rows[1]["limits"][0]["used"]), (&json!(TOO_MANY), &json!(20)));
+    }
+
+    #[test]
+    fn one_account_in_two_folders_has_one_pause() {
+        let rig = Rig::new("claude-twice", &["a", "b"]);
+        rig.say("a", &[(429, "0", 0)]);
+        rig.say("b", &[(200, "", 10)]);
+        rig.run(false);
+        rig.login(&rig.dirs[1], "a");
+        assert_eq!((&rig.run(false)[1]["error"], rig.asked("a")), (&json!(TOO_MANY), 1));
     }
 
     #[test]
