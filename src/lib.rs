@@ -23,6 +23,8 @@ enum Err {
     Other(String),
     /// Claude's 429: nobody should ask again before this time (epoch seconds).
     Limited(f64),
+    /// Claude wasn't asked: its pause after a 429 lasts until then.
+    Paused(f64),
     /// Claude wasn't asked: the cached read is recent enough to show again.
     Recent,
 }
@@ -706,12 +708,6 @@ const CLAUDE_PAUSE: f64 = 3.0 * 60.0;
 /// The longest pause, whatever Retry-After says (and whatever a wrong clock once stored).
 const MAX_PAUSE: f64 = 3600.0;
 
-/// Where an account's pause after a 429 is kept: under the account, so two folders with one login share
-/// it (or under the folder, when the login names no account).
-fn pause_key(d: &str, id: &str) -> String {
-    format!("pause:Claude:{}", if id.is_empty() { d } else { id })
-}
-
 /// May Claude be asked for this dir's account now? Not while its cached read is recent (`live` asks
 /// anyway), nor during the pause after a 429 (`live` waits too).
 // ponytail: a helper that starts while another is still asking asks too; share the answer through the cache as
@@ -724,8 +720,8 @@ fn claude_may_ask(d: &str, cache: &Map<String, Value>, live: bool) -> Result<(),
     if !live && read.is_some_and(|f| (0.0..CLAUDE_RECENT).contains(&(at - f))) {
         return Err(Err::Recent);
     }
-    let until = cache.get(&pause_key(d, &id)).and_then(|p| p["until"].as_f64());
-    until.filter(|u| (at..at + MAX_PAUSE).contains(u)).map_or(Ok(()), |u| Err(Err::Limited(u)))
+    let until = cache.get(&format!("pause:Claude:{id}")).and_then(|p| p["until"].as_f64());
+    until.filter(|u| (at..at + MAX_PAUSE).contains(u)).map_or(Ok(()), |u| Err(Err::Paused(u)))
 }
 
 fn claude_parse(data: &Value, now: f64) -> Result<(Vec<Value>, i64), Err> {
@@ -2168,7 +2164,7 @@ fn why(name: &str, e: &Err) -> String {
         // cleaning as stderr: no raw reply values (an email or token) in it.
         Err::Other(m) => clean_other(m),
         Err::NotFound => "No such file or directory".into(),
-        Err::Limited(_) => "HTTP Error 429: Too Many Requests".into(),
+        Err::Limited(_) | Err::Paused(_) => "HTTP Error 429: Too Many Requests".into(),
         Err::Recent => "no active plan".into(), // shown only when that read had no limits (see row)
     }
 }
@@ -2179,7 +2175,7 @@ fn diag(e: &Err) -> String {
         Err::Missing(k) => format!("no {k}"),
         Err::Other(m) => clean_other(m),
         Err::NotFound => "not found".into(),
-        Err::Limited(_) | Err::Recent => "not asked".into(),
+        Err::Limited(_) | Err::Paused(_) | Err::Recent => "not asked".into(),
     }
 }
 
@@ -2546,13 +2542,14 @@ fn row(
                 }
             }
             // A recent read is as good as a live one: no error, unless it found no limits.
-            if cached && *e == Err::Recent {
-                provider.insert("reused".into(), json!(true));
-            } else {
+            if !(cached && *e == Err::Recent) {
                 provider.insert("error".into(), why(name, e).into());
             }
-            if let Err::Limited(until) = e {
+            if let Err::Limited(until) | Err::Paused(until) = e {
                 provider.insert("next_ask".into(), json!(until));
+            }
+            if matches!(e, Err::Paused(_) | Err::Recent) {
+                provider.insert("reused".into(), json!(true));
             }
             Some((Value::Object(provider), None))
         }
@@ -2612,8 +2609,10 @@ fn run(tasks: &[Task], cache_path: &str, live: bool) -> Vec<Value> {
     for (name, d, fetched) in fetched {
         let cache_key = format!("{name}:{d}");
         if let Err(Err::Limited(until)) = fetched {
-            let id = row_cache_id(&cache_key).0.unwrap_or_default();
-            updates.insert(pause_key(&d, &id), json!({"until": until}));
+            // Under the account: two folders with one login share it. A login that names no account gets none.
+            if let Some(id) = row_cache_id(&cache_key).0.filter(|id| !id.is_empty()) {
+                updates.insert(format!("pause:Claude:{id}"), json!({"until": until}));
+            }
         }
         if let Some((mut provider, update)) = row(name, &d, &fetched, &cache, at) {
             if let Some(limits) = provider.get_mut("limits") {
@@ -5567,6 +5566,16 @@ mod tests {
             let tasks: Vec<Task> = self.dirs.iter().map(|d| ("Claude", d.clone(), fetch)).collect();
             run(&tasks, &self.cache, live)
         }
+        /// A run that asks nobody. Its rows say so (`reused`), which is taken off to compare them with others.
+        fn run_unasked(&self, live: bool) -> Vec<Value> {
+            let asked = self.asked.lock().unwrap().len();
+            let mut rows = self.run(live);
+            assert_eq!(self.asked.lock().unwrap().len(), asked);
+            for row in &mut rows {
+                assert_eq!(row.as_object_mut().unwrap().remove("reused"), Some(json!(true)));
+            }
+            rows
+        }
         /// Let time go by: everything in the cache happened that much longer ago.
         fn wait(&self, minutes: f64) {
             let mut cache = cache_read(&self.cache);
@@ -5597,13 +5606,9 @@ mod tests {
         let first = rig.run(false);
         assert_eq!((rig.asked("a"), &first[0]["error"]), (1, &Value::Null));
         // the same row again (numbers, tickets, when they were read), without a request
-        let mut again = rig.run(false);
-        assert_eq!(rig.asked("a"), 1);
-        assert_eq!(again[0].as_object_mut().unwrap().remove("reused"), Some(json!(true)));
-        assert_eq!(again, first);
+        assert_eq!(rig.run_unasked(false), first);
         rig.wait(3.9);
-        rig.run(false);
-        assert_eq!(rig.asked("a"), 1);
+        rig.run_unasked(false);
         // --live asks anyway, and so does anyone once the read is 4 minutes old
         assert_eq!(rig.run(true)[0]["limits"][0]["used"], 55);
         assert_eq!(rig.asked("a"), 2);
@@ -5629,9 +5634,9 @@ mod tests {
         for (n, (header, pause)) in [("0", 3.0), ("", 3.0), ("-5", 3.0), ("soon", 3.0), ("1800", 30.0), ("999999", 60.0)].into_iter().enumerate() {
             rig.say("a", &[(429, header, 0)]);
             let row = rig.run(false);
+            assert_eq!((rig.asked("a"), &row[0]["reused"]), (n + 2, &Value::Null), "Retry-After: {header}");
             // nobody asks again before the pause is over, --live included
-            let held = (rig.run(false), rig.run(true));
-            assert_eq!(rig.asked("a"), n + 2, "Retry-After: {header}");
+            let held = (rig.run_unasked(false), rig.run_unasked(true));
             // all three show the old numbers, and say so
             assert_eq!((&row[0]["error"], &row[0]["limits"][0]["used"]), (&json!(TOO_MANY), &json!(40)));
             assert_eq!(asks_in(&row[0]), pause, "Retry-After: {header}");
@@ -5680,7 +5685,7 @@ mod tests {
         rig.say("b", &[(200, "", 10)]);
         rig.run(false);
         rig.login(&rig.dirs[1], "a");
-        assert_eq!((&rig.run(false)[1]["error"], rig.asked("a")), (&json!(TOO_MANY), 1));
+        assert_eq!(rig.run_unasked(false)[1]["error"], TOO_MANY);
     }
 
     #[test]

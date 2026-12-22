@@ -529,7 +529,7 @@ PlasmoidItem {
                             used: modelData.used
                             resets: modelData.resets
                             tint: provider.fill
-                            tickets: index === 0 ? BestPick.ticketsText(provider.account) : ""  // once per account
+                            tickets: index === 0 ? BestPick.ticketsText(provider.account, root.failure) : ""  // once per account
                             value: modelData.value || ""
                             warnLeft: Plasmoid.configuration.warnLeft
                             fg: root.fg

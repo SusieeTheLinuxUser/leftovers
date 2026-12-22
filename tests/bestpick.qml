@@ -163,6 +163,7 @@ QtObject {
         eq(BestPick.lowest(allO).old, "35m old", "the panel knows its number is old")
         eq([{ tickets: 2 }, { tickets: 2, error: "x" }, { tickets: 1, stale: true }, { tickets: 0, error: "x" }, {}].map(x => BestPick.ticketsText(x)),
            ["🎟 2", "🎟 2?", "🎟 1?", "", ""], "tickets from an old read get a ?")
+        eq(BestPick.ticketsText({ tickets: 1 }, "no output"), "🎟 1?", "all rows are old when the whole refresh failed")
 
         // how old the cached numbers under an error are; entries from before `fetched` say it without an age
         const note = (extra, limits) => BestPick.cachedNote(p("Claude", limits || [l("Weekly", 40, null)], extra), now)
@@ -189,8 +190,8 @@ QtObject {
         eq(BestPick.offline([p("A", [], down), p("Codex", [l("Weekly", 4, null)], { stale: true }), p("B", [], { error: "updates after next hermes use" })]), true, "offline")
         eq(BestPick.offline([p("A", [], down), p("B", [l("Weekly", 4, null)])]), false, "one provider answered: online")
         eq(BestPick.offline([p("A", [], { error: "HTTP Error 429: Too Many Requests" })]), false, "rate limited is not offline")
-        eq(BestPick.offline([p("A", [], down), p("Claude", [], { error: "HTTP Error 429: Too Many Requests" })]), false, "a 429 is an answer: don't retry it every minute")
-        eq(BestPick.offline([p("A", [], down), ...held.slice(1)]), true, "a rate-limited account that wasn't asked is no sign of a network")
+        eq(BestPick.offline([p("A", [], down), ...held.slice(1)]), false, "a 429 is an answer: don't retry it every minute")
+        eq(BestPick.offline([p("A", [], down), p("Claude", [], { error: "HTTP Error 429: Too Many Requests", next_ask: 100, reused: true })]), true, "a 429 from before is no sign of a network")
         eq(BestPick.offline([p("A", [], down), p("Claude", [l("Weekly", 4, null)], { reused: true })]), true, "nor is a read from before a quick reboot")
         eq(BestPick.offline([]), false, "no providers is not offline")
 

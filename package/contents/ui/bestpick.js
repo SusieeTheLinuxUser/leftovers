@@ -74,9 +74,10 @@ function age(p, nowSecs) {
     return p.fetched ? `${fmt(Math.max(0, nowSecs - p.fetched))} old` : "old"
 }
 
-// An account's banked free resets: "🎟 1", or "🎟 1?" from an old read (it may have been used since). "" = none.
-function ticketsText(p) {
-    return p.tickets > 0 ? `🎟 ${p.tickets}${p.error || p.stale ? "?" : ""}` : ""
+// An account's banked free resets: "🎟 1", or "🎟 1?" from an old read (it may have been used since; every
+// row is one after a refresh that `failed` as a whole). "" = none.
+function ticketsText(p, failed) {
+    return p.tickets > 0 ? `🎟 ${p.tickets}${failed || p.error || p.stale ? "?" : ""}` : ""
 }
 
 // The panel's flat row list: every limit of every provider, with provider/account attached. A reset
@@ -160,8 +161,8 @@ function refreshDue(nowMs, lastMs, everyMs, providers) {
 
 // No network: no provider answered this refresh (an HTTP error such as a 429 is an answer, and must
 // not be retried every minute) and at least one couldn't even connect. main.qml then tries again
-// after a minute (Wi-Fi is often not back yet right after waking or logging in). A `next_ask` or `reused`
-// row says nothing about the network: the helper prints it without asking.
+// after a minute (Wi-Fi is often not back yet right after waking or logging in). A `reused` row
+// says nothing about the network: the helper printed it without asking.
 function offline(providers) {
-    return providers.every(p => p.stale || p.next_ask || p.reused || (p.error && !p.error.startsWith("HTTP Error"))) && providers.some(p => p.error === "couldn't connect")
+    return providers.every(p => p.stale || p.reused || (p.error && !p.error.startsWith("HTTP Error"))) && providers.some(p => p.error === "couldn't connect")
 }

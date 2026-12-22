@@ -727,7 +727,7 @@ fn panel(
                 // the session-log fallback: numbers from the last CLI run, not this refresh
                 ui.label(RichText::new("from the last CLI run · not this refresh").small().weak());
             }
-            let tickets = logic::tickets_text(p);
+            let tickets = logic::tickets_text(p, failed);
             for (j, l) in limits.iter().enumerate() {
                 bar(ui, l, if j == 0 { &tickets } else { "" }, tint, now);
             }

@@ -227,11 +227,11 @@ pub fn cached_note(p: &Value, now: f64) -> String {
 
 /// No network: no provider answered this refresh (an HTTP error such as a 429 is an answer, and
 /// must not be retried every minute) and at least one couldn't even connect. The refresher then
-/// tries again after a minute (Wi-Fi is often not back yet right after waking). A `next_ask` or
-/// `reused` row says nothing about the network: the helper prints it without asking.
+/// tries again after a minute (Wi-Fi is often not back yet right after waking). A `reused` row
+/// says nothing about the network: the helper printed it without asking.
 pub fn offline(providers: &[Value]) -> bool {
     let no_answer = |p: &Value| p["error"].as_str().is_some_and(|e| !e.is_empty() && !e.starts_with("HTTP Error"));
-    providers.iter().all(|p| ["stale", "next_ask", "reused"].iter().any(|k| truthy_field(p, k)) || no_answer(p))
+    providers.iter().all(|p| truthy_field(p, "stale") || truthy_field(p, "reused") || no_answer(p))
         && providers.iter().any(|p| p["error"] == "couldn't connect")
 }
 
@@ -242,11 +242,11 @@ pub fn next_ask(providers: &[Value]) -> Option<f64> {
 }
 
 /// An account's banked free resets: "🎟 1", or "🎟 1?" from an old read (it may have been used
-/// since). "" = none.
-pub fn tickets_text(p: &Value) -> String {
+/// since; every row is one after a refresh that `failed` as a whole). "" = none.
+pub fn tickets_text(p: &Value, failed: bool) -> String {
     match banked(p) {
         0 => String::new(),
-        n => format!("🎟 {n}{}", unsure(p)),
+        n => format!("🎟 {n}{}", if failed { "?" } else { unsure(p) }),
     }
 }
 
@@ -1005,8 +1005,8 @@ mod tests {
         eq(offline(&rows), true, "offline");
         eq(offline(&[px("A", json!([]), down()), p("B", w())]), false, "one provider answered: online");
         eq(offline(&[px("A", json!([]), json!({"error": "HTTP Error 429: Too Many Requests"}))]), false, "rate limited is not offline");
-        eq(offline(&[px("A", json!([]), down()), px("Claude", json!([]), json!({"error": "HTTP Error 429: Too Many Requests"}))]), false, "a 429 is an answer: don't retry it every minute");
-        eq(offline(&[px("A", json!([]), down()), px("Claude", w(), json!({"error": "HTTP Error 429: Too Many Requests", "next_ask": 100}))]), true, "a rate-limited account that wasn't asked is no sign of a network");
+        eq(offline(&[px("A", json!([]), down()), px("Claude", json!([]), json!({"error": "HTTP Error 429: Too Many Requests", "next_ask": 100}))]), false, "a 429 is an answer: don't retry it every minute");
+        eq(offline(&[px("A", json!([]), down()), px("Claude", w(), json!({"error": "HTTP Error 429: Too Many Requests", "next_ask": 100, "reused": true}))]), true, "a 429 from before is no sign of a network");
         eq(offline(&[px("A", json!([]), down()), px("Claude", w(), json!({"reused": true}))]), true, "nor is a read from before a quick reboot");
         eq(offline(&[]), false, "no providers is not offline");
     }
@@ -1020,12 +1020,13 @@ mod tests {
 
     #[test]
     fn bestpick_tickets_text() {
-        let text = |extra: Value| tickets_text(&px("Claude", json!([]), extra));
+        let text = |extra: Value| tickets_text(&px("Claude", json!([]), extra), false);
         eq(text(json!({"tickets": 2})), "🎟 2", "live");
         eq(text(json!({"tickets": 2, "error": "x"})), "🎟 2?", "tickets from an old read get a ?");
         eq(text(json!({"tickets": 1, "stale": true})), "🎟 1?", "so do the session log's");
         eq(text(json!({"tickets": 0, "error": "x"})), "", "none");
         eq(text(json!({})), "", "no count");
+        eq(tickets_text(&px("Claude", json!([]), json!({"tickets": 1})), true), "🎟 1?", "all rows are old when the whole refresh failed");
     }
 
     #[test]
