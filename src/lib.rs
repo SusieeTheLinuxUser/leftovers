@@ -5723,6 +5723,14 @@ mod tests {
         rig.run(false); // a's 429
         rig.login(&rig.dirs[0], "b");
         assert_eq!((&rig.run(true)[0]["error"], rig.asked("b")), (&Value::Null, 2));
+        // logins that don't name their account can't be told apart, so the first one's 429 pauses neither
+        for account in ["a", "b"] {
+            let creds = json!({"claudeAiOauth": {"accessToken": account, "expiresAt": 9e12}});
+            fs::write(format!("{}/.credentials.json", rig.dirs[0]), creds.to_string()).unwrap();
+            fs::write(format!("{}/.claude.json", rig.dirs[0]), "{}").unwrap();
+            rig.run(true);
+        }
+        assert_eq!(rig.asked("b"), 3);
     }
 
     #[test]
