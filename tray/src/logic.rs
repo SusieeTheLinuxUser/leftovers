@@ -227,11 +227,36 @@ pub fn cached_note(p: &Value, now: f64) -> String {
 
 /// No network: no provider answered this refresh (an HTTP error such as a 429 is an answer, and
 /// must not be retried every minute) and at least one couldn't even connect. The refresher then
-/// tries again after a minute (Wi-Fi is often not back yet right after waking).
+/// tries again after a minute (Wi-Fi is often not back yet right after waking). A `reused` row
+/// says nothing about the network: the helper printed it without asking.
 pub fn offline(providers: &[Value]) -> bool {
     let no_answer = |p: &Value| p["error"].as_str().is_some_and(|e| !e.is_empty() && !e.starts_with("HTTP Error"));
-    providers.iter().all(|p| truthy_field(p, "stale") || no_answer(p))
+    providers.iter().all(|p| truthy_field(p, "stale") || truthy_field(p, "reused") || no_answer(p))
         && providers.iter().any(|p| p["error"] == "couldn't connect")
+}
+
+/// `refreshDue`'s last rule: when the first rate-limited account may be asked again. Worth a
+/// refresh then.
+pub fn next_ask(providers: &[Value]) -> Option<f64> {
+    providers.iter().filter_map(|p| p["next_ask"].as_f64()).min_by(f64::total_cmp)
+}
+
+/// An account's banked free resets: "🎟 1", or "🎟 1?" from an old read (it may have been used
+/// since; every row is one after a refresh that `failed` as a whole). "" = none.
+pub fn tickets_text(p: &Value, failed: bool) -> String {
+    match banked(p) {
+        0 => String::new(),
+        n => format!("🎟 {n}{}", if failed { "?" } else { unsure(p) }),
+    }
+}
+
+fn banked(p: &Value) -> i64 {
+    p["tickets"].as_i64().unwrap_or(0).max(0)
+}
+
+/// "?" when the row's numbers aren't from this refresh.
+fn unsure(p: &Value) -> &'static str {
+    if truthy_field(p, "error") || truthy_field(p, "stale") { "?" } else { "" }
 }
 
 // --- names.js (read-only: the tray reads names from a config file) ----------
@@ -364,17 +389,15 @@ pub fn best_pick_line(
 }
 
 /// "🎟 N reset(s)" when any shown account has free resets banked, summed over accounts
-/// (the panel shows the count per account, on its first bar), else "".
+/// (the panel shows the count per account, on its first bar), else "". One count from an old
+/// read makes the sum unsure too.
 pub fn tickets_note(providers: &[Value]) -> String {
-    let total = providers.iter().fold(0i64, |a, p| {
-        a.saturating_add(p["tickets"].as_i64().unwrap_or(0).max(0))
-    });
-    if total <= 0 {
-        String::new()
-    } else if total == 1 {
-        "🎟 1 reset".to_owned()
-    } else {
-        format!("🎟 {total} resets")
+    let total = providers.iter().fold(0i64, |a, p| a.saturating_add(banked(p)));
+    let unsure = providers.iter().filter(|p| banked(p) > 0).map(unsure).max().unwrap_or("");
+    match total {
+        0 => String::new(),
+        1 => format!("🎟 1 reset{unsure}"),
+        _ => format!("🎟 {total} resets{unsure}"),
     }
 }
 
@@ -982,8 +1005,28 @@ mod tests {
         eq(offline(&rows), true, "offline");
         eq(offline(&[px("A", json!([]), down()), p("B", w())]), false, "one provider answered: online");
         eq(offline(&[px("A", json!([]), json!({"error": "HTTP Error 429: Too Many Requests"}))]), false, "rate limited is not offline");
-        eq(offline(&[px("A", json!([]), down()), px("Claude", json!([]), json!({"error": "HTTP Error 429: Too Many Requests"}))]), false, "a 429 is an answer: don't retry it every minute");
+        eq(offline(&[px("A", json!([]), down()), px("Claude", json!([]), json!({"error": "HTTP Error 429: Too Many Requests", "next_ask": 100}))]), false, "a 429 is an answer: don't retry it every minute");
+        eq(offline(&[px("A", json!([]), down()), px("Claude", w(), json!({"error": "HTTP Error 429: Too Many Requests", "next_ask": 100, "reused": true}))]), true, "a 429 from before is no sign of a network");
+        eq(offline(&[px("A", json!([]), down()), px("Claude", w(), json!({"reused": true}))]), true, "nor is a read from before a quick reboot");
         eq(offline(&[]), false, "no providers is not offline");
+    }
+
+    #[test]
+    fn bestpick_next_ask() {
+        let rows = [p("B", json!([])), px("Claude", json!([]), json!({"next_ask": 300})), px("Claude", json!([]), json!({"next_ask": 100}))];
+        eq(next_ask(&rows), Some(100.0), "the first account that may be asked again");
+        eq(next_ask(&rows[..1]), None, "no account is rate-limited");
+    }
+
+    #[test]
+    fn bestpick_tickets_text() {
+        let text = |extra: Value| tickets_text(&px("Claude", json!([]), extra), false);
+        eq(text(json!({"tickets": 2})), "🎟 2", "live");
+        eq(text(json!({"tickets": 2, "error": "x"})), "🎟 2?", "tickets from an old read get a ?");
+        eq(text(json!({"tickets": 1, "stale": true})), "🎟 1?", "so do the session log's");
+        eq(text(json!({"tickets": 0, "error": "x"})), "", "none");
+        eq(text(json!({})), "", "no count");
+        eq(tickets_text(&px("Claude", json!([]), json!({"tickets": 1})), true), "🎟 1?", "all rows are old when the whole refresh failed");
     }
 
     #[test]
@@ -1238,6 +1281,10 @@ mod tests {
             "",
             "negative clamped to 0; a non-integer count reads as 0, like the panel's as_i64",
         );
+        let old = |tickets: i64| px("Claude", json!([]), json!({"tickets": tickets, "error": "HTTP Error 429"}));
+        let live = || px("Codex", json!([]), json!({"tickets": 1}));
+        eq(tickets_note(&[live(), old(1)]), "🎟 2 resets?", "one old count makes the sum unsure");
+        eq(tickets_note(&[live(), old(0)]), "🎟 1 reset", "an old row without tickets doesn't");
     }
 
     #[test]
@@ -1259,7 +1306,7 @@ mod tests {
         )];
         eq(
             tooltip_line(&no_pick, &empty, &[], false, NOW),
-            Some("Leftovers: 🎟 1 reset".to_owned()),
+            Some("Leftovers: 🎟 1 reset?".to_owned()),
             "no rankable row but tickets: the note alone",
         );
         eq(

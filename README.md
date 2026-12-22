@@ -40,6 +40,10 @@ widget's own config — **Clear all account names** in Configure… removes them
 
 The panel shows the limit closest to running out (single-model weeks like Weekly Opus, Sonnet or Fable don't count there). It reads … until the first refresh finishes, and – when that refresh has nothing to count. Logins are only read, never refreshed: if one expires, the widget keeps the last known numbers, says how old they are, and updates them after you next use that CLI.
 
+**Old numbers are marked:** when a provider doesn't answer, the card says how old its numbers are, and the panel and the banked resets get a "?" (`54%?`, `🎟 1?`), because they may have changed since.
+
+**Claude and "429 Too Many Requests":** Claude tells each account its usage only about once every 2 minutes, and everything that asks shares that: this widget, T3 Code, Claude Code. So a reading is shown again while it's less than 4 minutes old, and after a 429 the widget leaves that one account alone for 3 minutes and then tries again by itself.
+
 **Pace marker:** bars with a reset time and a known window length also show a thin line at the point where usage would sit if you spent it evenly across the window. The helper reports the window length as `window` where it knows it, only on allowances that reset: Codex's windows, Claude Session/Weekly, Grok's Weekly, Antigravity's weekly quota, and calendar-month plan bars (Mistral's Vibe/API budgets, Kiro's credits). Pay-as-you-go money — OpenRouter's credits and key-spend cap, fx — has no window, so no marker. If the fill has shrunk past the line you're going too fast — an ↑ hint (tooltip: "at this rate you run out before the reset"); if it hasn't reached the line yet you have spare room — a ↓ hint ("room left for the rest of the window"). The panel tooltip appends "(under pace)"/"(over pace)" per limit.
 
 Hide the providers you don't use in the widget's **Configure…** dialog; hidden ones aren't fetched at all.
@@ -67,7 +71,7 @@ kpackagetool6 -t Plasma/Applet -i package   # -u to upgrade
 Then add **Leftovers** to a panel or the desktop. The store package has a ready-made x86_64 Linux build
 (no Python or other dependencies); on other CPUs, build from source as above (needs [Rust](https://rustup.rs)).
 
-Debug the data side with `target/release/leftovers` (it prints the JSON the widget draws); `cargo test` runs the parser tests.
+Debug the data side with `target/release/leftovers` (it prints the JSON the widget draws; `--live` asks Claude even if its last reading is only a minute old); `cargo test` runs the parser tests.
 
 ## Windows (preview)
 

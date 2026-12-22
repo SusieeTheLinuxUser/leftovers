@@ -122,8 +122,9 @@ PlasmoidItem {
     property var picks: ({})  // provider name -> account index, kept on root so refreshes don't reset it
 
     // … is only "still loading". After a refresh, nothing to count (no account, or only extra limits) is –.
+    // A number from an old read (the refresh failed) gets a "?": it may have changed since.
     function panelLabel() {
-        if (lowest) return `${Math.round(lowestLeft)}%`
+        if (lowest) return `${Math.round(lowestLeft)}%${lowest.old || failure ? "?" : ""}`
         if (providers.length === 0 && !failure && lastGood === 0) return "…"
         return "–"
     }
@@ -213,8 +214,8 @@ PlasmoidItem {
         }
     }
 
-    // Every 30 s: move the countdowns on, and refresh when one is due. Claude's usage endpoint returns
-    // 429 when polled much faster than every 5 min; offline, nothing reaches it, so retry sooner.
+    // Every 30 s: move the countdowns on, and refresh when one is due: every 5 min, sooner when offline or
+    // when a rate-limited account may be asked again.
     Timer {
         interval: 30 * 1000
         running: true
@@ -222,7 +223,7 @@ PlasmoidItem {
         triggeredOnStart: true
         onTriggered: {
             root.now = Date.now()
-            if (BestPick.refreshDue(root.now, root.lastFetch, (BestPick.offline(root.providers) ? 1 : 5) * 60 * 1000 - 1000))  // 1 s early, or a tick that fires a hair too soon costs 30 s
+            if (BestPick.refreshDue(root.now, root.lastFetch, (BestPick.offline(root.providers) ? 1 : 5) * 60 * 1000 - 1000, root.providers))  // 1 s early, or a tick that fires a hair too soon costs 30 s
                 root.fetch()
         }
     }
@@ -528,7 +529,7 @@ PlasmoidItem {
                             used: modelData.used
                             resets: modelData.resets
                             tint: provider.fill
-                            tickets: index === 0 ? provider.account.tickets || 0 : 0  // once per account
+                            tickets: index === 0 ? BestPick.ticketsText(provider.account, root.failure) : ""  // once per account
                             value: modelData.value || ""
                             warnLeft: Plasmoid.configuration.warnLeft
                             fg: root.fg

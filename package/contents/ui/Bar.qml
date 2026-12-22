@@ -9,7 +9,7 @@ ColumnLayout {
     property var used  // null = no measurement (e.g. OpenCode's percent null): shown as "?", never a full bar
     property var resets  // epoch seconds, null while the window hasn't started
     property color tint
-    property int tickets  // free resets the provider gave you
+    property string tickets  // free resets the provider gave you, e.g. "🎟 1" (BestPick.ticketsText)
     property string value  // shown instead of the percentage, e.g. "$15.10" for money
     property real warnLeft: 30  // % left below which the row turns red; 0 = never
     property color fg: Kirigami.Theme.textColor  // main.qml passes the card's text color
@@ -49,8 +49,8 @@ ColumnLayout {
             Layout.fillWidth: true
         }
         Text {
-            visible: bar.tickets > 0
-            text: `🎟 ${bar.tickets}`
+            visible: bar.tickets !== ""
+            text: bar.tickets
             color: bar.fg
             font: Kirigami.Theme.smallFont
         }

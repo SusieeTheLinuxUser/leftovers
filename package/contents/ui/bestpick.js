@@ -67,17 +67,30 @@ function fmt(secs) {
     return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${Math.max(1, m)}m`
 }
 
+// How old a row's numbers are when they come from an old read: "35m old", or "old" when no time was noted
+// (the session-log fallback, a cache entry from before `fetched`). "" = live.
+function age(p, nowSecs) {
+    if (!p.error && !p.stale) return ""
+    return p.fetched ? `${fmt(Math.max(0, nowSecs - p.fetched))} old` : "old"
+}
+
+// An account's banked free resets: "🎟 1", or "🎟 1?" from an old read (it may have been used since; every
+// row is one after a refresh that `failed` as a whole). "" = none.
+function ticketsText(p, failed) {
+    return p.tickets > 0 ? `🎟 ${p.tickets}${failed || p.error || p.stale ? "?" : ""}` : ""
+}
+
 // The panel's flat row list: every limit of every provider, with provider/account attached. A reset
 // that already passed counts as unused, like the helper's refill_passed — but only for a numeric
 // `used`; a nonnumeric one (no measurement, e.g. an unknown budget) stays null so lowest() skips it
 // instead of reading 100 - null as 100%. Its `value` ("€28.95/€255") goes too: that was last period's
 // spend. The provider's `stale` flag (the session-log fallback) is carried onto the row so lowest()
-// can skip it too.
+// can skip it too, and so is its age(), for the panel and the tooltip.
 function allLimits(providers, nowMs) {
     const out = []
     for (const p of providers)
         for (const l of p.limits)
-            out.push(Object.assign({ provider: p.name, account: p.account, stale: !!p.stale }, l,
+            out.push(Object.assign({ provider: p.name, account: p.account, stale: !!p.stale, old: age(p, nowMs / 1000) }, l,
                 l.resets && l.resets * 1000 <= nowMs && typeof l.used === "number" ? { used: 0, value: undefined } : {}))
     return out
 }
@@ -90,10 +103,12 @@ function lowest(all) {
 
 // The tooltip's right-hand text for a limit: its `value` when it has one, else "% left" — a
 // nonnumeric `used` (an unknown budget) reads as "unknown", never as 100% left (100 - null = 100).
+// Old numbers add their age.
 function leftText(l) {
-    if (l.value) return l.value
-    if (typeof l.used !== "number" || !isFinite(l.used)) return "unknown"
-    return `${Math.round(Math.max(0, 100 - l.used))}% left`
+    const left = l.value ? l.value
+        : typeof l.used !== "number" || !isFinite(l.used) ? "unknown"
+        : `${Math.round(Math.max(0, 100 - l.used))}% left`
+    return l.old ? `${left}, ${l.old}` : left
 }
 
 // The refill scan after each good parse: a limit key "provider|account|name" that was >=95% used at
@@ -132,18 +147,22 @@ function refills(providers, lastUsed, nowSecs) {
 // helper's `fetched`; a cache entry from before it existed has none).
 function cachedNote(p, nowSecs) {
     if (!p.limits.length) return p.error
-    return `last known numbers${p.fetched ? `, ${fmt(Math.max(0, nowSecs - p.fetched))} old` : ""} · ${p.error}`
+    return `last known numbers${p.fetched ? `, ${age(p, nowSecs)}` : ""} · ${p.error}`
 }
 
 // Whether the next refresh is due. By the wall clock: a QML Timer stops while the PC sleeps, which
 // left the numbers from before the sleep on screen for up to a whole interval after waking.
-function refreshDue(nowMs, lastMs, everyMs) {
+// A rate-limited Claude account says when it may be asked again, its `next_ask`: worth a refresh too, once
+// (after it, `lastMs` is past that time).
+function refreshDue(nowMs, lastMs, everyMs, providers) {
     return nowMs - lastMs >= everyMs || nowMs < lastMs
+        || providers.some(p => p.next_ask * 1000 > lastMs && p.next_ask * 1000 <= nowMs)
 }
 
 // No network: no provider answered this refresh (an HTTP error such as a 429 is an answer, and must
 // not be retried every minute) and at least one couldn't even connect. main.qml then tries again
-// after a minute (Wi-Fi is often not back yet right after waking or logging in).
+// after a minute (Wi-Fi is often not back yet right after waking or logging in). A `reused` row
+// says nothing about the network: the helper printed it without asking.
 function offline(providers) {
-    return providers.every(p => p.stale || (p.error && !p.error.startsWith("HTTP Error"))) && providers.some(p => p.error === "couldn't connect")
+    return providers.every(p => p.stale || p.reused || (p.error && !p.error.startsWith("HTTP Error"))) && providers.some(p => p.error === "couldn't connect")
 }
