@@ -129,11 +129,11 @@ Handoff notes for coding agents. User-facing docs are in README.md.
   (one model's bucket running out leaves the others usable). Promo gone from `limits` = line gone.
   The launch's free reset sits in `cedar_ember.grants` (label "New model launch: one Fable reset…") and is
   already counted as 🎟.
-  **Its rate limit** (worked out 2026-12-22 from T3 Code's request log and our cache; it explains all 32 answers one account got that evening): each account
-  gets one answer per 2 minutes and saves up 3–5, a refused request costs nothing, and the `Retry-After` is 0 or missing (anthropics/claude-code#30930, #31637). Whoever asks first gets the answer;
-  T3 Code alone takes 2 per account every 5 minutes. So `claude_may_ask()` shows a read under `CLAUDE_RECENT` (4 min) again (`Err::Recent`, a normal
+  **Its rate limit** (worked out 2026-12-22 from T3 Code's request log, the Claude CLI's `cachedUsageUtilization` and our cache; it gets 236 of 256 answers of that evening right): each account
+  gets one answer per 120–125 s and saves up 3–5, a refused request costs nothing, and the `Retry-After` is 0 or missing (anthropics/claude-code#30930, #31637). Whoever asks first gets the answer;
+  T3 Code alone takes 2 per account every 5 minutes (one itself, one through the Claude CLI). So `claude_may_ask()` shows a read under `CLAUDE_RECENT` (4 min) again (`Err::Recent`, a normal
   row plus `reused`) and holds an account for `CLAUDE_PAUSE` (3 min, or a longer `Retry-After` up to 1 h) after a 429 (`Err::Limited`). Simulated with T3 Code
-  running, old numbers show 8% of the time, against 28% before, 22% without the early retry and 13% with a pause that grows to 10 min. Traps: the pause
+  running, old numbers show 8% of the time, against 28% before (54–71% while the widget's timer sits right behind T3 Code's, as it did that evening), 22% without the early retry and 13% with a pause that grows to 10 min. Traps: the pause
   must stay shorter than the reuse (or a retry asks for the healthy accounts too) and no multiple of 5 min (or the widget keeps coming right after
   T3 Code); `next_ask` on a reused row makes the widget refresh 2–4 times as often, every other provider included.
 - Codex `wham/usage`: `rate_limit.primary_window` / `secondary_window` hold `used_percent`,
