@@ -90,7 +90,7 @@ jobs:
               @{ name = "Weekly"; used = 20; resets = $now + 2 * 86400; window = 604800 }) },
             @{ name = "Claude"; account = "b@example.com"; limits = @(
               @{ name = "Weekly"; used = 80; resets = $now + 5 * 86400; window = 604800 }) },
-            @{ name = "Codex"; account = "c@example.com"; error = "429 Too Many Requests"; limits = @(
+            @{ name = "Codex"; account = "c@example.com"; error = "HTTP Error 429: Too Many Requests"; fetched = $now - 2100; tickets = 1; limits = @(
               @{ name = "Weekly"; used = 90; resets = $now + 86400; window = 604800 }) },
             @{ name = "Mistral"; account = "d@example.com"; limits = @(
               @{ name = "Vibe"; used = 11; value = "€28.95/€255"; resets = $now + 20 * 86400; window = 2592000 },

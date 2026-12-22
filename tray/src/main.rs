@@ -244,13 +244,15 @@ fn pin_tip_file_ok(path: &std::path::Path) -> bool {
     config::load_checked_from(path).is_ok()
 }
 
-/// Fetches every `refresh_minutes`, or at once on `Msg::Refresh` and after Settings are saved.
+/// Fetches every `refresh_minutes`, or at once on `Msg::Refresh` and after Settings are saved (then
+/// Claude is asked even right after its last read).
 /// `LEFTOVERS_TRAY_DEMO=<file.json>` shows that file instead of fetching and, once it is loaded,
 /// opens the popup, or the dialog `LEFTOVERS_TRAY_DEMO_VIEW` names (settings, about, pin): CI's
 /// screenshot check.
 fn refresher(tx: Sender<Msg>, wake: Receiver<()>, ctx: egui::Context) {
     let demo = std::env::var_os("LEFTOVERS_TRAY_DEMO");
     let mut first = true;
+    let mut live = false;
     loop {
         let cfg = config::load();
         let data: Option<Value> = match &demo {
@@ -264,14 +266,16 @@ fn refresher(tx: Sender<Msg>, wake: Receiver<()>, ctx: egui::Context) {
                 let skip = cfg.hidden.into_iter().collect();
                 // report() turns a provider's panic into its error row; this catches the rest
                 // (the cache code), so the refresher thread survives to try again next time
-                std::panic::catch_unwind(|| leftovers::report(&skip)).ok()
+                std::panic::catch_unwind(|| leftovers::report(&skip, live)).ok()
             }
         };
         let mut offline = false;
+        let mut next_ask = None;
         let msg = match data {
             Some(v) => {
                 let rows = v["providers"].as_array().cloned().unwrap_or_default();
                 offline = logic::offline(&rows);
+                next_ask = logic::next_ask(&rows);
                 Msg::Data(rows)
             }
             None => Msg::Failed,
@@ -287,6 +291,7 @@ fn refresher(tx: Sender<Msg>, wake: Receiver<()>, ctx: egui::Context) {
         while wake.try_recv().is_ok() {
             requested = true;
         }
+        live = requested;
         if demo.is_some() && std::mem::take(&mut first) {
             let view = std::env::var("LEFTOVERS_TRAY_DEMO_VIEW").unwrap_or_default();
             let _ = tx.send(match view.as_str() {
@@ -301,7 +306,12 @@ fn refresher(tx: Sender<Msg>, wake: Receiver<()>, ctx: egui::Context) {
             continue; // a wake arrived during the fetch: reload the config and fetch again now
         }
         // offline, nothing reaches a provider: look again soon instead of waiting out the interval
-        let period = Duration::from_secs(if offline { 60 } else { cfg.refresh_minutes * 60 });
+        let mut period = Duration::from_secs(if offline { 60 } else { cfg.refresh_minutes * 60 });
+        // a rate-limited Claude account says when it may be asked again: don't wait longer than that
+        // (2 s more: accounts refused in one refresh are a second or so apart)
+        if let Some(at) = next_ask {
+            period = period.min(Duration::from_secs_f64((at - now()).max(0.0) + 2.0));
+        }
         // Whether Instant counts time spent asleep depends on the OS; the wall clock does, so a
         // refresh that came due during a sleep runs at the next 30 s check after resuming.
         let (deadline, wall_deadline) = (Instant::now() + period, SystemTime::now() + period);
@@ -311,7 +321,11 @@ fn refresher(tx: Sender<Msg>, wake: Receiver<()>, ctx: egui::Context) {
                 break; // time for the next fetch
             }
             match wake.recv_timeout(remaining.min(Duration::from_secs(30))) {
-                Ok(()) => break, // Refresh now / settings saved: fetch at once
+                // Refresh now / settings saved: fetch at once
+                Ok(()) => {
+                    live = true;
+                    break;
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if tx.send(Msg::Tick).is_err() {
                         return;
@@ -713,9 +727,9 @@ fn panel(
                 // the session-log fallback: numbers from the last CLI run, not this refresh
                 ui.label(RichText::new("from the last CLI run · not this refresh").small().weak());
             }
-            let tickets = p["tickets"].as_i64().unwrap_or(0).max(0);
+            let tickets = logic::tickets_text(p);
             for (j, l) in limits.iter().enumerate() {
-                bar(ui, l, if j == 0 { tickets } else { 0 }, tint, now);
+                bar(ui, l, if j == 0 { &tickets } else { "" }, tint, now);
             }
             ui.add_space(6.0);
         }
@@ -914,7 +928,7 @@ fn row_fill(l: &Value, now: f64) -> (f64, bool, String) {
 }
 
 /// One limit row, like Bar.qml: label, 🎟, countdown, pace hint, % or value, then the bar.
-fn bar(ui: &mut Ui, l: &Value, tickets: i64, tint: Color32, now: f64) {
+fn bar(ui: &mut Ui, l: &Value, tickets: &str, tint: Color32, now: f64) {
     let resets = l["resets"].as_f64().filter(|r| *r != 0.0);
     let window = l["window"].as_f64();
     let secs = resets.map_or(0.0, |r| r - now);
@@ -948,8 +962,8 @@ fn bar(ui: &mut Ui, l: &Value, tickets: i64, tint: Color32, now: f64) {
                         .color(v.weak_text_color()),
                 );
             }
-            if tickets > 0 {
-                ui.label(RichText::new(format!("🎟 {tickets}")).small());
+            if !tickets.is_empty() {
+                ui.label(RichText::new(tickets).small());
             }
         });
     });

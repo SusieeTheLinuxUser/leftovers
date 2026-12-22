@@ -21,6 +21,10 @@ enum Err {
     NotFound,
     Missing(String),
     Other(String),
+    /// Claude's 429: nobody should ask again before this time (epoch seconds).
+    Limited(f64),
+    /// Claude wasn't asked: the cached read is recent enough to show again.
+    Recent,
 }
 
 impl From<io::Error> for Err {
@@ -632,7 +636,8 @@ fn cmd_stdout(prog: &str, args: &[&str]) -> Result<String, Err> {
     Ok(cmd_stdout_status(prog, args)?.0)
 }
 
-fn claude(d: &str) -> Fetch {
+/// This dir's login: (email, identity, token). No request.
+fn claude_login(d: &str) -> Result<(String, String, String), Err> {
     let file = read_json(&format!("{d}/.credentials.json"))?;
     // Claude Code keeps MCP logins in this file too, so it outlives a signed-out account.
     let Some(creds) = file.get("claudeAiOauth").filter(|c| truthy(c)) else { return Err(Err::NotFound) };
@@ -646,22 +651,75 @@ fn claude(d: &str) -> Fetch {
         let part = |k: &str| v.get(k)?.as_str().filter(|s| !s.is_empty());
         Some(format!("{}/{}", part("accountUuid")?, part("organizationUuid")?))
     });
-    note_cache_id("Claude", d, id.unwrap_or_default());
+    let id = id.unwrap_or_default();
+    note_cache_id("Claude", d, id.clone());
     fresh(num(key(creds, "expiresAt")?)? / 1000.0, "claude")?;
-    let bearer = format!("Bearer {}", text(key(creds, "accessToken")?)?);
+    Ok((email, id, text(key(creds, "accessToken")?)?.to_string()))
+}
+
+fn claude(d: &str) -> Fetch {
     // cedar_ember=1 adds the free limit resets Anthropic grants, skip_spend=1 matches T3 Code's
     // request (apps/server/src/provider/claudeResetCredits.ts) — same request, same grants.
-    let data = get(
-        "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1",
-        // Generic clients get 429 here, and other surfaces aren't eligible for resets: identify as the CLI.
-        &[
-            ("Authorization", &bearer),
-            ("anthropic-beta", "oauth-2025-04-20"),
-            ("User-Agent", &format!("claude-cli/{} (external, cli)", claude_version())),
-        ],
-    )?;
+    claude_at(d, "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1")
+}
+
+/// claude() with the address as a parameter, so tests can answer from a local server.
+fn claude_at(d: &str, url: &str) -> Fetch {
+    let (email, _, token) = claude_login(d)?;
+    // Generic clients get 429 here, and other surfaces aren't eligible for resets: identify as the CLI.
+    let mut res = agent()
+        .get(url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .header("User-Agent", format!("claude-cli/{} (external, cli)", claude_version()))
+        .config()
+        .http_status_as_error(false) // ureq's status error would drop the 429's Retry-After
+        .build()
+        .call()
+        .map_err(http_err)?;
+    let status = res.status().as_u16();
+    if status == 429 {
+        // Retry-After is usually 0 here, which only earns another 429: it can make the pause longer, never shorter.
+        let secs = res.headers().get("retry-after").and_then(|v| v.to_str().ok()?.trim().parse::<u32>().ok()).unwrap_or(0);
+        return Err(Err::Limited((now() + f64::from(secs).clamp(CLAUDE_PAUSE, MAX_PAUSE)).floor()));
+    }
+    if status >= 400 {
+        return Err(http_err(ureq::Error::StatusCode(status)));
+    }
+    let data = serde_json::from_str(&res.body_mut().read_to_string().map_err(http_err)?)?;
     let (limits, tickets) = claude_parse(&data, now())?;
     Ok((email, limits, Some(tickets)))
+}
+
+/// Claude's usage page gives each account one answer every 2 minutes and saves up a few (measured
+/// 2026-12-22), and whoever asks first gets it: this widget, T3 Code, Claude Code, an agent running
+/// the helper by hand. So a read younger than this is shown again instead of asking. Under the
+/// widget's 5 minutes, so its own refresh does ask.
+const CLAUDE_RECENT: f64 = 4.0 * 60.0;
+
+/// After a 429 nobody asks for that account this long. By then there is an answer again, unless
+/// another app took it. Shorter than CLAUDE_RECENT, or trying again would ask for the accounts that
+/// did answer too; and no multiple of T3 Code's 5 minutes, or the widget would come right after it
+/// (and get the 429) every time.
+const CLAUDE_PAUSE: f64 = 3.0 * 60.0;
+
+/// The longest pause, whatever Retry-After says (and whatever a wrong clock once stored).
+const MAX_PAUSE: f64 = 3600.0;
+
+/// May Claude be asked for this dir's account now? Not while its cached read is recent (`live` asks
+/// anyway), nor during the pause after a 429 (`live` waits too).
+// ponytail: a helper that starts while another is still asking asks too; share the answer through the cache as
+// soon as it is in, not at the end of the run, if that ever matters
+fn claude_may_ask(d: &str, cache: &Map<String, Value>, live: bool) -> Result<(), Err> {
+    let (email, id, _) = claude_login(d)?;
+    let (key, at) = (format!("Claude:{d}"), now());
+    let read = cache.get(&key).filter(|c| same_account(c, Some(&json!(email)), Some(&id), true)).and_then(|c| c.get("fetched")?.as_f64());
+    // an age below 0 (the clock was set back) is no age at all: ask
+    if !live && read.is_some_and(|f| (0.0..CLAUDE_RECENT).contains(&(at - f))) {
+        return Err(Err::Recent);
+    }
+    let until = cache.get(&format!("pause:{key}")).filter(|p| p["id"] == id).and_then(|p| p["until"].as_f64());
+    until.filter(|u| (at..at + MAX_PAUSE).contains(u)).map_or(Ok(()), |u| Err(Err::Limited(u)))
 }
 
 fn claude_parse(data: &Value, now: f64) -> Result<(Vec<Value>, i64), Err> {
@@ -2104,6 +2162,8 @@ fn why(name: &str, e: &Err) -> String {
         // cleaning as stderr: no raw reply values (an email or token) in it.
         Err::Other(m) => clean_other(m),
         Err::NotFound => "No such file or directory".into(),
+        Err::Limited(_) => "HTTP Error 429: Too Many Requests".into(),
+        Err::Recent => "no active plan".into(), // shown only when that read had no limits (see row)
     }
 }
 
@@ -2113,6 +2173,7 @@ fn diag(e: &Err) -> String {
         Err::Missing(k) => format!("no {k}"),
         Err::Other(m) => clean_other(m),
         Err::NotFound => "not found".into(),
+        Err::Limited(_) | Err::Recent => "not asked".into(),
     }
 }
 
@@ -2182,16 +2243,19 @@ fn cache_merge(path: &str, updates: &Map<String, Value>) {
     migrate_cache(&mut cache);
     for (k, v) in updates {
         let mut v = v.clone();
-        // An update with no `tickets` (Codex session-log fallback) keeps the newest stored count,
-        // but only the same account's: another login may have been saved under this dir since.
-        let stored = cache
-            .get(k)
-            .filter(|c| {
-                let (id, id_expected) = row_cache_id(k);
-                same_account(c, v.get("account"), id.as_deref(), id_expected)
-            })
-            .and_then(|c| c.get("tickets"));
-        if let (Some(o), Some(t)) = (v.as_object_mut(), stored) {
+        // Only the same account's entry: another login may have been saved under this dir since.
+        let stored = cache.get(k).filter(|c| {
+            let (id, id_expected) = row_cache_id(k);
+            same_account(c, v.get("account"), id.as_deref(), id_expected)
+        });
+        // Another helper read it after we did, and merged first: the newer numbers stay. (A time
+        // still to come is a clock set back, and must not block every later update.)
+        let read = |e: &Value| e.get("fetched").and_then(Value::as_f64);
+        if stored.and_then(read).zip(read(&v)).is_some_and(|(theirs, ours)| ours < theirs && theirs <= now()) {
+            continue;
+        }
+        // An update with no `tickets` (Codex session-log fallback) keeps the newest stored count.
+        if let (Some(o), Some(t)) = (v.as_object_mut(), stored.and_then(|c| c.get("tickets"))) {
             o.entry("tickets").or_insert_with(|| t.clone());
         }
         cache.insert(k.clone(), v);
@@ -2410,6 +2474,8 @@ fn row(
             // leave the row out of its picks and refill checks (fresh rows stay eligible).
             if stale {
                 provider.insert("stale".into(), json!(true));
+            } else {
+                provider.insert("fetched".into(), json!(now));
             }
             let update = if stale {
                 None
@@ -2473,25 +2539,29 @@ fn row(
                     }
                 }
             }
-            provider.insert("error".into(), why(name, e).into());
+            // A recent read is as good as a live one: no error, unless it found no limits.
+            if cached && *e == Err::Recent {
+                provider.insert("reused".into(), json!(true));
+            } else {
+                provider.insert("error".into(), why(name, e).into());
+            }
+            if let Err::Limited(until) = e {
+                provider.insert("next_ask".into(), json!(until));
+            }
             Some((Value::Object(provider), None))
         }
     }
 }
 
+type Task = (&'static str, String, fn(&str) -> Fetch);
+
 /// Fetch every account (minus `skip`), merge the cache, and return the JSON the widget draws.
-pub fn report(skip: &HashSet<String>) -> Value {
-    type Task = (&'static str, String, fn(&str) -> Fetch);
-    type Row = (&'static str, String, Fetch);
-    let cache_path = format!("{}/.cache/leftovers.json", home());
-    let mut cache = cache_read(&cache_path);
-    migrate_cache(&mut cache);
+/// `live`: ask Claude even when its last read is only a few minutes old (see claude_may_ask).
+pub fn report(skip: &HashSet<String>, live: bool) -> Value {
     // This run's fetches repopulate the captured cache identities (note_cache_id).
     if let Ok(mut m) = cache_ids().lock() {
         m.clear();
     }
-    let mut result = vec![];
-    let mut updates = Map::new();
     let mut tasks: Vec<Task> = vec![];
     for (name, fetch, dirs) in PROVIDERS {
         if skip.contains(name) {
@@ -2507,19 +2577,38 @@ pub fn report(skip: &HashSet<String>) -> Value {
             tasks.push((name, d, fetch));
         }
     }
+    json!({"providers": run(&tasks, &format!("{}/.cache/leftovers.json", home()), live)})
+}
+
+/// Fetch these accounts, all at once, merge the cache, and return their rows.
+fn run(tasks: &[Task], cache_path: &str, live: bool) -> Vec<Value> {
+    type Row = (&'static str, String, Fetch);
+    // When this run asked, for `fetched`: a slow provider (or a PC that sleeps meanwhile) must not make the
+    // others' reads look newer. Whole seconds: a fraction can come back from the cache slightly different.
+    let at = now().floor();
+    let mut cache = cache_read(cache_path);
+    migrate_cache(&mut cache);
+    let mut result = vec![];
+    let mut updates = Map::new();
     // Fetches only read their own login files and hit the network/run a CLI; nothing mutable is
     // shared (the statics are OnceLocks of Sync values), so they can all run at once.
     let fetched: Vec<Row> = std::thread::scope(|s| {
         // If the OS refuses a thread, run that fetch here instead of dropping its row.
         let handles: Vec<_> = tasks.iter().map(|(name, d, fetch)| {
-            let job = || (*name, d.clone(), fetch(d));
+            let job = || {
+                let ask = if *name == "Claude" { claude_may_ask(d, &cache, live) } else { Ok(()) };
+                (*name, d.clone(), ask.and_then(|()| fetch(d)))
+            };
             std::thread::Builder::new().spawn_scoped(s, job).map_err(|_| job())
         }).collect();
-        handles.into_iter().zip(&tasks).map(|(h, (name, d, _))| h.map_or_else(|row| row, |h| joined(name, d, h.join()))).collect()
+        handles.into_iter().zip(tasks).map(|(h, (name, d, _))| h.map_or_else(|row| row, |h| joined(name, d, h.join()))).collect()
     });
     for (name, d, fetched) in fetched {
         let cache_key = format!("{name}:{d}");
-        if let Some((mut provider, update)) = row(name, &d, &fetched, &cache, now()) {
+        if let Err(Err::Limited(until)) = fetched {
+            updates.insert(format!("pause:{cache_key}"), json!({"id": row_cache_id(&cache_key).0, "until": until}));
+        }
+        if let Some((mut provider, update)) = row(name, &d, &fetched, &cache, at) {
             if let Some(limits) = provider.get_mut("limits") {
                 refill_passed(limits, now());
             }
@@ -2530,14 +2619,15 @@ pub fn report(skip: &HashSet<String>) -> Value {
             result.push(provider);
         }
     }
-    cache_merge(&cache_path, &updates);
-    json!({"providers": result})
+    cache_merge(cache_path, &updates);
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
+    use std::sync::Arc;
 
     fn t(s: &str) -> f64 {
         ts_str(s).unwrap()
@@ -5390,6 +5480,261 @@ mod tests {
         let (provider, _) = row("Claude", "/h/extra", &other("timed out"), &cache, 0.0).unwrap();
         let extra: Vec<_> = provider["limits"].as_array().unwrap().iter().map(|l| l["extra"] == json!(true)).collect();
         assert_eq!(extra, [false, true, true]);
+    }
+
+    // ---- Claude's shared request allowance (HTTP 429) ----
+
+    /// Claude accounts in a temp folder, and a local stand-in for the usage page that counts who asks.
+    struct Rig {
+        dirs: Vec<String>,
+        cache: String,
+        says: Arc<Mutex<HashMap<String, Vec<Reply>>>>,
+        asked: Arc<Mutex<Vec<String>>>,
+        _ids: std::sync::MutexGuard<'static, ()>, // another test clears the identity map
+    }
+    /// (status, Retry-After, % used)
+    type Reply = (u16, &'static str, u32);
+    const TOO_MANY: &str = "HTTP Error 429: Too Many Requests";
+
+    impl Rig {
+        fn new(tag: &str, accounts: &[&str]) -> Rig {
+            let _ids = CACHE_ID_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let root = tmp(tag);
+            let page = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", page.local_addr().unwrap());
+            let path = |name: &str| root.join(name).to_str().unwrap().to_string();
+            let rig = Rig {
+                dirs: accounts.iter().map(|a| path(a)).collect(),
+                cache: path("leftovers.json"),
+                says: Arc::default(),
+                asked: Arc::default(),
+                _ids,
+            };
+            for (dir, account) in rig.dirs.iter().zip(accounts) {
+                fs::create_dir_all(dir).unwrap();
+                fs::write(format!("{dir}/url"), &url).unwrap();
+                rig.login(dir, account);
+            }
+            let (says, asked) = (rig.says.clone(), rig.asked.clone());
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader, Write};
+                for stream in page.incoming() {
+                    let mut stream = stream.unwrap();
+                    let head = BufReader::new(stream.try_clone().unwrap()).lines().map(Result::unwrap);
+                    let head: Vec<String> = head.take_while(|l| !l.is_empty()).collect();
+                    let auth = head.iter().find(|l| l.to_lowercase().starts_with("authorization:")).unwrap();
+                    let account = auth.rsplit(' ').next().unwrap().to_string();
+                    let (status, retry_after, used) = {
+                        let mut says = says.lock().unwrap();
+                        let next = says.get_mut(&account).unwrap();
+                        if next.len() > 1 { next.remove(0) } else { next[0] } // the last answer stays
+                    };
+                    asked.lock().unwrap().push(account);
+                    let body = json!({
+                        "seven_day": {"utilization": used, "resets_at": null},
+                        "cedar_ember": {"eligible": true, "grants": [{"usable_now": true, "resets_left": 1}]},
+                    });
+                    let body = if status == 200 { body.to_string() } else { "{}".into() };
+                    let retry = if retry_after.is_empty() { String::new() } else { format!("retry-after: {retry_after}\r\n") };
+                    let len = body.len();
+                    write!(stream, "HTTP/1.1 {status} X\r\n{retry}content-length: {len}\r\nconnection: close\r\n\r\n{body}").unwrap();
+                }
+            });
+            rig
+        }
+        fn login(&self, dir: &str, account: &str) {
+            let creds = json!({"claudeAiOauth": {"accessToken": account, "expiresAt": 9e12, "accountUuid": account, "organizationUuid": "org"}});
+            fs::write(format!("{dir}/.credentials.json"), creds.to_string()).unwrap();
+            let info = json!({"oauthAccount": {"emailAddress": format!("{account}@e")}});
+            fs::write(format!("{dir}/.claude.json"), info.to_string()).unwrap();
+        }
+        fn say(&self, account: &str, replies: &[Reply]) {
+            self.says.lock().unwrap().insert(account.into(), replies.to_vec());
+        }
+        fn asked(&self, account: &str) -> usize {
+            self.asked.lock().unwrap().iter().filter(|a| *a == account).count()
+        }
+        /// One run of the helper.
+        fn run(&self, live: bool) -> Vec<Value> {
+            let fetch: fn(&str) -> Fetch = |d| claude_at(d, &fs::read_to_string(format!("{d}/url")).unwrap());
+            let tasks: Vec<Task> = self.dirs.iter().map(|d| ("Claude", d.clone(), fetch)).collect();
+            run(&tasks, &self.cache, live)
+        }
+        /// Let time go by: everything in the cache happened that much longer ago.
+        fn wait(&self, minutes: f64) {
+            let mut cache = cache_read(&self.cache);
+            for entry in cache.values_mut() {
+                for k in ["fetched", "until"] {
+                    if let Some(t) = entry[k].as_f64() {
+                        entry[k] = json!(t - minutes * 60.0);
+                    }
+                }
+            }
+            cache_write(&self.cache, &cache).unwrap();
+        }
+    }
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(Path::new(&self.cache).parent().unwrap());
+        }
+    }
+    /// Minutes from now until the row's account may be asked again.
+    fn asks_in(row: &Value) -> f64 {
+        ((row["next_ask"].as_f64().unwrap() - now()) / 60.0 * 10.0).round() / 10.0
+    }
+
+    #[test]
+    fn claude_read_a_moment_ago_is_not_asked_again() {
+        let rig = Rig::new("claude-reuse", &["a"]);
+        rig.say("a", &[(200, "", 40), (200, "", 55)]);
+        let first = rig.run(false);
+        assert_eq!((rig.asked("a"), &first[0]["error"]), (1, &Value::Null));
+        // the same row again (numbers, tickets, when they were read), without a request
+        let mut again = rig.run(false);
+        assert_eq!(rig.asked("a"), 1);
+        assert_eq!(again[0].as_object_mut().unwrap().remove("reused"), Some(json!(true)));
+        assert_eq!(again, first);
+        rig.wait(3.9);
+        rig.run(false);
+        assert_eq!(rig.asked("a"), 1);
+        // --live asks anyway, and so does anyone once the read is 4 minutes old
+        assert_eq!(rig.run(true)[0]["limits"][0]["used"], 55);
+        assert_eq!(rig.asked("a"), 2);
+        rig.wait(4.0);
+        rig.run(false);
+        assert_eq!(rig.asked("a"), 3);
+        // a read from "the future" (the clock was set back) has no known age: ask
+        rig.wait(-60.0);
+        rig.run(false);
+        assert_eq!(rig.asked("a"), 4);
+        // a recent read without any limits still says why the card is empty
+        let empty = Map::from_iter([("Claude:/h".to_string(), json!({"account": "a@e", "limits": [], "fetched": 1}))]);
+        assert_eq!(row("Claude", "/h", &Err(Err::Recent), &empty, 0.0).unwrap().0["error"], "no active plan");
+    }
+
+    #[test]
+    fn claude_429_makes_the_next_calls_wait() {
+        let rig = Rig::new("claude-429", &["a"]);
+        rig.say("a", &[(200, "", 40)]);
+        rig.run(false);
+        rig.wait(5.0);
+        // a longer Retry-After counts, up to an hour; a shorter one or nonsense doesn't
+        for (n, (header, pause)) in [("0", 3.0), ("", 3.0), ("-5", 3.0), ("soon", 3.0), ("1800", 30.0), ("999999", 60.0)].into_iter().enumerate() {
+            rig.say("a", &[(429, header, 0)]);
+            let row = rig.run(false);
+            // nobody asks again before the pause is over, --live included
+            let held = (rig.run(false), rig.run(true));
+            assert_eq!(rig.asked("a"), n + 2, "Retry-After: {header}");
+            // all three show the old numbers, and say so
+            assert_eq!((&row[0]["error"], &row[0]["limits"][0]["used"]), (&json!(TOO_MANY), &json!(40)));
+            assert_eq!(asks_in(&row[0]), pause, "Retry-After: {header}");
+            assert_eq!(held, (row.clone(), row));
+            rig.wait(pause);
+        }
+        // a pause stored by a clock that was years ahead doesn't silence the account for years
+        rig.wait(-1e6);
+        let asked = rig.asked("a");
+        rig.run(false);
+        assert_eq!(rig.asked("a"), asked + 1);
+    }
+
+    #[test]
+    fn claude_recovers_after_a_429() {
+        let rig = Rig::new("claude-recovers", &["a"]);
+        rig.say("a", &[(200, "", 40), (429, "", 0), (200, "", 70), (429, "", 0)]);
+        rig.run(false);
+        rig.wait(5.0);
+        assert_eq!(rig.run(false)[0]["error"], TOO_MANY);
+        rig.run(false); // too early: asking now would only use up the answer the next call is due
+        rig.wait(3.0);
+        let row = &rig.run(false)[0];
+        assert_eq!((&row["error"], &row["next_ask"]), (&Value::Null, &Value::Null), "live again");
+        assert_eq!((&row["limits"][0]["used"], &row["tickets"]), (&json!(70), &json!(1)));
+        assert!((now() - row["fetched"].as_f64().unwrap()).abs() < 60.0);
+    }
+
+    #[test]
+    fn one_claude_accounts_429_does_not_hold_back_the_others() {
+        let rig = Rig::new("claude-others", &["a", "b"]);
+        rig.say("a", &[(429, "0", 0)]);
+        rig.say("b", &[(200, "", 10), (200, "", 20)]);
+        let rows = rig.run(false);
+        assert_eq!((&rows[0]["error"], &rows[1]["error"]), (&json!(TOO_MANY), &Value::Null));
+        rig.wait(1.0);
+        let rows = rig.run(true);
+        assert_eq!((rig.asked("a"), rig.asked("b")), (1, 2));
+        assert_eq!((&rows[0]["error"], &rows[1]["limits"][0]["used"]), (&json!(TOO_MANY), &json!(20)));
+    }
+
+    #[test]
+    fn helpers_at_once_keep_a_valid_cache() {
+        let rig = Rig::new("claude-at-once", &["a", "b"]);
+        let codex = json!({"account": "c@e", "limits": [], "tickets": 3, "fetched": 5.0});
+        cache_write(&rig.cache, &Map::from_iter([("Codex:/h".to_string(), codex.clone())])).unwrap();
+        rig.say("a", &[(200, "", 40)]);
+        rig.say("b", &[(200, "", 50), (429, "0", 0)]); // one answer, then too many
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| rig.run(true));
+            }
+        });
+        let cache: Map<String, Value> = serde_json::from_str(&fs::read_to_string(&rig.cache).unwrap()).unwrap();
+        assert_eq!(cache["Codex:/h"], codex);
+        // the 429s the other helpers got didn't cost b the numbers one of them had read
+        let asked = rig.asked.lock().unwrap().len();
+        let rows = rig.run(false);
+        assert_eq!((&rows[0]["limits"][0]["used"], &rows[1]["limits"][0]["used"]), (&json!(40), &json!(50)));
+        assert_eq!((&rows[0]["error"], &rows[1]["error"]), (&Value::Null, &Value::Null));
+        assert_eq!(rig.asked.lock().unwrap().len(), asked, "both were read a moment ago");
+    }
+
+    #[test]
+    fn another_claude_login_is_asked_right_away() {
+        // `/login` into another account in the same dir: the old one's read and pause aren't its own
+        let rig = Rig::new("claude-relogin", &["a"]);
+        rig.say("a", &[(200, "", 40), (429, "0", 0)]);
+        rig.say("b", &[(200, "", 7)]);
+        rig.run(false);
+        rig.login(&rig.dirs[0], "b");
+        assert_eq!((&rig.run(false)[0]["limits"][0]["used"], rig.asked("b")), (&json!(7), 1));
+        rig.login(&rig.dirs[0], "a");
+        rig.run(false); // a's 429
+        rig.login(&rig.dirs[0], "b");
+        assert_eq!((&rig.run(true)[0]["error"], rig.asked("b")), (&Value::Null, 2));
+    }
+
+    #[test]
+    fn a_read_is_as_old_as_its_request() {
+        // not as new as the end of the run, which waits for the slowest provider
+        let slow: fn(&str) -> Fetch = |_| {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            Ok(("a@e".into(), vec![], Some(0)))
+        };
+        let d = tmp("asked-at");
+        let path = d.join("leftovers.json");
+        let asked = now();
+        run(&[("fx", "/h".into(), slow)], path.to_str().unwrap(), false);
+        assert!(cache_read(path.to_str().unwrap())["fx:/h"]["fetched"].as_f64().unwrap() < asked + 1.0);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cache_merge_keeps_the_newer_read() {
+        let d = tmp("merge-newer");
+        let path = d.join("leftovers.json");
+        let path = path.to_str().unwrap();
+        let read = |account: &str, fetched: f64| json!({"account": account, "limits": [], "tickets": 0, "fetched": fetched});
+        for (stored, ours, ours_wins) in [
+            (read("a@e", 200.0), read("a@e", 100.0), false), // a slow helper merges last
+            (read("a@e", 100.0), read("a@e", 200.0), true),
+            (read("b@e", 200.0), read("a@e", 100.0), true), // another login's
+            (read("a@e", now() + 900.0), read("a@e", 100.0), true), // the clock was set back
+        ] {
+            cache_write(path, &Map::from_iter([("Claude:/h".to_string(), stored.clone())])).unwrap();
+            cache_merge(path, &Map::from_iter([("Claude:/h".to_string(), ours.clone())]));
+            assert_eq!(cache_read(path)["Claude:/h"], if ours_wins { ours } else { stored });
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
