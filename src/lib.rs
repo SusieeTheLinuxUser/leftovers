@@ -2025,16 +2025,15 @@ fn nous_at(path: &str) -> Fetch {
     let Some(n) = auth.get("providers").and_then(|p| p.get("nous")).filter(|n| n.is_object()) else {
         return Err(Err::NotFound);
     };
-    if !truthy(&n["access_token"]) && !truthy(&n["refresh_token"]) {
-        // The portal refused this login: Hermes drops the tokens and keeps this note (same rule as
-        // its own _terminal_quarantine_marker).
-        if truthy(&n["last_auth_error"]["relogin_required"]) {
-            return other(NOUS_SIGNED_OUT);
-        }
-        // Nobody is signed in: the guest identity Hermes makes for its connectors.
-        if n["auth_method"] == "anonymous" {
-            return Err(Err::NotFound);
-        }
+    // The portal refused this login: Hermes drops the tokens and keeps this note (same rule as its own
+    // _terminal_quarantine_marker).
+    if !truthy(&n["access_token"]) && !truthy(&n["refresh_token"]) && truthy(&n["last_auth_error"]["relogin_required"]) {
+        return other(NOUS_SIGNED_OUT);
+    }
+    // Nobody is signed in: the guest Hermes makes for its connectors and its free trial (which has a
+    // token). Same rule as its own is_guest_state; a real sign-in replaces the whole entry.
+    if n["auth_method"] == "anonymous" {
+        return Err(Err::NotFound);
     }
     fresh(ts_str(text(key(n, "expires_at")?)?)?, "hermes")?;
     let base = n.get("portal_base_url").and_then(Value::as_str).unwrap_or("https://portal.nousresearch.com").trim_end_matches('/');
@@ -2669,7 +2668,7 @@ mod tests {
     fn tmp(tag: &str) -> PathBuf {
         let p = env::temp_dir().join(format!("leftovers-test-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
+        fs::create_dir(&p).unwrap(); // not create_dir_all: that accepts a folder another user put there
         p
     }
 
@@ -5472,8 +5471,12 @@ mod tests {
         fs::write(d.join("auth.json"), "{}").unwrap();
         assert_eq!(super::grok_proxy(p), Err(Err::NotFound));
         // the guest Hermes stores for its connectors when nobody is signed in to Nous
-        let guest = json!({"auth_method": "anonymous", "account_tier": "anonymous", "anon_token": "anon_x", "client_id": "nas-anonymous"});
-        assert_eq!(nous_login("nous-guest", guest), Err(Err::NotFound));
+        let mut guest = json!({"auth_method": "anonymous", "account_tier": "anonymous", "anon_token": "anon_x", "client_id": "nas-anonymous"});
+        assert_eq!(nous_login("nous-guest", guest.clone()), Err(Err::NotFound));
+        // the same guest on Hermes' free welcome trial has a short-lived token of its own
+        guest["access_token"] = json!("x");
+        guest["expires_at"] = json!("2026-12-20T10:15:00+00:00");
+        assert_eq!(nous_login("nous-trial", guest), Err(Err::NotFound));
         // an opencode (or kiro-cli) database from before the table existed holds no login either
         let db = d.join("old.db");
         rusqlite::Connection::open(&db).unwrap().execute_batch("CREATE TABLE session (id TEXT);").unwrap();
