@@ -68,7 +68,7 @@ Its own CLI comes first (checked 2026-12-04):
 
 - `agy` on PATH, else the newest `~/.t3/tools/antigravity-acp/<arch>/versions/<hash>/antigravity`. The command is `usage --json`, about 1 s.
 - It prints `status: "SUCCESS"` and `command.data.groups[].buckets[]` with `window`, `remaining_fraction`, `reset_time`, `disabled`. Disabled buckets are skipped. Group names lose a trailing " Models".
-- The CLI has its own login (the system keyring), and its JSON names no account. So it runs with `--log-file`, and its numbers count only when the log's last "authenticated successfully as <email>" line matches `id_token_email` in the account's `antigravity-oauth-token`. The log goes to `$XDG_RUNTIME_DIR`, else to the private `~/.cache/leftovers`, and is deleted right away because it holds the email.
+- The CLI has its own login (the system keyring), and its JSON names no account. So it runs with `--log-file`, and its numbers count only when the log's last "authenticated successfully as <email>" line matches `id_token_email` in the account's `antigravity-oauth-token`. The log holds the email. It goes to `$XDG_RUNTIME_DIR`, else to the private `~/.cache/leftovers`, and to the system temp dir only when that can't be made. It is deleted right after the run, but a failed delete is not noticed.
 - Anything odd falls back to the API: no binary, a timeout, a non-zero exit, another account, a missing key, or no enabled bucket. The reason goes to stderr.
 
 The API fallback (checked 2026-11-26):

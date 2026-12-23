@@ -54,7 +54,7 @@ When Codex's page fails, the row comes from the newest session log and gets `sta
 
 - `Err::NotFound` hides the account: no login file, no login in it, or a CLI database without its login table.
 - `Err::Missing(key)` reads "<Provider> changed its usage page (no <key>)" and keeps the cache. Use it for a reply that is there but gives no bars.
-- `Ok` with no limits reads "no active plan" and empties the cache, so no old bar comes back.
+- `Ok` with no limits reads "no active plan" (Grok Build: "nothing used yet this week, or no active plan") and empties the cache, so no old bar comes back.
 - `Err::Other(text)` goes through `clean_other()`. Only complete, fixed messages pass, plus `HTTP Error <status>`. Don't match on a prefix or an ending: a CLI's own error line could then slip through with a token in it.
 - A panic in a fetch thread becomes that account's error row (`joined()`).
 
