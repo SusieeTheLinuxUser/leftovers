@@ -638,6 +638,9 @@ fn cmd_stdout(prog: &str, args: &[&str]) -> Result<String, Err> {
     Ok(cmd_stdout_status(prog, args)?.0)
 }
 
+/// Anthropic refused this login: Claude Code then keeps it with blank tokens, until the next /login.
+const CLAUDE_SIGNED_OUT: &str = "signed out, run /login in Claude Code to sign in again";
+
 /// This dir's login: (email, identity, token). No request.
 fn claude_login(d: &str) -> Result<(String, String, String), Err> {
     let file = read_json(&format!("{d}/.credentials.json"))?;
@@ -655,6 +658,9 @@ fn claude_login(d: &str) -> Result<(String, String, String), Err> {
     });
     let id = id.unwrap_or_default();
     note_cache_id("Claude", d, id.clone());
+    if creds["accessToken"] == "" {
+        return other(CLAUDE_SIGNED_OUT);
+    }
     fresh(num(key(creds, "expiresAt")?)? / 1000.0, "claude")?;
     Ok((email, id, text(key(creds, "accessToken")?)?.to_string()))
 }
@@ -1991,6 +1997,9 @@ fn kiro_limits(data: &Value, now: f64) -> Result<Vec<Value>, Err> {
 
 // ---------- Nous ----------
 
+/// Hermes' docs name this command for a login the portal refused.
+const NOUS_SIGNED_OUT: &str = "signed out, run \"hermes auth add nous\" to sign in again";
+
 /// Hermes' `auth.json`: `$HERMES_HOME` when set, else `%LOCALAPPDATA%\hermes` on Windows (where
 /// Hermes keeps its state natively) and `~/.hermes` elsewhere.
 fn hermes_auth_path() -> String {
@@ -2007,10 +2016,26 @@ fn hermes_auth_path() -> String {
 }
 
 fn nous(_: &str) -> Fetch {
-    let auth = read_json(&hermes_auth_path())?;
+    nous_at(&hermes_auth_path())
+}
+
+/// nous() with the login file as a parameter, so tests can use a made-up one.
+fn nous_at(path: &str) -> Fetch {
+    let auth = read_json(path)?;
     let Some(n) = auth.get("providers").and_then(|p| p.get("nous")).filter(|n| n.is_object()) else {
         return Err(Err::NotFound);
     };
+    if !truthy(&n["access_token"]) && !truthy(&n["refresh_token"]) {
+        // The portal refused this login: Hermes drops the tokens and keeps this note (same rule as
+        // its own _terminal_quarantine_marker).
+        if truthy(&n["last_auth_error"]["relogin_required"]) {
+            return other(NOUS_SIGNED_OUT);
+        }
+        // Nobody is signed in: the guest identity Hermes makes for its connectors.
+        if n["auth_method"] == "anonymous" {
+            return Err(Err::NotFound);
+        }
+    }
     fresh(ts_str(text(key(n, "expires_at")?)?)?, "hermes")?;
     let base = n.get("portal_base_url").and_then(Value::as_str).unwrap_or("https://portal.nousresearch.com").trim_end_matches('/');
     let bearer = format!("Bearer {}", text(key(n, "access_token")?)?);
@@ -2148,7 +2173,7 @@ fn clean_other(m: &str) -> String {
             "updates after next claude use" | "updates after next codex use" | "updates after next grok use"
                 | "updates after next kiro-cli use" | "updates after next hermes use"
                 | "updates after next opencode use" | "updates after next Antigravity use"
-                | "couldn't connect" | "timed out" | CURSOR_MONTHLY
+                | "couldn't connect" | "timed out" | CURSOR_MONTHLY | NOUS_SIGNED_OUT | CLAUDE_SIGNED_OUT
                 | "fx timed out" | "fx CLI not found" | "fx credits failed" | "no data returned by gateway"
                 | "crashed while reading the reply" | "Antigravity CLI didn't answer"
                 | "Antigravity sent no quota numbers" | "output too large"
@@ -5446,10 +5471,65 @@ mod tests {
         // grok's login file with no login left in it
         fs::write(d.join("auth.json"), "{}").unwrap();
         assert_eq!(super::grok_proxy(p), Err(Err::NotFound));
+        // the guest Hermes stores for its connectors when nobody is signed in to Nous
+        let guest = json!({"auth_method": "anonymous", "account_tier": "anonymous", "anon_token": "anon_x", "client_id": "nas-anonymous"});
+        assert_eq!(nous_login("nous-guest", guest), Err(Err::NotFound));
         // an opencode (or kiro-cli) database from before the table existed holds no login either
         let db = d.join("old.db");
         rusqlite::Connection::open(&db).unwrap().execute_batch("CREATE TABLE session (id TEXT);").unwrap();
         assert_eq!(sqlite_texts(db.to_str().unwrap(), "SELECT value FROM credential"), Err(Err::NotFound));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// nous_at() on a made-up `auth.json` with this `providers.nous`.
+    fn nous_login(tag: &str, nous: Value) -> Fetch {
+        let d = tmp(tag);
+        let file = d.join("auth.json");
+        let auth = json!({"version": 1, "active_provider": "nous", "credential_pool": {}, "providers": {"nous": nous}, "updated_at": "2026-12-20T10:00:00+00:00"});
+        fs::write(&file, auth.to_string()).unwrap();
+        let fetched = nous_at(file.to_str().unwrap());
+        let _ = fs::remove_dir_all(&d);
+        fetched
+    }
+
+    /// What Hermes leaves of a login the portal refused (seen by running it on a made-up one).
+    fn nous_refused() -> Value {
+        json!({"client_id": "hermes-cli", "inference_base_url": "https://inference.example/v1", "portal_base_url": "https://portal.example",
+            "scope": "inference:invoke", "tls": {"insecure": false, "ca_bundle": null}, "token_type": "Bearer",
+            "last_auth_error": {"provider": "nous", "code": "invalid_grant", "message": "Invalid refresh token",
+                "reason": "runtime_access_refresh_failure", "relogin_required": true, "at": "2026-12-20T10:00:00+00:00"}})
+    }
+
+    #[test]
+    fn a_refused_nous_login_says_signed_out() {
+        let e = nous_login("nous-refused", nous_refused());
+        let mut cache = Map::new();
+        cache.insert("Nous:nous".into(), json!({"account": "", "fetched": 5, "limits": [{"name": "Credits", "used": 75, "resets": null}]}));
+        let (provider, update) = row("Nous", "nous", &e, &cache, 0.0).unwrap();
+        assert_eq!(provider["error"], "signed out, run \"hermes auth add nous\" to sign in again");
+        // like after any failed fetch: the last numbers stay, with their age, and the cache is left alone
+        assert_eq!((&provider["limits"][0]["used"], &provider["fetched"]), (&json!(75), &json!(5)));
+        assert_eq!(update, None);
+    }
+
+    #[test]
+    fn a_changed_nous_login_file_still_says_so() {
+        let mut renamed = nous_refused(); // a token but no expires_at, next to an older refusal
+        renamed["access_token"] = json!("x");
+        for nous in [renamed, json!({"client_id": "hermes-cli", "token_type": "Bearer"})] {
+            let e = nous_login("nous-changed", nous).unwrap_err();
+            assert_eq!(why("Nous", &e), "Nous changed its usage page (no expires_at)");
+        }
+    }
+
+    #[test]
+    fn a_refused_claude_login_says_signed_out() {
+        // what Claude Code 2.1.356 leaves of a refused login (seen by running it on a made-up one)
+        let d = tmp("claude-refused");
+        let creds = r#"{"claudeAiOauth": {"accessToken": "", "refreshToken": "", "expiresAt": 0, "scopes": ["user:inference"], "subscriptionType": "pro"}}"#;
+        fs::write(d.join(".credentials.json"), creds).unwrap();
+        let e = super::claude(d.to_str().unwrap()).unwrap_err();
+        assert_eq!(why("Claude", &e), "signed out, run /login in Claude Code to sign in again");
         let _ = fs::remove_dir_all(&d);
     }
 
