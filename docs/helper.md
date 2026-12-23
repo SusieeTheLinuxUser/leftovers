@@ -41,6 +41,7 @@ After a login into another account in the same dir, a failed fetch must not show
 - Codex entries store `id` = `account_id`. Claude entries store `<accountUuid>/<organizationUuid>`. It is taken from the login file the fetch itself read (`note_cache_id()`), never read again later.
 - `id` is only in the cache. It must never reach the printed row, error rows included.
 - `same_account()` compares the ids. Without one it compares the label (the email, or empty). For Claude and Codex, which have ids, an empty label matches nothing, because it proves nothing. For the other providers an empty label is normal and does match.
+- A failed fetch checks less: the error branch of `row()` doesn't call `same_account()`. It drops the cached entry only when both sides have an `id` and they differ. So after a login that names no account id, the old account's bars can still show.
 
 ## Stale rows (Codex)
 
