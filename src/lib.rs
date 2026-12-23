@@ -658,7 +658,7 @@ fn claude_login(d: &str) -> Result<(String, String, String), Err> {
     });
     let id = id.unwrap_or_default();
     note_cache_id("Claude", d, id.clone());
-    if creds["accessToken"] == "" {
+    if creds["accessToken"] == "" && !truthy(&creds["refreshToken"]) {
         return other(CLAUDE_SIGNED_OUT);
     }
     fresh(num(key(creds, "expiresAt")?)? / 1000.0, "claude")?;
@@ -5533,6 +5533,9 @@ mod tests {
         fs::write(d.join(".credentials.json"), creds).unwrap();
         let e = super::claude(d.to_str().unwrap()).unwrap_err();
         assert_eq!(why("Claude", &e), "signed out, run /login in Claude Code to sign in again");
+        // with a refresh token left, Claude Code can still renew it by itself
+        fs::write(d.join(".credentials.json"), creds.replace(r#""refreshToken": """#, r#""refreshToken": "x""#)).unwrap();
+        assert_eq!(why("Claude", &super::claude(d.to_str().unwrap()).unwrap_err()), "updates after next claude use");
         let _ = fs::remove_dir_all(&d);
     }
 
