@@ -60,7 +60,7 @@ Fallback when that call fails for any reason (usually a stale or missing login):
 - `POST https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage`, body `{}`, headers `Authorization: Bearer`, `Content-Type: application/json` (without it: 415), `connect-protocol-version: 1`, `x-cursor-client-type: cli`.
 - Token: `CURSOR_AUTH_TOKEN`, else `accessToken` in `~/.config/cursor/auth.json` (`%APPDATA%\Cursor\auth.json` on Windows), else a `CURSOR_API_KEY` traded at `POST https://api2.cursor.sh/auth/exchange_user_api_key` for an `accessToken`.
 - Reply: `billingCycleStart` and `billingCycleEnd` (epoch ms, sometimes as a quoted string) and `planUsage.{totalPercentUsed, autoPercentUsed, apiPercentUsed}`. The API percentage is pay-as-you-go and is not shown.
-- It counts only when the cycle is 6–8 days long. A month-long cycle is Cursor's own plan, not Grok Build's week: then the row keeps the grok error and any old Grok numbers. With no grok login and no old numbers either, the row is hidden.
+- It counts only when the cycle is 6–8 days long. A month-long cycle is Cursor's own plan, not Grok Build's week: then the row keeps the grok error and any old Grok numbers. With no grok login but old numbers, the error is `CURSOR_MONTHLY` instead, because `NotFound` would hide the row. With neither, the row is hidden.
 
 ## Antigravity
 
@@ -132,7 +132,7 @@ Tried on made-up logins on 2026-12-23 (Mistral Vibe's was only read in its code)
 
 | What happened | What the CLI leaves | What the row does |
 |---|---|---|
-| The user logs out | The login is removed | Hidden. Except Antigravity: an older runtime's `acp_token.json` stays, so the card stays too |
+| The user logs out | The login is removed | Hidden. Except Antigravity: an older runtime's `acp_token.json` stays, so the card stays too. Grok too, when old numbers exist and Cursor answers with a monthly plan |
 | Server refuses the login: Claude Code | Both tokens blank | "signed out, run /login…" |
 | Server refuses the login: Hermes | No tokens, `last_auth_error.relogin_required` | "signed out, run "hermes auth add nous"…" |
 | Server refuses the login: Grok, Kiro | Grok empties its file, Kiro deletes its row | Hidden |
