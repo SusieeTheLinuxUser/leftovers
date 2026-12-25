@@ -373,6 +373,12 @@ PlasmoidItem {
                 when: cards.editor === null
                 restoreMode: Binding.RestoreNone
             }
+            // A moment later, or the click that closed the field would land on a row that is already gone.
+            Timer {
+                id: release
+                interval: 300
+                onTriggered: cards.editor = null
+            }
             Repeater {
                 id: cards
                 property var editor: null  // the row whose name field is open
@@ -391,8 +397,12 @@ PlasmoidItem {
                     property bool editing: false  // the inline name field is open
                     onAccountChanged: editing = false  // flipped to another account: close it
                     onEditingChanged: {
-                        if (editing) cards.editor = provider
-                        else if (cards.editor === provider) cards.editor = null
+                        if (editing) {
+                            release.stop()
+                            cards.editor = provider
+                        } else if (cards.editor === provider) {
+                            release.restart()
+                        }
                     }
                     function flip(step) {
                         const p = Object.assign({}, root.picks)
