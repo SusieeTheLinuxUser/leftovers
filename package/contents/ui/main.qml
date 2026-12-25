@@ -365,8 +365,23 @@ PlasmoidItem {
                 Layout.fillWidth: true
             }
 
+            // A refresh makes new rows, which would throw away a name being typed: hold the old ones until it is saved.
+            Binding {
+                target: cards
+                property: "model"
+                value: root.groups
+                when: cards.editor === null
+                restoreMode: Binding.RestoreNone
+            }
+            // A moment later, or the click that closed the field would land on a row that is already gone.
+            Timer {
+                id: release
+                interval: 300
+                onTriggered: cards.editor = null
+            }
             Repeater {
-                model: root.groups
+                id: cards
+                property var editor: null  // the row whose name field is open
                 delegate: ColumnLayout {
                     id: provider
                     required property var modelData
@@ -381,6 +396,14 @@ PlasmoidItem {
                     readonly property string acctName: Names.lookup(root.accountNames, group.name, account.account)
                     property bool editing: false  // the inline name field is open
                     onAccountChanged: editing = false  // flipped to another account: close it
+                    onEditingChanged: {
+                        if (editing) {
+                            release.stop()
+                            cards.editor = provider
+                        } else if (cards.editor === provider) {
+                            release.restart()
+                        }
+                    }
                     function flip(step) {
                         const p = Object.assign({}, root.picks)
                         p[group.name] = (pick + step + count) % count
