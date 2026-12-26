@@ -828,15 +828,18 @@ fn codex(d: &str) -> Fetch {
     match codex_live(tokens) {
         Ok((limits, tickets)) => Ok((email, limits, Some(tickets))),
         // Expired login or API hiccup: the newest local session log still has the numbers from your last run.
-        Err(e) => match codex_logs(d)? {
-            Some(mut limits) => {
-                if shares_sessions(d, &codex_dirs()) {
-                    take_seen(&mut limits); // may be another account's line: never newer than our own live numbers
-                }
-                Ok((email, limits, None))
+        Err(e) => {
+            // A shared sessions folder (T3 Code extra accounts) can hold another account's newest
+            // line. Those numbers are untrusted, so keep the live error: row() still shows this
+            // account's own cached bars when the cache id matches.
+            if shares_sessions(d, &codex_dirs()) {
+                return Err(e);
             }
-            None => Err(e),
-        },
+            match codex_logs(d)? {
+                Some(limits) => Ok((email, limits, None)),
+                None => Err(e),
+            }
+        }
     }
 }
 

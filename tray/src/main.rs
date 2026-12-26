@@ -693,10 +693,14 @@ fn panel(
         ui.separator();
     }
     if providers.is_empty() && !failed {
-        ui.label(if loaded {
-            "No logins found. Sign in to a supported CLI first."
-        } else {
+        ui.label(if !loaded {
             "Loading…"
+        } else if leftovers::provider_names().all(|n| cfg.hidden.iter().any(|h| h == n)) {
+            "All providers are hidden. Open Settings… to show some."
+        } else if !cfg.hidden.is_empty() {
+            "Nothing to show. Some providers are hidden. Open Settings… to show them, or sign in to a shown CLI."
+        } else {
+            "No logins found. Sign in to a supported CLI first."
         });
     }
     for g in logic::groups(providers, &cfg.order) {

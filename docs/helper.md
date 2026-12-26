@@ -48,6 +48,7 @@ After a login into another account in the same dir, a failed fetch must not show
 When Codex's page fails, the row comes from the newest session log and gets `stale: true`.
 
 - If the cache holds a live read of the same account, the row shows that one, unless the log line is newer. The line's time travels as `seen`, which is never printed or cached.
+- A shared `sessions` folder (T3 Code extra accounts) can hold another account's newest line. If the live fetch fails there, the helper keeps the live error instead of those log numbers. This account's own cached bars still show when the cache id matches.
 - Stale rows are never written to the cache.
 - The log has no ticket count, so the last known one is kept, for the same account only.
 

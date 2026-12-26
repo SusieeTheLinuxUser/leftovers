@@ -23,7 +23,7 @@
             <default>true</default>
         </entry>
         <entry name="showBestPick" type="Bool">
-            <label>Show the provider with the most room left at the top of the card</label>
+            <label>Show the provider to use right now (most room that runs out soonest) at the top of the card</label>
             <default>true</default>
         </entry>
         <entry name="showPaceMarker" type="Bool">

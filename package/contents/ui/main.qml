@@ -405,6 +405,8 @@ PlasmoidItem {
                         }
                     }
                     function flip(step) {
+                        if (editing)
+                            commitName(nameField.text)
                         const p = Object.assign({}, root.picks)
                         p[group.name] = (pick + step + count) % count
                         root.picks = p
@@ -491,6 +493,7 @@ PlasmoidItem {
                             }
                         }
                         PlasmaComponents.TextField {
+                            id: nameField
                             visible: provider.editing
                             placeholderText: "Account name (empty = remove)"
                             Layout.preferredWidth: Kirigami.Units.gridUnit * 9
@@ -570,7 +573,9 @@ PlasmoidItem {
             Text {
                 visible: root.providers.length === 0
                 text: root.failure ? root.failure
+                     : root.lastGood === 0 ? "Checking…"
                      : root.hidden.length >= 10 ? "All providers are hidden. Right-click → Configure Leftovers… to show some."
+                     : root.hidden.length > 0 ? "Nothing to show. Some providers are hidden. Right-click → Configure Leftovers… to show them, or log in to a shown provider."
                      : "Log in to claude, codex, Grok Build, T3 Code's Antigravity, opencode, Mistral Vibe, fx, Kiro or Hermes (Nous), or set OPENROUTER_API_KEY, and they'll show up here."
                 color: root.dim
                 wrapMode: Text.Wrap

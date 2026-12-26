@@ -105,13 +105,15 @@ pub fn pick(providers: &[Value], now: f64) -> Option<Pick> {
                     continue;
                 }
                 let reset = reset_of(l);
-                let rn = reset.unwrap_or(f64::INFINITY);
-                // A reset that already passed counts as unused (0 used).
-                let used = if reset.is_some_and(|r| r <= now) {
-                    0.0
+                // A reset that already passed counts as unused (0 used), but it must not win a
+                // used-tie over a limit that still has a future reset: that passed row scores 0.
+                let passed = reset.is_some_and(|r| r <= now);
+                let rn = if passed {
+                    f64::INFINITY
                 } else {
-                    raw_used
+                    reset.unwrap_or(f64::INFINITY)
                 };
+                let used = if passed { 0.0 } else { raw_used };
                 let name = field_str(l, "name");
                 let replace = match &tightest {
                     None => true,
@@ -225,14 +227,37 @@ pub fn cached_note(p: &Value, now: f64) -> String {
     format!("last known numbers{age} · {error}")
 }
 
-/// No network: no provider answered this refresh (an HTTP error such as a 429 is an answer, and
-/// must not be retried every minute) and at least one couldn't even connect. The refresher then
-/// tries again after a minute (Wi-Fi is often not back yet right after waking). A `reused` row
-/// says nothing about the network: the helper printed it without asking.
+/// No network: no provider answered this refresh, and at least one timed out, couldn't connect,
+/// or is only a Codex session-log fallback. An HTTP error such as a 429 is an answer, and so is a
+/// live usage-page result stored as an error. Those must not be retried every minute. An expired
+/// login is not an answer. The refresher then tries again after a minute (Wi-Fi is often not back
+/// yet right after waking). A `reused` row says nothing about the network: the helper printed it
+/// without asking.
+fn network_fail(p: &Value) -> bool {
+    matches!(
+        p["error"].as_str(),
+        Some("couldn't connect" | "timed out" | "fx timed out")
+    )
+}
+
+fn answered(p: &Value) -> bool {
+    if truthy_field(p, "stale") || truthy_field(p, "reused") {
+        return false;
+    }
+    let Some(e) = p["error"].as_str().filter(|e| !e.is_empty()) else {
+        return true;
+    };
+    e.starts_with("HTTP Error")
+        || e == "no active plan"
+        || e == "nothing used yet this week, or no active plan"
+        || e == "unexpected value in the reply"
+        || e.contains(" changed its usage page (no ")
+}
+
 pub fn offline(providers: &[Value]) -> bool {
-    let no_answer = |p: &Value| p["error"].as_str().is_some_and(|e| !e.is_empty() && !e.starts_with("HTTP Error"));
-    providers.iter().all(|p| truthy_field(p, "stale") || truthy_field(p, "reused") || no_answer(p))
-        && providers.iter().any(|p| p["error"] == "couldn't connect")
+    !providers.is_empty()
+        && !providers.iter().any(answered)
+        && providers.iter().any(|p| network_fail(p) || truthy_field(p, "stale"))
 }
 
 /// `refreshDue`'s last rule: when the first rate-limited account may be asked again. Worth a
@@ -392,12 +417,26 @@ pub fn best_pick_line(
 /// (the panel shows the count per account, on its first bar), else "". One count from an old
 /// read makes the sum unsure too.
 pub fn tickets_note(providers: &[Value]) -> String {
-    let total = providers.iter().fold(0i64, |a, p| a.saturating_add(banked(p)));
-    let unsure = providers.iter().filter(|p| banked(p) > 0).map(unsure).max().unwrap_or("");
+    // Two folders can hold the same login: count that account's banked resets once.
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0i64;
+    let mut old = "";
+    for p in providers {
+        let n = banked(p);
+        if n == 0 {
+            continue;
+        }
+        let key = (field_str(p, "name"), field_str(p, "account"));
+        if !key.1.is_empty() && !seen.insert(key) {
+            continue;
+        }
+        total = total.saturating_add(n);
+        old = old.max(unsure(p));
+    }
     match total {
         0 => String::new(),
-        1 => format!("🎟 1 reset{unsure}"),
-        _ => format!("🎟 {total} resets{unsure}"),
+        1 => format!("🎟 1 reset{old}"),
+        _ => format!("🎟 {total} resets{old}"),
     }
 }
 
@@ -864,8 +903,22 @@ mod tests {
         );
         pick_eq(
             vec![p("A", json!([l("Weekly", json!(95), json!(NOW - 10.0))]))],
-            Some(a_pick("A", 0, "Weekly", 0.0, Some(NOW - 10.0))),
+            Some(a_pick("A", 0, "Weekly", 0.0, None)),
             "passed reset alone still wins as 0 used",
+        );
+        pick_eq(
+            vec![
+                p(
+                    "Claude",
+                    json!([
+                        l("Session", json!(0), json!(NOW - 10.0)),
+                        l("Weekly", json!(0), json!(NOW + 3600.0))
+                    ]),
+                ),
+                p("Codex", json!([l("Weekly", json!(40), json!(NOW + 3600.0))])),
+            ],
+            Some(a_pick("Claude", 0, "Weekly", 0.0, Some(NOW + 3600.0))),
+            "passed Session does not hide Weekly from best pick",
         );
     }
 
@@ -1009,6 +1062,31 @@ mod tests {
         eq(offline(&[px("A", json!([]), down()), px("Claude", w(), json!({"error": "HTTP Error 429: Too Many Requests", "next_ask": 100, "reused": true}))]), true, "a 429 from before is no sign of a network");
         eq(offline(&[px("A", json!([]), down()), px("Claude", w(), json!({"reused": true}))]), true, "nor is a read from before a quick reboot");
         eq(offline(&[]), false, "no providers is not offline");
+        eq(
+            offline(&[
+                px("A", json!([]), json!({"error": "timed out"})),
+                px("B", json!([]), json!({"error": "timed out"})),
+            ]),
+            true,
+            "all timeouts are offline",
+        );
+        eq(
+            offline(&[
+                px(
+                    "Grok Build",
+                    json!([]),
+                    json!({"error": "nothing used yet this week, or no active plan"}),
+                ),
+                px("A", json!([]), down()),
+            ]),
+            false,
+            "a live Grok answer is not offline",
+        );
+        eq(
+            offline(&[px("Codex", w(), json!({"stale": true}))]),
+            true,
+            "Codex-only session-log fallback is offline",
+        );
     }
 
     #[test]
@@ -1285,6 +1363,14 @@ mod tests {
         let live = || px("Codex", json!([]), json!({"tickets": 1}));
         eq(tickets_note(&[live(), old(1)]), "🎟 2 resets?", "one old count makes the sum unsure");
         eq(tickets_note(&[live(), old(0)]), "🎟 1 reset", "an old row without tickets doesn't");
+        eq(
+            tickets_note(&[
+                px("Claude", json!([]), json!({"tickets": 2})),
+                px("Claude", json!([]), json!({"tickets": 2})),
+            ]),
+            "🎟 2 resets",
+            "the same account in two folders counts once",
+        );
     }
 
     #[test]
