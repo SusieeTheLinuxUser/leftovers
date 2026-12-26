@@ -132,11 +132,11 @@ Tried on made-up logins on 2026-12-23 (Mistral Vibe's was only read in its code)
 
 | What happened | What the CLI leaves | What the row does |
 |---|---|---|
-| The user logs out | The login is removed | Hidden. Except Antigravity: an older runtime's `acp_token.json` stays, so the card stays too. Grok too, when old numbers exist and Cursor answers with a monthly plan |
+| The user logs out | The login is removed | Hidden. Except Antigravity: an older runtime's `acp_token.json` stays, so the card stays too. Grok too: Cursor's login can answer for it — a 6–8 day cycle shows live numbers; a monthly plan keeps old numbers with `CURSOR_MONTHLY`, or hides the row when there are none |
 | Server refuses the login: Claude Code | Both tokens blank | "signed out, run /login…" |
 | Server refuses the login: Hermes | No tokens, `last_auth_error.relogin_required` | "signed out, run "hermes auth add nous"…" |
-| Server refuses the login: Grok, Kiro | Grok empties its file, Kiro deletes its row | Hidden |
-| Server refuses the login: Codex, opencode, fx | Nothing changes | Looks like an expired login: "updates after next … use", or "fx credits failed" |
+| Server refuses the login: Grok, Kiro | Grok empties its file, Kiro deletes its row | Hidden, unless Cursor's login answers for Grok as after a logout: live numbers for a 6–8 day cycle, or old numbers with `CURSOR_MONTHLY` for a monthly plan |
+| Server refuses the login: Codex, opencode, fx | Nothing changes | Codex: session-log numbers when logs exist, else "updates after next codex use" if its token expired or the HTTP error; opencode: "updates after next opencode use"; fx: "fx credits failed" |
 
 ## Looked at and skipped
 

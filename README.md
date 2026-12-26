@@ -8,7 +8,7 @@ A KDE Plasma 6 widget that shows how much of your AI coding plans you have left,
 |---|---|---|
 | Claude | `~/.claude/.credentials.json` | Session, Weekly, Weekly Opus/Sonnet, plus any extra window Claude reports (e.g. Weekly Fable during a model launch) |
 | Codex | `~/.codex/auth.json` (falls back to session logs) | Session, Weekly / Monthly |
-| Grok Build | `~/.grok/auth.json`, or cursor-agent's login (`~/.config/cursor/auth.json`, `CURSOR_AUTH_TOKEN`) via the Cursor dashboard API when the grok login is stale | Weekly credits (the billing cycle), with reset countdown and pace marker |
+| Grok Build | `~/.grok/auth.json`, or cursor-agent's login (`~/.config/cursor/auth.json`, `CURSOR_AUTH_TOKEN`, or a `CURSOR_API_KEY` traded for a token) via the Cursor dashboard API when the Grok call fails (missing or stale login, or its page fails) | Weekly credits (the billing cycle), with reset countdown and pace marker |
 | Antigravity | T3 Code's Antigravity login (`~/.t3/userdata/providers/antigravity/`) | Gemini, Claude & GPT |
 | OpenRouter | opencode's saved key, or `OPENROUTER_API_KEY` | Credits left, key budget (in $) |
 | Mistral | Vibe's La Plateforme API key (env `MISTRAL_API_KEY`, `~/.vibe/.env`, or the OS keyring) | The two monthly money budgets of `GET /v1/billing/budget`: "Vibe" and "API" as % used with the € values, resetting on the 1st |
@@ -22,8 +22,8 @@ is picked up automatically, so `CLAUDE_CONFIG_DIR=~/.claude_work claude` or `COD
 show up as extra accounts: flip between them with the ‹ › arrows next to the provider name.
 
 [T3 Code](https://github.com/pingdotgg/t3code) users get this for free: Claude and Codex instances from
-**Settings → Providers** (including Codex shadow homes and ChatGPT accounts added there) are read from
-`~/.t3/userdata/settings.json`, so the setups from its
+**Settings → Providers** (including Codex shadow homes) are read from `~/.t3/userdata/settings.json`, and
+ChatGPT accounts added with T3 Code's own login button from `~/.t3/userdata/providers/codex/*/shadow`, so the setups from its
 [Claude](https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-claude.md#multiple-accounts-and-presets) and
 [Codex](https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-codex.md#use-multiple-accounts) docs
 show up without any extra config.
