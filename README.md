@@ -40,6 +40,8 @@ widget's own config — **Clear all account names** in Configure… removes them
 
 The panel shows the limit closest to running out (single-model weeks like Weekly Opus, Sonnet or Fable don't count there). It reads … until the first refresh finishes, and – when that refresh has nothing to count. Logins are only read, never refreshed: if one expires, the widget keeps the last known numbers, says how old they are, and updates them after you next use that CLI.
 
+If a saved Nous, Kiro or Grok Build login is incomplete, the card names the missing or invalid field. If Hermes says you need to sign in again, run `hermes auth add nous`.
+
 **Old numbers are marked:** when a provider doesn't answer, the card says how old its numbers are, and the panel and the banked resets get a "?" (`54%?`, `🎟 1?`), because they may have changed since.
 
 **Claude and "429 Too Many Requests":** Claude tells each account its usage only about once every 2 minutes, and everything that asks shares that: this widget, T3 Code, Claude Code. So a reading is shown again while it's less than 4 minutes old, and after a 429 the widget leaves that one account alone for 3 minutes and then tries again by itself.
