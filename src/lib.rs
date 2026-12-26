@@ -20,6 +20,8 @@ use std::{env, fs, io};
 enum Err {
     NotFound,
     Missing(String),
+    /// Only a fixed field name, never a value from the saved login.
+    LoginField(&'static str),
     Other(String),
     /// Claude's 429: nobody should ask again before this time (epoch seconds).
     Limited(f64),
@@ -239,6 +241,14 @@ fn month_window(resets: f64, now: f64) -> Option<i64> {
     let today = DateTime::from_timestamp(now.floor() as i64, 0)?.date_naive();
     let first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1)?.and_hms_opt(0, 0, 0)?.and_utc().timestamp();
     Some((resets - first as f64) as i64)
+}
+
+fn login_text<'a>(login: &'a Value, field: &'static str) -> Result<&'a str, Err> {
+    login[field].as_str().filter(|s| !s.trim().is_empty()).ok_or(Err::LoginField(field))
+}
+
+fn login_expiry(login: &Value) -> Result<f64, Err> {
+    ts_str(login_text(login, "expires_at")?).map_err(|_| Err::LoginField("expires_at"))
 }
 
 fn fresh(expires: f64, cli: &str) -> Result<(), Err> {
@@ -990,17 +1000,9 @@ fn grok_proxy(d: &str) -> Fetch {
     // One entry per login; the most recently refreshed one is the account grok is using.
     let file = read_json(&format!("{d}/auth.json"))?;
     let Some(auth) = grok_active(&file)? else { return Err(Err::NotFound) }; // signed out
-    let Some(expires) = when(&auth["expires_at"]) else {
-        // the picked entry has no readable expiry: a missing key is a changed file shape, a
-        // present-but-unparseable one is the Python comparison error (kept for the card's text)
-        return if auth.get("expires_at").is_none() {
-            Err(Err::Missing("expires_at".into()))
-        } else {
-            other("'<' not supported between instances of 'NoneType' and 'float'")
-        };
-    };
+    let expires = when(&auth["expires_at"]).ok_or(Err::LoginField("expires_at"))?;
     fresh(expires, "grok")?;
-    let bearer = format!("Bearer {}", text(key(auth, "key")?)?);
+    let bearer = format!("Bearer {}", login_text(auth, "key")?);
     let data = get("https://cli-chat-proxy.grok.com/v1/billing?format=credits", &[("Authorization", &bearer)])?;
     Ok((str_of(auth.get("email")), grok_limits(key(&data, "config")?)?, None))
 }
@@ -1947,16 +1949,21 @@ fn kiro(_: &str) -> Fetch {
         return Err(Err::NotFound);
     };
     let v: Value = serde_json::from_str(&row)?;
-    fresh(ts_str(text(key(&v, "expires_at")?)?)?, "kiro-cli")?;
-    let bearer = format!("Bearer {}", text(key(&v, "access_token")?)?);
+    let (token, arn) = kiro_login(&v)?;
+    let bearer = format!("Bearer {token}");
     let data = get(
         &format!(
             "https://q.us-east-1.amazonaws.com/getUsageLimits?origin=KIRO_CLI&profileArn={}&resourceType=AGENTIC_REQUEST",
-            quote_plus(text(key(&v, "profile_arn")?)?)
+            quote_plus(arn)
         ),
         &[("Authorization", bearer.as_str())],
     )?;
     Ok((String::new(), kiro_limits(&data, now())?, None))
+}
+
+fn kiro_login(v: &Value) -> Result<(&str, &str), Err> {
+    fresh(login_expiry(v)?, "kiro-cli")?;
+    Ok((login_text(v, "access_token")?, login_text(v, "profile_arn")?))
 }
 
 fn kiro_dirs() -> Vec<String> {
@@ -2035,9 +2042,9 @@ fn nous_at(path: &str) -> Fetch {
     if n["auth_method"] == "anonymous" {
         return Err(Err::NotFound);
     }
-    fresh(ts_str(text(key(n, "expires_at")?)?)?, "hermes")?;
+    fresh(login_expiry(n)?, "hermes")?;
     let base = n.get("portal_base_url").and_then(Value::as_str).unwrap_or("https://portal.nousresearch.com").trim_end_matches('/');
-    let bearer = format!("Bearer {}", text(key(n, "access_token")?)?);
+    let bearer = format!("Bearer {}", login_text(n, "access_token")?);
     let data = get(&format!("{base}/api/oauth/account"), &[("Authorization", bearer.as_str()), ("Accept", "application/json")])?;
     Ok((String::new(), nous_limits(&data)?, None))
 }
@@ -2184,6 +2191,7 @@ fn clean_other(m: &str) -> String {
 fn why(name: &str, e: &Err) -> String {
     match e {
         Err::Missing(k) => format!("{name} changed its usage page (no {k})"),
+        Err::LoginField(_) => diag(e),
         // The stdout `error` is shown unblurred on the card and in the tray, so it gets the same
         // cleaning as stderr: no raw reply values (an email or token) in it.
         Err::Other(m) => clean_other(m),
@@ -2197,6 +2205,7 @@ fn why(name: &str, e: &Err) -> String {
 fn diag(e: &Err) -> String {
     match e {
         Err::Missing(k) => format!("no {k}"),
+        Err::LoginField(k) => format!("missing or invalid {k} in saved login"),
         Err::Other(m) => clean_other(m),
         Err::NotFound => "not found".into(),
         Err::Limited(_) | Err::Paused(_) | Err::Recent => "not asked".into(),
@@ -3545,10 +3554,10 @@ mod tests {
         for expiry in [json!(253402300799_i64), json!("9999-12-31T23:59:59Z")] {
             let file = json!({"old": {"expires_at": "2000-01-01T00:00:00Z"}, "new": {"expires_at": expiry}});
             fs::write(d.join("auth.json"), file.to_string()).unwrap();
-            assert_eq!(grok_proxy(p), Err(Err::Missing("key".into())));
+            assert_eq!(why("Grok Build", &grok_proxy(p).unwrap_err()), "missing or invalid key in saved login");
         }
         fs::write(d.join("auth.json"), r#"{"bad":{"expires_at":"garbage"}}"#).unwrap();
-        assert_eq!(grok_proxy(p), Err(Err::Other("'<' not supported between instances of 'NoneType' and 'float'".into())));
+        assert_eq!(why("Grok Build", &grok_proxy(p).unwrap_err()), "missing or invalid expires_at in saved login");
         fs::remove_dir_all(d).unwrap();
     }
 
@@ -3972,7 +3981,7 @@ mod tests {
         fs::write(d.join("auth.json"), "{}").unwrap();
         assert_eq!(super::grok_proxy(p), Err(Err::NotFound));
         fs::write(d.join("auth.json"), r#"{"tokens": {}}"#).unwrap();
-        assert_eq!(super::grok_proxy(p), Err(Err::Missing("expires_at".into())));
+        assert_eq!(why("Grok Build", &super::grok_proxy(p).unwrap_err()), "missing or invalid expires_at in saved login");
         // the API fallback path, directly (antigravity() would try the real CLI first on a dev machine)
         fs::write(d.join("acp_token.json"), "{}").unwrap();
         assert_eq!(super::antigravity_api(p), Err(Err::Missing("client_id".into())));
@@ -4273,6 +4282,20 @@ mod tests {
         );
         assert_eq!(fx_limits("[credits] balance=1.0\n"), Err(Err::Missing("used".into())));
         assert_eq!(fx_limits(""), Err(Err::Missing("balance".into())));
+    }
+
+    #[test]
+    fn kiro_login_errors_name_only_the_field() {
+        let mut login = json!({"access_token": "made-up"});
+        assert_eq!(kiro_login(&login), Err(Err::LoginField("expires_at")));
+        login["expires_at"] = json!("9999-12-31T23:59:59Z");
+        let e = kiro_login(&login).unwrap_err();
+        assert_eq!(why("Kiro", &e), "missing or invalid profile_arn in saved login");
+        login["profile_arn"] = json!("profile");
+        login["access_token"] = json!({"unexpected": "private"});
+        assert_eq!(diag(&kiro_login(&login).unwrap_err()), "missing or invalid access_token in saved login");
+        login["expires_at"] = json!("2000-01-01T00:00:00Z");
+        assert_eq!(kiro_login(&login), Err(Err::Other("updates after next kiro-cli use".into())));
     }
 
     #[test]
@@ -5519,10 +5542,14 @@ mod tests {
     fn a_changed_nous_login_file_still_says_so() {
         let mut renamed = nous_refused(); // a token but no expires_at, next to an older refusal
         renamed["access_token"] = json!("x");
-        for nous in [renamed, json!({"client_id": "hermes-cli", "token_type": "Bearer"})] {
+        for nous in [renamed, json!({"client_id": "hermes-cli", "token_type": "Bearer"}), json!({"expires_at": "private"})] {
             let e = nous_login("nous-changed", nous).unwrap_err();
-            assert_eq!(why("Nous", &e), "Nous changed its usage page (no expires_at)");
+            assert_eq!(why("Nous", &e), "missing or invalid expires_at in saved login");
         }
+        let incomplete = json!({"expires_at": "9999-12-31T23:59:59Z", "access_token": ""});
+        assert_eq!(nous_login("nous-empty-token", incomplete), Err(Err::LoginField("access_token")));
+        let expired = json!({"expires_at": "2000-01-01T00:00:00Z", "refresh_token": "made-up"});
+        assert_eq!(nous_login("nous-expired", expired), Err(Err::Other("updates after next hermes use".into())));
     }
 
     #[test]

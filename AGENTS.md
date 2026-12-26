@@ -85,6 +85,7 @@ It touches more places than the parser:
 - The `.plasmoid` carries one static x86_64 binary. No Python, no download step, no second implementation. Add aarch64 when someone asks for it.
 - Expired logins stay read-only: the card shows old numbers, marked as old, until the user uses that CLI again.
 - Signed out on purpose means the row is hidden. A login the server refused says "signed out" and how to sign in again, where the file shows the difference.
+- Use `Err::LoginField` with a fixed field name for incomplete logins. `Err::Missing` blames the usage page.
 - Prepaid money (OpenRouter, fx) gets no pace marker. Only allowances that reset do.
 - The best pick is "use it or lose it": most room per hour until the reset, not simply the most room.
 - Custom account names stay in the widget's or the tray's own config. The helper never sees them.
