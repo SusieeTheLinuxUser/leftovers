@@ -250,14 +250,13 @@ fn answered(p: &Value) -> bool {
     e.starts_with("HTTP Error")
         || e == "no active plan"
         || e == "nothing used yet this week, or no active plan"
-        || e == "unexpected value in the reply"
         || e.contains(" changed its usage page (no ")
 }
 
 pub fn offline(providers: &[Value]) -> bool {
     !providers.is_empty()
         && !providers.iter().any(answered)
-        && providers.iter().any(|p| network_fail(p) || truthy_field(p, "stale"))
+        && providers.iter().any(|p| network_fail(p) || truthy_field(p, "offline"))
 }
 
 /// `refreshDue`'s last rule: when the first rate-limited account may be asked again. Worth a
@@ -426,7 +425,11 @@ pub fn tickets_note(providers: &[Value]) -> String {
         if n == 0 {
             continue;
         }
-        let key = (field_str(p, "name"), field_str(p, "account"));
+        let who = {
+            let tag = field_str(p, "who");
+            if tag.is_empty() { field_str(p, "account") } else { tag }
+        };
+        let key = (field_str(p, "name"), who);
         if !key.1.is_empty() && !seen.insert(key) {
             continue;
         }
@@ -1084,8 +1087,21 @@ mod tests {
         );
         eq(
             offline(&[px("Codex", w(), json!({"stale": true}))]),
+            false,
+            "Codex fallback after a 429 is not offline",
+        );
+        eq(
+            offline(&[px("Codex", w(), json!({"stale": true, "offline": true}))]),
             true,
-            "Codex-only session-log fallback is offline",
+            "Codex fallback after a connect failure is offline",
+        );
+        eq(
+            offline(&[
+                px("A", json!([]), down()),
+                px("B", json!([]), json!({"error": "unexpected value in the reply"})),
+            ]),
+            true,
+            "a damaged local login is not a live answer",
         );
     }
 
@@ -1365,11 +1381,19 @@ mod tests {
         eq(tickets_note(&[live(), old(0)]), "🎟 1 reset", "an old row without tickets doesn't");
         eq(
             tickets_note(&[
-                px("Claude", json!([]), json!({"tickets": 2})),
-                px("Claude", json!([]), json!({"tickets": 2})),
+                px("Claude", json!([]), json!({"tickets": 2, "who": "same"})),
+                px("Claude", json!([]), json!({"tickets": 2, "who": "same"})),
             ]),
             "🎟 2 resets",
             "the same account in two folders counts once",
+        );
+        eq(
+            tickets_note(&[
+                px("Claude", json!([]), json!({"tickets": 1, "who": "org-a"})),
+                px("Claude", json!([]), json!({"tickets": 2, "who": "org-b"})),
+            ]),
+            "🎟 3 resets",
+            "two organisations sharing an email stay separate",
         );
     }
 

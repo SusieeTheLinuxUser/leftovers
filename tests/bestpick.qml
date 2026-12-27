@@ -200,7 +200,9 @@ QtObject {
         eq(BestPick.offline([]), false, "no providers is not offline")
         eq(BestPick.offline([p("A", [], { error: "timed out" }), p("B", [], { error: "timed out" })]), true, "all timeouts are offline")
         eq(BestPick.offline([p("Grok Build", [], { error: "nothing used yet this week, or no active plan" }), p("A", [], down)]), false, "a live Grok answer is not offline")
-        eq(BestPick.offline([p("Codex", [l("Weekly", 4, null)], { stale: true })]), true, "Codex-only session-log fallback is offline")
+        eq(BestPick.offline([p("Codex", [l("Weekly", 4, null)], { stale: true })]), false, "Codex fallback after a 429 is not offline")
+        eq(BestPick.offline([p("Codex", [l("Weekly", 4, null)], { stale: true, offline: true })]), true, "Codex fallback after a connect failure is offline")
+        eq(BestPick.offline([p("A", [], down), p("B", [], { error: "unexpected value in the reply" })]), true, "a damaged local login is not a live answer")
 
         // the refill scan (main.qml's notifyRefills calls this): a stale row can never fire "refilled"
         const R = (providers, last) => BestPick.refills(providers, last, now)
@@ -227,6 +229,10 @@ QtObject {
         ], { [key]: 97 })
         eq(dupErr.notify, [], "a fresh sibling still at 97 blocks the error row's passed-reset refill")
         eq(dupErr.lastUsed[key], 97, "the fresh sibling's reading is stored")
+        const orgA = Object.assign(p("Claude", [l("Weekly", 97, now - 10)], { error: "rate limited" }), { who: "org-a" })
+        const orgB = Object.assign(p("Claude", [l("Weekly", 97, now + 86400)]), { who: "org-b" })
+        const orgR = R([orgA, orgB], { "Claude|org-a|Weekly": 97, "Claude|org-b|Weekly": 97 })
+        eq(orgR.notify, [{ provider: "Claude", name: "Weekly" }], "two orgs sharing an email refill separately")
         // a null reading is no measurement: it can't refill (null <= 50 is true in JS) and is not stored
         const nullR = R([p("OpenCode", [l("Weekly", null, null)])], { "OpenCode|OpenCode@x|Weekly": 97 })
         eq(nullR.notify, [], "null used does not notify")

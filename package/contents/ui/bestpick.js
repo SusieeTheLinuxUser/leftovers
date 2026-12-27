@@ -125,17 +125,18 @@ function refills(providers, lastUsed, nowSecs) {
     // A fresh sibling row for the same account is the reading that counts. An error row whose
     // cached reset has passed must not announce a refill the live copy already shows as still used.
     const fresh = {}
+    const who = p => p.who || p.account
     for (const p of providers) {
         if (p.stale || p.error) continue
         for (const l of p.limits) {
             if (typeof l.used !== "number" || !isFinite(l.used)) continue
-            fresh[`${p.name}|${p.account}|${l.name}`] = true
+            fresh[`${p.name}|${who(p)}|${l.name}`] = true
         }
     }
     for (const p of providers) {
         if (p.stale) continue
         for (const l of p.limits) {
-            const key = `${p.name}|${p.account}|${l.name}`
+            const key = `${p.name}|${who(p)}|${l.name}`
             const reset = l.resets && l.resets <= nowSecs
             // A row with `error` shows cached numbers, not a new reading: only its passed reset counts
             // (two dirs with the same email would otherwise flip the history between fresh and cached).
@@ -174,12 +175,12 @@ function refreshDue(nowMs, lastMs, everyMs, providers) {
 }
 
 // No network: no provider answered this refresh, and at least one timed out, couldn't connect, or
-// is only a Codex session-log fallback. An HTTP error such as a 429 is an answer, and so is a live
-// usage-page result stored as an error (Grok's "nothing used yet…", "no active plan", a changed
-// page). Those must not be retried every minute. An expired login ("updates after next … use") is
-// not an answer. main.qml then tries again after a minute (Wi-Fi is often not back yet right after
-// waking or logging in). A `reused` row says nothing about the network: the helper printed it
-// without asking.
+// is a Codex session-log fallback whose live fetch failed that way (`offline`). An HTTP error such
+// as a 429 is an answer, and so is a live usage-page result stored as an error (Grok's "nothing
+// used yet…", "no active plan", a changed page). Those must not be retried every minute. An expired
+// login or a Codex fallback after a 429 is not "no network". main.qml then tries again after a
+// minute (Wi-Fi is often not back yet right after waking or logging in). A `reused` row says
+// nothing about the network: the helper printed it without asking.
 function networkFail(p) {
     return p.error === "couldn't connect" || p.error === "timed out" || p.error === "fx timed out"
 }
@@ -190,11 +191,10 @@ function answered(p) {
     return e.startsWith("HTTP Error")
         || e === "no active plan"
         || e === "nothing used yet this week, or no active plan"
-        || e === "unexpected value in the reply"
         || e.indexOf(" changed its usage page (no ") >= 0
 }
 function offline(providers) {
     return providers.length > 0
         && !providers.some(answered)
-        && providers.some(p => networkFail(p) || p.stale)
+        && providers.some(p => networkFail(p) || p.offline)
 }

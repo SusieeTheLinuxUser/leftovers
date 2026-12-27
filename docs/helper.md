@@ -6,7 +6,7 @@ All of this is in `src/lib.rs`. Provider details are in [providers.md](providers
 
 ```
 {"providers": [{name, account, limits: [{name, used, resets, window?, value?, extra?}],
-                tickets?, fetched?, reused?, stale?, error?, next_ask?}]}
+                tickets?, fetched?, reused?, stale?, offline?, who?, error?, next_ask?}]}
 ```
 
 - `used`: 0–100, or null for "no measurement". Numbers are clamped once, in `clamp_used()`.
@@ -49,6 +49,8 @@ When Codex's page fails, the row comes from the newest session log and gets `sta
 
 - If the cache holds a live read of the same account, the row shows that one, unless the log line is newer. The line's time travels as `seen`, which is never printed or cached.
 - A shared `sessions` folder (T3 Code extra accounts) can hold another account's newest line. If the live fetch fails there, the helper keeps the live error instead of those log numbers. This account's own cached bars still show when the cache id matches.
+- A stale row whose live fetch failed with "couldn't connect" or "timed out" also gets `offline: true`, so the widget can retry every minute. A 429 or an expired login does not.
+- `who` is a short tag for the cache identity, not the id itself. Two Claude organisations that share an email get different tags.
 - Stale rows are never written to the cache.
 - The log has no ticket count, so the last known one is kept, for the same account only.
 

@@ -836,7 +836,16 @@ fn codex(d: &str) -> Fetch {
                 return Err(e);
             }
             match codex_logs(d)? {
-                Some(limits) => Ok((email, limits, None)),
+                Some(mut limits) => {
+                    // The stale row drops the live error, so keep a mark when that error was
+                    // "no network". A 429, 401 or expired login must not look offline.
+                    if matches!(&e, Err::Other(m) if m == "couldn't connect" || m == "timed out") {
+                        if let Some(first) = limits.first_mut().and_then(Value::as_object_mut) {
+                            first.insert("offline".into(), json!(true));
+                        }
+                    }
+                    Ok((email, limits, None))
+                }
                 None => Err(e),
             }
         }
@@ -2390,6 +2399,15 @@ pub fn provider_names() -> impl Iterator<Item = &'static str> {
     PROVIDERS.iter().map(|p| p.0)
 }
 
+/// A short tag for a cache identity. Stable for one process run is enough: the widget's refill
+/// history lives in memory, and the tray only compares rows from the same refresh.
+fn who_tag(id: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    id.hash(&mut h);
+    format!("{:x}", h.finish())
+}
+
 /// A fetch thread's row. A panic (a parser meeting a reply shape it didn't expect) becomes that
 /// account's error, so its cached numbers still show and the other accounts are unaffected —
 /// the tray app runs this in-process and must not die with it.
@@ -2497,11 +2515,25 @@ fn row(
                 Some(t) => json!(t),
                 None => cached.and_then(|c| c.get("tickets")).cloned().unwrap_or(json!(0)),
             };
+            // The log fallback drops the live error. Keep a network-down mark from the log
+            // limits even when stale_limits swaps in this account's cached bars.
+            let net_down = stale && limits.iter().any(|l| l.get("offline").and_then(Value::as_bool) == Some(true));
             let mut limits = if stale { stale_limits(cached, limits.clone()) } else { limits.clone() };
+            for l in limits.iter_mut().filter_map(Value::as_object_mut) {
+                l.remove("offline"); // internal: never a bar field
+            }
             clamp_used(&mut limits); // a numeric used outside 0..100 must not overflow the bar
             let no_plan = limits.is_empty();
             let entry = json!({"account": account, "limits": limits, "tickets": tickets});
             provider.extend(entry.as_object().cloned().unwrap_or_default());
+            // A non-identifying tag for this login's cache id, so two organisations that share
+            // an email stay separate in ticket totals and refill alerts. The raw id stays cache-only.
+            if let Some(id) = id.as_deref().filter(|i| !i.is_empty()) {
+                provider.insert("who".into(), json!(who_tag(id)));
+            }
+            if net_down {
+                provider.insert("offline".into(), json!(true));
+            }
             // No limits at all (e.g. the plan lapsed): say so instead of an empty card. Cache keeps [] so
             // an old bar never comes back as "last known numbers".
             if no_plan {
@@ -2555,6 +2587,9 @@ fn row(
             }));
             // The cache-only identity must never reach the widget/tray output (error rows included).
             provider.remove("id");
+            if let Some(id) = id.as_deref().filter(|i| !i.is_empty()) {
+                provider.insert("who".into(), json!(who_tag(id)));
+            }
             if let Some(ls) = provider.get_mut("limits").and_then(Value::as_array_mut) {
                 clamp_used(ls);
                 for l in ls.iter_mut() {
@@ -4049,6 +4084,12 @@ mod tests {
         assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 97, "resets": null}])); // the cached live numbers
         assert_eq!(provider["tickets"], json!(2)); // the cached count is kept for display
         assert!(update.is_none(), "a stale row must not overwrite the cache");
+        assert!(provider.get("offline").is_none(), "a 429 fallback is not marked offline");
+        let down = vec![json!({"name": "Weekly", "used": 40, "resets": null, "offline": true})];
+        let (provider, _) = row("Codex", d, &Ok(("a@e".to_string(), down, None)), &cache, now).unwrap();
+        assert_eq!(provider["offline"], json!(true));
+        assert!(provider["limits"][0].get("offline").is_none(), "the mark stays off the bar");
+        assert_eq!(provider["limits"][0]["used"], 97, "cached bars still win");
         // a legacy cache entry without `fetched` is not a live one: the log's own numbers show
         let mut legacy = Map::new();
         legacy.insert(format!("Codex:{d}"), json!({"account": "a@e", "limits": [{"name": "Weekly", "used": 55, "resets": null}]}));
@@ -4155,6 +4196,8 @@ mod tests {
         let (provider, update) = row("Codex", p, &Ok((String::new(), log.clone(), Some(5))), &cache, now).unwrap();
         assert!(provider.get("stale").is_none());
         assert!(provider.get("id").is_none());
+        assert_eq!(provider["who"], json!(who_tag("acc-1")));
+        assert_ne!(who_tag("acc-1"), who_tag("acc-2"));
         let update = update.unwrap();
         assert_eq!(update["id"], json!("acc-1"));
         assert_eq!(update["account"], json!(""));
