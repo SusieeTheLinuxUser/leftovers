@@ -23,7 +23,7 @@ for t in order bestpick names pace; do  # every line must say PASS (qml from Qt 
 done
 ```
 
-CI (`.github/workflows/build.yml`) checks every PR and push to `main`: it runs clippy with warnings denied, `cargo test` (helper and tray), a static musl release build, and packages the `.plasmoid`. Its `windows` job does the same plus a release build on `windows-latest` and screenshots of the tray's four views.
+CI (`.github/workflows/build.yml`) checks every PR and push to `main`: it runs clippy with warnings denied, `cargo test` (helper and tray), a static musl release build, and packages the `.plasmoid`. Its `windows` job runs clippy and the tests on `windows-latest`, builds a release, runs the helper without logins, and takes screenshots of the tray's four views.
 
 ## Branches
 
