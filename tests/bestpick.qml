@@ -203,6 +203,7 @@ QtObject {
         eq(BestPick.offline([p("Codex", [l("Weekly", 4, null)], { stale: true })]), false, "Codex fallback after a 429 is not offline")
         eq(BestPick.offline([p("Codex", [l("Weekly", 4, null)], { stale: true, offline: true })]), true, "Codex fallback after a connect failure is offline")
         eq(BestPick.offline([p("A", [], down), p("B", [], { error: "unexpected value in the reply" })]), true, "a damaged local login is not a live answer")
+        eq(BestPick.offline([p("A", [], down), p("Codex", [], { error: "missing or invalid access_token in saved login" })]), true, "a missing login field is not a live answer")
 
         // the refill scan (main.qml's notifyRefills calls this): a stale row can never fire "refilled"
         const R = (providers, last) => BestPick.refills(providers, last, now)

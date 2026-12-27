@@ -417,24 +417,36 @@ pub fn best_pick_line(
 /// read makes the sum unsure too.
 pub fn tickets_note(providers: &[Value]) -> String {
     // Two folders can hold the same login: count that account's banked resets once.
-    let mut seen = std::collections::HashSet::new();
-    let mut total = 0i64;
-    let mut old = "";
+    // Two folders can hold the same login: keep one reading per identity, preferring a live one.
+    let mut best: Vec<(String, String, i64, bool, &'static str)> = vec![];
     for p in providers {
         let n = banked(p);
-        if n == 0 {
+        let live = !truthy_field(p, "error") && !truthy_field(p, "stale");
+        if n == 0 && !live {
             continue;
         }
         let who = {
             let tag = field_str(p, "who");
             if tag.is_empty() { field_str(p, "account") } else { tag }
         };
-        let key = (field_str(p, "name"), who);
-        if !key.1.is_empty() && !seen.insert(key) {
-            continue;
+        let name = field_str(p, "name");
+        if !who.is_empty() {
+            if let Some(slot) = best.iter_mut().find(|(nm, id, _, _, _)| *nm == name && *id == who) {
+                if live && !slot.3 {
+                    *slot = (name, who, n, live, unsure(p));
+                }
+                continue;
+            }
         }
+        best.push((name, who, n, live, unsure(p)));
+    }
+    let mut total = 0i64;
+    let mut old = "";
+    for (_, _, n, _, mark) in best {
         total = total.saturating_add(n);
-        old = old.max(unsure(p));
+        if n > 0 {
+            old = old.max(mark);
+        }
     }
     match total {
         0 => String::new(),
@@ -1103,6 +1115,14 @@ mod tests {
             true,
             "a damaged local login is not a live answer",
         );
+        eq(
+            offline(&[
+                px("A", json!([]), down()),
+                px("Codex", json!([]), json!({"error": "missing or invalid access_token in saved login"})),
+            ]),
+            true,
+            "a missing login field is not a live answer",
+        );
     }
 
     #[test]
@@ -1394,6 +1414,14 @@ mod tests {
             ]),
             "🎟 3 resets",
             "two organisations sharing an email stay separate",
+        );
+        eq(
+            tickets_note(&[
+                px("Claude", json!([]), json!({"tickets": 2, "who": "same", "error": "updates after next claude use"})),
+                px("Claude", json!([]), json!({"tickets": 1, "who": "same"})),
+            ]),
+            "🎟 1 reset",
+            "a live ticket count beats a cached duplicate",
         );
     }
 

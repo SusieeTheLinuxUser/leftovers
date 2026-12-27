@@ -671,8 +671,9 @@ fn claude_login(d: &str) -> Result<(String, String, String), Err> {
     if creds["accessToken"] == "" && !truthy(&creds["refreshToken"]) {
         return other(CLAUDE_SIGNED_OUT);
     }
-    fresh(num(key(creds, "expiresAt")?)? / 1000.0, "claude")?;
-    Ok((email, id, text(key(creds, "accessToken")?)?.to_string()))
+    let expires = creds.get("expiresAt").and_then(Value::as_f64).ok_or(Err::LoginField("expiresAt"))? / 1000.0;
+    fresh(expires, "claude")?;
+    Ok((email, id, login_text(creds, "accessToken")?.to_string()))
 }
 
 fn claude(d: &str) -> Fetch {
@@ -853,13 +854,14 @@ fn codex(d: &str) -> Fetch {
 }
 
 fn codex_live(tokens: &Value) -> Result<(Vec<Value>, i64), Err> {
-    let access = text(key(tokens, "access_token")?)?;
-    fresh(num(key(&jwt(access)?, "exp")?)?, "codex")?;
+    let access = login_text(tokens, "access_token")?;
+    let exp = jwt(access).ok().and_then(|j| j.get("exp").and_then(Value::as_f64)).ok_or(Err::LoginField("exp"))?;
+    fresh(exp, "codex")?;
     let data = get(
         "https://chatgpt.com/backend-api/wham/usage",
         &[
             ("Authorization", &format!("Bearer {access}")),
-            ("ChatGPT-Account-Id", text(key(tokens, "account_id")?)?),
+            ("ChatGPT-Account-Id", login_text(tokens, "account_id")?),
             ("User-Agent", "codex-cli"),
         ],
     )?;
@@ -907,7 +909,18 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
 fn shares_sessions(d: &str, dirs: &[String]) -> bool {
     let real = |p: &str| fs::canonicalize(Path::new(p).join("sessions")).ok();
     let Some(mine) = real(d) else { return false };
-    dirs.iter().filter(|o| !o.is_empty() && normpath(o) != normpath(d)).any(|o| real(o).as_ref() == Some(&mine))
+    let mine_dir = fs::canonicalize(d).ok();
+    dirs.iter().any(|o| {
+        if o.is_empty() || normpath(o) == normpath(d) {
+            return false;
+        }
+        // CODEX_HOME and ~/.codex can be two names for the same folder. That is one account,
+        // not two accounts sharing a sessions folder.
+        if mine_dir.is_some() && fs::canonicalize(o).ok() == mine_dir {
+            return false;
+        }
+        real(o).as_ref() == Some(&mine)
+    })
 }
 
 /// Remove the internal `seen` (when Codex logged these numbers) from session-log limits and return it.
@@ -2582,12 +2595,16 @@ fn row(
             if !cached && *e == Err::Other(CURSOR_MONTHLY.into()) {
                 return None; // a Cursor user who never had Grok Build: no card
             }
+            // If this run could not read the login, keep the cached identity's tag so refill
+            // alerts still match the earlier reading. The raw id stays off the printed row.
+            let cached_id = last.as_ref().and_then(|c| c.get("id")).and_then(Value::as_str).filter(|i| !i.is_empty()).map(str::to_string);
             provider.extend(last.unwrap_or_else(|| {
                 json!({"account": "", "limits": []}).as_object().cloned().unwrap_or_default()
             }));
             // The cache-only identity must never reach the widget/tray output (error rows included).
             provider.remove("id");
-            if let Some(id) = id.as_deref().filter(|i| !i.is_empty()) {
+            let who_id = id.as_deref().filter(|i| !i.is_empty()).or(cached_id.as_deref());
+            if let Some(id) = who_id {
                 provider.insert("who".into(), json!(who_tag(id)));
             }
             if let Some(ls) = provider.get_mut("limits").and_then(Value::as_array_mut) {
@@ -4052,7 +4069,7 @@ mod tests {
         );
         // without any log the original error comes back instead of a panic
         fs::remove_dir_all(d.join("sessions")).unwrap();
-        assert_eq!(super::codex(p), Err(Err::Missing("access_token".into())));
+        assert_eq!(super::codex(p), Err(Err::LoginField("access_token")));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -4149,6 +4166,8 @@ mod tests {
                 assert!(provider["account"] == "old@x");
                 assert_eq!(provider["limits"], limits);
                 assert_eq!(provider["tickets"], 2);
+                let expected = if current.is_empty() { stored.unwrap_or("acc-1") } else { current };
+                assert_eq!(provider["who"], json!(who_tag(expected)));
             } else {
                 assert!(provider["account"] == "");
                 assert_eq!(provider["limits"], json!([]));
@@ -6021,6 +6040,9 @@ mod tests {
             std::os::unix::fs::symlink(a.join("sessions"), c.join("sessions")).unwrap();
             assert!(shares_sessions(&s(&a), &[s(&a), s(&b), s(&c)]));
             assert!(shares_sessions(&s(&c), &[s(&a), s(&c)]));
+            let alias = d.join("alias");
+            std::os::unix::fs::symlink(&a, &alias).unwrap();
+            assert!(!shares_sessions(&s(&a), &[s(&a), s(&alias)]), "two names for one folder are not a shared account");
         }
         let _ = fs::remove_dir_all(&d);
     }
