@@ -421,7 +421,7 @@ pub fn tickets_note(providers: &[Value]) -> String {
     let mut best: Vec<(String, String, i64, bool, &'static str)> = vec![];
     for p in providers {
         let n = banked(p);
-        let live = !truthy_field(p, "error") && !truthy_field(p, "stale");
+        let live = !truthy_field(p, "error") && !truthy_field(p, "stale") && !truthy_field(p, "reused");
         if n == 0 && !live {
             continue;
         }
@@ -1422,6 +1422,14 @@ mod tests {
             ]),
             "🎟 1 reset",
             "a live ticket count beats a cached duplicate",
+        );
+        eq(
+            tickets_note(&[
+                px("Claude", json!([]), json!({"tickets": 2, "who": "same", "reused": true})),
+                px("Claude", json!([]), json!({"tickets": 0, "who": "same"})),
+            ]),
+            "",
+            "a newly fetched ticket count beats a reused duplicate",
         );
     }
 
