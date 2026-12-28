@@ -185,7 +185,8 @@ function networkFail(p) {
     return p.error === "couldn't connect" || p.error === "timed out" || p.error === "fx timed out"
 }
 function answered(p) {
-    if (p.stale || p.reused) return false
+    if (p.stale) return !!p.answered
+    if (p.reused) return false
     if (!p.error) return true
     const e = String(p.error)
     return e.startsWith("HTTP Error")

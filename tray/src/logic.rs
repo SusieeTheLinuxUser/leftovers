@@ -241,7 +241,10 @@ fn network_fail(p: &Value) -> bool {
 }
 
 fn answered(p: &Value) -> bool {
-    if truthy_field(p, "stale") || truthy_field(p, "reused") {
+    if truthy_field(p, "stale") {
+        return truthy_field(p, "answered");
+    }
+    if truthy_field(p, "reused") {
         return false;
     }
     let Some(e) = p["error"].as_str().filter(|e| !e.is_empty()) else {
@@ -1072,6 +1075,7 @@ mod tests {
         let rows = [px("A", json!([]), down()), px("Codex", w(), json!({"stale": true})), px("B", json!([]), json!({"error": "updates after next hermes use"}))];
         eq(offline(&rows), true, "offline");
         eq(offline(&[px("A", json!([]), down()), p("B", w())]), false, "one provider answered: online");
+        eq(offline(&[px("A", json!([]), down()), px("Codex", w(), json!({"stale":true, "answered":true}))]), false, "a fallback after an HTTP reply blocks a quick retry");
         eq(offline(&[px("A", json!([]), json!({"error": "HTTP Error 429: Too Many Requests"}))]), false, "rate limited is not offline");
         eq(offline(&[px("A", json!([]), down()), px("Claude", json!([]), json!({"error": "HTTP Error 429: Too Many Requests", "next_ask": 100}))]), false, "a 429 is an answer: don't retry it every minute");
         eq(offline(&[px("A", json!([]), down()), px("Claude", w(), json!({"error": "HTTP Error 429: Too Many Requests", "next_ask": 100, "reused": true}))]), true, "a 429 from before is no sign of a network");

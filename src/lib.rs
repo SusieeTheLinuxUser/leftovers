@@ -2533,24 +2533,21 @@ fn row(
             let account_v = Value::String(account.clone());
             let mut limits = limits.clone();
             let live_error = take_live_error(&mut limits);
-            // A login switch in this folder leaves the previous account's rollouts on disk.
-            // Those numbers are untrusted, so keep the live error instead of showing them
-            // under the new login. This account's own cache still shows on the error path.
-            if stale
-                && cache.get(&cache_key).is_some_and(|c| !same_account(c, Some(&account_v), id.as_deref(), id_expected))
-            {
-                let msg = live_error.unwrap_or_else(|| "unexpected value in the reply".into());
-                let failed: Fetch = Err(Err::Other(msg.clone()));
-                let (mut provider, update) = row(name, d, &failed, cache, now)?;
-                if let Some(o) = provider.as_object_mut() {
-                    o.insert("error".into(), json!(msg));
-                }
-                return Some((provider, update));
-            }
-            // The same account's cache entry, if any (another login may have been saved under this dir since).
             let cached = cache
                 .get(&cache_key)
                 .filter(|c| same_account(c, Some(&account_v), id.as_deref(), id_expected));
+            // Rollouts outlive login switches, even after the cache is cleared.
+            if stale && cached.is_none() {
+                let error = live_error.unwrap_or_else(|| "unexpected value in the reply".into());
+                let mut failed = json!({"name": name, "account": account, "limits": [], "error": error});
+                if let Some(id) = id.as_deref().filter(|i| !i.is_empty()) {
+                    failed["who"] = json!(who_tag(id));
+                }
+                return Some((failed, None));
+            }
+            if stale && live_error.as_deref().is_some_and(|e| e.starts_with("HTTP Error") || e.contains(" changed its usage page (no ")) {
+                provider.insert("answered".into(), json!(true));
+            }
             // The Codex session-log fallback has no count: keep the last one rather than hide it.
             let tickets = match tickets {
                 Some(t) => json!(t),
@@ -2616,6 +2613,7 @@ fn row(
             let last = cache.get(&cache_key).and_then(Value::as_object).filter(|entry| {
                 match (id.as_deref(), entry.get("id")) {
                     (Some(current), Some(stored)) if !current.is_empty() => stored == current,
+                    (Some(current), None) if !current.is_empty() => false,
                     _ => true,
                 }
             }).cloned();
@@ -4130,6 +4128,10 @@ mod tests {
         assert_eq!(provider["tickets"], json!(2)); // the cached count is kept for display
         assert!(update.is_none(), "a stale row must not overwrite the cache");
         assert!(provider.get("offline").is_none(), "a 429 fallback is not marked offline");
+        let limited = vec![json!({"name":"Weekly","used":40,"live_error":"HTTP Error 429: Too Many Requests"})];
+        let (provider, _) = row("Codex", d, &Ok(("a@e".into(), limited, None)), &cache, now).unwrap();
+        assert_eq!(provider["answered"], true);
+        assert!(provider["limits"][0].get("live_error").is_none());
         let down = vec![json!({"name": "Weekly", "used": 40, "resets": null, "offline": true})];
         let (provider, _) = row("Codex", d, &Ok(("a@e".to_string(), down, None)), &cache, now).unwrap();
         assert_eq!(provider["offline"], json!(true));
@@ -4141,11 +4143,11 @@ mod tests {
         let (provider, update) = row("Codex", d, &Ok(("a@e".to_string(), log.clone(), None)), &legacy, now).unwrap();
         assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
         assert!(update.is_none());
-        // without any cache entry the log's numbers show, still stale and still not cached
-        let (provider, update) = row("Codex", d, &Ok(("a@e".to_string(), log.clone(), None)), &Map::new(), now).unwrap();
-        assert_eq!(provider["stale"], json!(true));
-        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
-        assert_eq!(provider["tickets"], json!(0));
+        // A missing cache cannot distinguish a first login from a switch after cache deletion.
+        let failed = vec![json!({"name":"Weekly","used":40,"live_error":"timed out"})];
+        let (provider, update) = row("Codex", d, &Ok(("a@e".into(), failed, None)), &Map::new(), now).unwrap();
+        assert_eq!(provider["error"], "timed out");
+        assert_eq!(provider["limits"], json!([]));
         assert!(update.is_none());
         // a different account under the same dir must not show that folder's session-log numbers
         let switched = vec![json!({"name": "Weekly", "used": 40, "resets": null, "live_error": "HTTP Error 429: Too Many Requests"})];
@@ -4177,7 +4179,7 @@ mod tests {
         for (current, stored, reuse) in [
             ("acc-2", Some("acc-1"), false),
             ("acc-2", Some("acc-2"), true),
-            ("acc-2", None, true),
+            ("acc-2", None, false),
             ("", Some("acc-1"), true),
         ] {
             cache_ids().lock().unwrap().clear();
@@ -4264,6 +4266,9 @@ mod tests {
         // instead of that folder's session-log numbers, which may belong to the previous login
         let unverified = vec![json!({"name": "Weekly", "used": 40, "resets": null, "live_error": "timed out"})];
         let (provider, _) = row("Codex", p, &Ok((String::new(), unverified.clone(), None)), &legacy, now).unwrap();
+        assert_eq!(provider["limits"], json!([]));
+        let (direct, _) = row("Codex", p, &Err(Err::Other("timed out".into())), &legacy, now).unwrap();
+        assert_eq!(direct["limits"], json!([]));
         assert_eq!(provider["error"], "timed out");
         assert_ne!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
         // no account_id captured (blank id) and a blank label: a blank-label cache entry (possibly
@@ -6008,7 +6013,7 @@ mod tests {
         let e = login("acc-1", "org-1");
         assert_eq!(e, other("updates after next claude use"));
         assert_eq!(shown(&e, Some("acc-1/org-1")), limits);
-        assert_eq!(shown(&e, None), limits, "an entry from before ids were stored still shows");
+        assert_eq!(shown(&e, None), json!([]), "a legacy entry cannot verify the current organisation");
         // the same person in another organisation has other limits too
         let e = login("acc-1", "org-2");
         assert_eq!(shown(&e, Some("acc-1/org-1")), json!([]));

@@ -201,6 +201,7 @@ QtObject {
         eq(BestPick.offline([p("A", [], { error: "timed out" }), p("B", [], { error: "timed out" })]), true, "all timeouts are offline")
         eq(BestPick.offline([p("Grok Build", [], { error: "nothing used yet this week, or no active plan" }), p("A", [], down)]), false, "a live Grok answer is not offline")
         eq(BestPick.offline([p("Codex", [l("Weekly", 4, null)], { stale: true })]), false, "Codex fallback after a 429 is not offline")
+        eq(BestPick.offline([p("A", [], down), p("Codex", [l("Weekly", 4, null)], { stale: true, answered: true })]), false, "a fallback after an HTTP reply blocks a quick retry")
         eq(BestPick.offline([p("Codex", [l("Weekly", 4, null)], { stale: true, offline: true })]), true, "Codex fallback after a connect failure is offline")
         eq(BestPick.offline([p("A", [], down), p("B", [], { error: "unexpected value in the reply" })]), true, "a damaged local login is not a live answer")
         eq(BestPick.offline([p("A", [], down), p("Codex", [], { error: "missing or invalid access_token in saved login" })]), true, "a missing login field is not a live answer")

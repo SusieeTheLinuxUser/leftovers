@@ -94,6 +94,7 @@ It touches more places than the parser:
 
 ## Gotchas
 
+- Codex session logs can survive a login switch. Only use them with a matching cache entry. A stale row with `answered: true` still counts as a live HTTP reply for retry timing.
 - **Null is not zero.** A `used` of null means "no measurement". `100 - null` is 100 in JS, so an unguarded sum shows a full bar. Null shows as "?" or "unknown", and stays null past its reset.
 - **An empty limits list wipes the cache.** `Ok` with `[]` means "no active plan". A reply that is there but gives no bars is a changed page: return `Err::Missing`, so the old numbers stay.
 - **Never turn a missing Grok percentage into 0.** An ended plan sends the same reply as an unused week.
