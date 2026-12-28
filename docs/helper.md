@@ -6,7 +6,7 @@ All of this is in `src/lib.rs`. Provider details are in [providers.md](providers
 
 ```
 {"providers": [{name, account, limits: [{name, used, resets, window?, value?, extra?}],
-                tickets?, fetched?, reused?, stale?, offline?, who?, error?, next_ask?}]}
+                tickets?, fetched?, reused?, stale?, offline?, answered?, who?, error?, next_ask?}]}
 ```
 
 - `used`: 0–100, or null for "no measurement". Numbers are clamped once, in `clamp_used()`.
@@ -45,7 +45,7 @@ After a login into another account in the same dir, a failed fetch must not show
 
 ## Stale rows (Codex)
 
-When Codex's page fails, the row comes from the newest session log and gets `stale: true`.
+When Codex’s page fails, the helper can use a session log only with a matching saved entry and an unshared sessions folder. That fallback gets `stale: true`. On a first run without a saved entry, the row shows the live error and no bars.
 
 - If the cache holds a live read of the same account, the row shows that one, unless the log line is newer. The line's time travels as `seen`, which is never printed or cached.
 - A shared `sessions` folder (T3 Code extra accounts) can hold another account's newest line. If the live fetch fails there, the helper keeps the live error instead of those log numbers. This account's own cached bars still show when the cache id matches.

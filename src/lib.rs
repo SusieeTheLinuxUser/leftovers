@@ -732,7 +732,15 @@ const MAX_PAUSE: f64 = 3600.0;
 fn claude_may_ask(d: &str, cache: &Map<String, Value>, live: bool) -> Result<(), Err> {
     let (email, id, _) = claude_login(d)?;
     let at = now();
-    let read = cache.get(&format!("Claude:{d}")).filter(|c| same_account(c, Some(&json!(email)), Some(&id), true)).and_then(|c| c.get("fetched")?.as_f64());
+    // Only skip a request if row() can reuse the read. A v0.14 email alone cannot
+    // distinguish two organisations when the login now supplies an identity.
+    let read = cache.get(&format!("Claude:{d}"))
+        .filter(|c| if id.is_empty() {
+            same_account(c, Some(&json!(email)), None, true)
+        } else {
+            c.get("id").and_then(Value::as_str) == Some(id.as_str())
+        })
+        .and_then(|c| c.get("fetched")?.as_f64());
     // an age below 0 (the clock was set back) is no age at all: ask
     if !live && read.is_some_and(|f| (0.0..CLAUDE_RECENT).contains(&(at - f))) {
         return Err(Err::Recent);
@@ -5984,6 +5992,26 @@ mod tests {
             assert_eq!(cache_read(path)["Claude:/h"], if ours_wins { ours } else { stored });
         }
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn claude_recent_read_must_match_the_organisation() {
+        let _guard = CACHE_ID_TEST.lock().unwrap();
+        let d = tmp("claude-recent");
+        let p = d.to_str().unwrap();
+        let creds = json!({"claudeAiOauth": {"accessToken": "fake", "expiresAt": (now() + 3600.0) * 1000.0,
+            "accountUuid": "acc", "organizationUuid": "org"}});
+        fs::write(d.join(".credentials.json"), creds.to_string()).unwrap();
+        fs::write(d.join(".claude.json"), r#"{"oauthAccount":{"emailAddress":"fixture"}}"#).unwrap();
+        let key = format!("Claude:{p}");
+        let legacy = json!({"account": "fixture", "fetched": now() - 10.0, "limits": [{"used": 77}]});
+        let mut cache = Map::from_iter([(key.clone(), legacy)]);
+        assert_eq!(claude_may_ask(p, &cache, false), Ok(()));
+        cache[&key]["id"] = json!("acc/other");
+        assert_eq!(claude_may_ask(p, &cache, false), Ok(()));
+        cache[&key]["id"] = json!("acc/org");
+        assert_eq!(claude_may_ask(p, &cache, false), Err(Err::Recent));
+        let _ = fs::remove_dir_all(d);
     }
 
     #[test]
