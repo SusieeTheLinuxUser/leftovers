@@ -521,6 +521,10 @@ impl App {
     /// data and on the 30 s tick, so its "resets in …" countdown moves on even while hidden.
     #[cfg(any(windows, target_os = "macos"))]
     fn refresh_tooltip(&self) {
+        // A timer tick or settings change can arrive before the first reply.
+        if !self.loaded {
+            return;
+        }
         if let Some(t) = &self.tray {
             // like the widget: no recommendation from rows a failed refresh left behind
             let line = logic::tooltip_line(

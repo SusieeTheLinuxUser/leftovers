@@ -6,7 +6,7 @@ All of this is in `src/lib.rs`. Provider details are in [providers.md](providers
 
 ```
 {"providers": [{name, account, limits: [{name, used, resets, window?, value?, extra?}],
-                tickets?, fetched?, reused?, stale?, offline?, answered?, who?, error?, next_ask?}]}
+                tickets?, tickets_fetched?, fetched?, reused?, stale?, offline?, answered?, who?, error?, next_ask?}]}
 ```
 
 - `used`: 0–100, or null for "no measurement". Numbers are clamped once, in `clamp_used()`.
@@ -14,6 +14,7 @@ All of this is in `src/lib.rs`. Provider details are in [providers.md](providers
 - `window`: the length of the reset window in seconds, for the pace marker. Set it only on allowances that reset, never on prepaid money. For calendar-month plans (Mistral, Kiro) it comes from `month_window()`. Without it there is no marker.
 - `extra`: running out leaves the rest of the provider usable. Kept out of the panel's pick and the best pick.
 - `tickets`: banked free resets (🎟).
+- `tickets_fetched` gives the saved ticket time on a Codex session-log fallback. The tray counts each login once, preferring live counts and then the newest saved count, including zero.
 - `fetched`: when these numbers were read. Next to `error` they are old ones. Rows from a session log don't have it.
 - `stale`: Codex numbers from a session log, not from this fetch.
 - `reused`: a Claude row shown without asking.

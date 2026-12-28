@@ -419,13 +419,16 @@ pub fn best_pick_line(
 /// (the panel shows the count per account, on its first bar), else "". One count from an old
 /// read makes the sum unsure too.
 pub fn tickets_note(providers: &[Value]) -> String {
-    // Two folders can hold the same login: count that account's banked resets once.
-    // Two folders can hold the same login: keep one reading per identity, preferring a live one.
-    let mut best: Vec<(String, String, i64, bool, &'static str)> = vec![];
-    for p in providers {
-        let n = banked(p);
+    // A session log can update usage but never the ticket count. Compare the
+    // cached ticket times separately, always preferring a live reading.
+    let rank = |p: &Value| {
         let live = !truthy_field(p, "error") && !truthy_field(p, "stale") && !truthy_field(p, "reused");
-        if n == 0 && !live {
+        let fetched = p["tickets_fetched"].as_f64().or_else(|| p["fetched"].as_f64());
+        (live, fetched)
+    };
+    let mut best: Vec<(String, String, &Value)> = vec![];
+    for p in providers {
+        if !matches!(p["tickets"].as_i64(), Some(0..)) {
             continue;
         }
         let who = {
@@ -434,21 +437,22 @@ pub fn tickets_note(providers: &[Value]) -> String {
         };
         let name = field_str(p, "name");
         if !who.is_empty() {
-            if let Some(slot) = best.iter_mut().find(|(nm, id, _, _, _)| *nm == name && *id == who) {
-                if live && !slot.3 {
-                    *slot = (name, who, n, live, unsure(p));
+            if let Some((_, _, saved)) = best.iter_mut().find(|(nm, id, _)| *nm == name && *id == who) {
+                if rank(p) > rank(saved) {
+                    *saved = p;
                 }
                 continue;
             }
         }
-        best.push((name, who, n, live, unsure(p)));
+        best.push((name, who, p));
     }
     let mut total = 0i64;
     let mut old = "";
-    for (_, _, n, _, mark) in best {
+    for (_, _, p) in best {
+        let n = banked(p);
         total = total.saturating_add(n);
         if n > 0 {
-            old = old.max(mark);
+            old = old.max(unsure(p));
         }
     }
     match total {
@@ -1355,6 +1359,21 @@ mod tests {
     }
 
     // the tray tooltip's ticket note (the panel's per-account 🎟, summed for the tooltip)
+    #[test]
+    fn tickets_note_prefers_newest_cached_count_in_either_order() {
+        let older = json!({"name":"Claude","who":"same","tickets":3,"reused":true,"fetched":100});
+        let newer = json!({"name":"Claude","who":"same","tickets":1,"error":"timed out","fetched":200});
+        let zero = json!({"name":"Claude","who":"same","tickets":0,"reused":true,"fetched":300});
+        let live = json!({"name":"Claude","who":"same","tickets":2,"fetched":50});
+        let stale = json!({"name":"Codex","who":"same","tickets":2,"stale":true,"tickets_fetched":200});
+        let cached = json!({"name":"Codex","who":"same","tickets":3,"error":"timed out","fetched":100});
+        for (a, b, expected) in [(older, newer.clone(), "🎟 1 reset?"), (newer, zero.clone(), ""),
+                                  (zero, live, "🎟 2 resets"), (cached, stale, "🎟 2 resets?")] {
+            assert_eq!(tickets_note(&[a.clone(), b.clone()]), expected);
+            assert_eq!(tickets_note(&[b, a]), expected);
+        }
+    }
+
     #[test]
     fn tickets_note_sums_accounts() {
         eq(tickets_note(&[]), "", "no providers -> no note");

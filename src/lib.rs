@@ -2590,6 +2590,9 @@ fn row(
             // leave the row out of its picks and refill checks (fresh rows stay eligible).
             if stale {
                 provider.insert("stale".into(), json!(true));
+                if let Some(at) = cached.and_then(|c| c.get("fetched")).filter(|v| v.is_number()) {
+                    provider.insert("tickets_fetched".into(), at.clone());
+                }
             } else {
                 provider.insert("fetched".into(), json!(now));
             }
@@ -4134,6 +4137,8 @@ mod tests {
         assert_eq!(provider["stale"], json!(true));
         assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 97, "resets": null}])); // the cached live numbers
         assert_eq!(provider["tickets"], json!(2)); // the cached count is kept for display
+        assert_eq!(provider["tickets_fetched"], json!(now - 300.0));
+        assert!(provider.get("fetched").is_none());
         assert!(update.is_none(), "a stale row must not overwrite the cache");
         assert!(provider.get("offline").is_none(), "a 429 fallback is not marked offline");
         let limited = vec![json!({"name":"Weekly","used":40,"live_error":"HTTP Error 429: Too Many Requests"})];
