@@ -840,8 +840,11 @@ fn codex(d: &str) -> Fetch {
                 Some(mut limits) => {
                     // The stale row drops the live error, so keep a mark when that error was
                     // "no network". A 429, 401 or expired login must not look offline.
-                    if matches!(&e, Err::Other(m) if m == "couldn't connect" || m == "timed out") {
-                        if let Some(first) = limits.first_mut().and_then(Value::as_object_mut) {
+                    if let Some(first) = limits.first_mut().and_then(Value::as_object_mut) {
+                        // row() drops these log numbers when the cache belongs to another login
+                        // in the same folder, and then needs the live error text.
+                        first.insert("live_error".into(), json!(why("Codex", &e)));
+                        if matches!(&e, Err::Other(m) if m == "couldn't connect" || m == "timed out") {
                             first.insert("offline".into(), json!(true));
                         }
                     }
@@ -921,6 +924,15 @@ fn shares_sessions(d: &str, dirs: &[String]) -> bool {
         }
         real(o).as_ref() == Some(&mine)
     })
+}
+
+/// Remove the internal live-error text from session-log limits and return it.
+fn take_live_error(limits: &mut [Value]) -> Option<String> {
+    let mut text = None;
+    for l in limits.iter_mut().filter_map(Value::as_object_mut) {
+        text = l.remove("live_error").and_then(|s| s.as_str().map(str::to_string)).or(text);
+    }
+    text
 }
 
 /// Remove the internal `seen` (when Codex logged these numbers) from session-log limits and return it.
@@ -2519,6 +2531,22 @@ fn row(
             let fallback_tickets = tickets.is_none();
             let (id, id_expected) = row_cache_id(&cache_key);
             let account_v = Value::String(account.clone());
+            let mut limits = limits.clone();
+            let live_error = take_live_error(&mut limits);
+            // A login switch in this folder leaves the previous account's rollouts on disk.
+            // Those numbers are untrusted, so keep the live error instead of showing them
+            // under the new login. This account's own cache still shows on the error path.
+            if stale
+                && cache.get(&cache_key).is_some_and(|c| !same_account(c, Some(&account_v), id.as_deref(), id_expected))
+            {
+                let msg = live_error.unwrap_or_else(|| "unexpected value in the reply".into());
+                let failed: Fetch = Err(Err::Other(msg.clone()));
+                let (mut provider, update) = row(name, d, &failed, cache, now)?;
+                if let Some(o) = provider.as_object_mut() {
+                    o.insert("error".into(), json!(msg));
+                }
+                return Some((provider, update));
+            }
             // The same account's cache entry, if any (another login may have been saved under this dir since).
             let cached = cache
                 .get(&cache_key)
@@ -3758,7 +3786,7 @@ mod tests {
         .unwrap();
         let (account, limits, tickets) = super::codex(p).unwrap();
         assert_eq!(account, ""); // no email, but the fallback still ran
-        assert_eq!(limits, vec![json!({"name": "Monthly", "used": 20, "resets": 1794000000.0, "window": 2592000})]);
+        assert_eq!(limits, vec![json!({"name": "Monthly", "used": 20, "resets": 1794000000.0, "window": 2592000, "live_error": "missing or invalid access_token in saved login"})]);
         assert_eq!(tickets, None);
         let _ = fs::remove_dir_all(&d);
     }
@@ -4065,7 +4093,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             super::codex(p).unwrap(),
-            ("user@example.com".to_string(), vec![json!({"name": "Monthly", "used": 20, "resets": 1794000000.0, "window": 2592000})], None)
+            ("user@example.com".to_string(), vec![json!({"name": "Monthly", "used": 20, "resets": 1794000000.0, "window": 2592000, "live_error": "missing or invalid access_token in saved login"})], None)
         );
         // without any log the original error comes back instead of a panic
         fs::remove_dir_all(d.join("sessions")).unwrap();
@@ -4119,10 +4147,12 @@ mod tests {
         assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
         assert_eq!(provider["tickets"], json!(0));
         assert!(update.is_none());
-        // a different account under the same dir does not count as the same cache entry
-        let (provider, update) = row("Codex", d, &Ok(("b@e".to_string(), log.clone(), None)), &cache, now).unwrap();
-        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
-        assert_eq!(provider["tickets"], json!(0));
+        // a different account under the same dir must not show that folder's session-log numbers
+        let switched = vec![json!({"name": "Weekly", "used": 40, "resets": null, "live_error": "HTTP Error 429: Too Many Requests"})];
+        let (provider, update) = row("Codex", d, &Ok(("b@e".to_string(), switched, None)), &cache, now).unwrap();
+        assert_eq!(provider["error"], "HTTP Error 429: Too Many Requests");
+        assert!(provider.get("stale").is_none());
+        assert_ne!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
         assert!(update.is_none());
         // a live fetch writes an update carrying `fetched` (and its ticket count)
         let (provider, update) = row("Codex", d, &Ok(("a@e".to_string(), log.clone(), Some(3))), &cache, now).unwrap();
@@ -4204,11 +4234,14 @@ mod tests {
         assert_eq!(provider["tickets"], json!(2));
         assert!(update.is_none());
         assert!(provider.get("id").is_none(), "the identity is cache-only, never in the provider row");
-        // a different account_id under the same dir is not the same account
+        // a different account_id under the same dir must not show the previous login's log numbers
         auth("acc-2");
-        let (provider, update) = row("Codex", p, &Ok((String::new(), log.clone(), None)), &cache, now).unwrap();
-        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
-        assert_eq!(provider["tickets"], json!(0));
+        let switched = vec![json!({"name": "Weekly", "used": 40, "resets": null, "live_error": "timed out"})];
+        let (provider, update) = row("Codex", p, &Ok((String::new(), switched, None)), &cache, now).unwrap();
+        assert_eq!(provider["error"], "timed out");
+        assert_eq!(provider["limits"], json!([]));
+        assert!(provider.get("stale").is_none());
+        assert!(provider.get("tickets").is_none());
         assert!(update.is_none());
         // a live fetch with a blank label still updates the cache, storing the id
         auth("acc-1");
@@ -4227,17 +4260,20 @@ mod tests {
         legacy.insert(format!("Codex:{p}"), json!({"account": "a@e", "fetched": now, "limits": [{"name": "Weekly", "used": 80, "resets": null}]}));
         let (provider, _) = row("Codex", p, &Ok(("a@e".into(), log.clone(), None)), &legacy, now).unwrap();
         assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 80, "resets": null}]));
-        // …but a blank label against a legacy entry cannot be verified: the log's own numbers show
-        let (provider, _) = row("Codex", p, &Ok((String::new(), log.clone(), None)), &legacy, now).unwrap();
-        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
+        // …but a blank label against a legacy entry cannot be verified: keep the live error
+        // instead of that folder's session-log numbers, which may belong to the previous login
+        let unverified = vec![json!({"name": "Weekly", "used": 40, "resets": null, "live_error": "timed out"})];
+        let (provider, _) = row("Codex", p, &Ok((String::new(), unverified.clone(), None)), &legacy, now).unwrap();
+        assert_eq!(provider["error"], "timed out");
+        assert_ne!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
         // no account_id captured (blank id) and a blank label: a blank-label cache entry (possibly
-        // another account's) must NOT match — the log's own numbers and zero tickets show
+        // another account's) must NOT match, and the log numbers stay hidden too
         auth("");
         let mut blank = Map::new();
         blank.insert(format!("Codex:{p}"), json!({"account": "", "fetched": now, "limits": [{"name": "Weekly", "used": 5, "resets": null}], "tickets": 9}));
-        let (provider, update) = row("Codex", p, &Ok((String::new(), log.clone(), None)), &blank, now).unwrap();
-        assert_eq!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
-        assert_eq!(provider["tickets"], json!(0));
+        let (provider, update) = row("Codex", p, &Ok((String::new(), unverified, None)), &blank, now).unwrap();
+        assert_eq!(provider["error"], "timed out");
+        assert_ne!(provider["limits"], json!([{"name": "Weekly", "used": 40, "resets": null}]));
         assert!(update.is_none());
         // a nonempty label still matches a legacy entry even when the id is blank this run
         let (provider, _) = row("Codex", p, &Ok(("a@e".into(), log.clone(), None)), &legacy, now).unwrap();

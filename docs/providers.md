@@ -45,7 +45,7 @@ How the values were picked is in [history.md](history.md).
 - `rate_limit.primary_window` and `secondary_window` hold `used_percent`, `limit_window_seconds` and `reset_at` (epoch seconds). The Go plan has one 30-day window ("Monthly") and a null `secondary_window`.
 - Free resets: `rate_limit_reset_credits.available_count`.
 - When the page fails, the newest session log is used: `sessions/YYYY/MM/DD/rollout-*.jsonl`, `payload.rate_limits.primary` and `secondary` with `window_minutes`, `used_percent`, `resets_at`. Either window can be null. A line where a window's `used_percent` isn't a number is skipped whole, so the scan goes on to an older line.
-- A log line doesn't name its account, and T3 Code links the `sessions` folder of its extra accounts to the main one. For such a shared folder the log's time is ignored. See "Stale rows" in [helper.md](helper.md).
+- A log line doesn't name its account, and T3 Code links the `sessions` folder of its extra accounts to the main one. For such a shared folder the log's time is ignored. After a login switch in the same folder, a failed fetch also keeps the live error instead of the previous login's log numbers. See "Stale rows" in [helper.md](helper.md).
 
 ## Grok Build
 

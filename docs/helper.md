@@ -49,6 +49,7 @@ When Codex's page fails, the row comes from the newest session log and gets `sta
 
 - If the cache holds a live read of the same account, the row shows that one, unless the log line is newer. The line's time travels as `seen`, which is never printed or cached.
 - A shared `sessions` folder (T3 Code extra accounts) can hold another account's newest line. If the live fetch fails there, the helper keeps the live error instead of those log numbers. This account's own cached bars still show when the cache id matches.
+- After a login switch in the same folder, the old account's rollouts are still on disk. If the cache belongs to another login, the helper keeps the live error instead of those log numbers.
 - A stale row whose live fetch failed with "couldn't connect" or "timed out" also gets `offline: true`, so the widget can retry every minute. A 429 or an expired login does not.
 - `who` is a short tag for the cache identity, not the id itself. Two Claude organisations that share an email get different tags.
 - Stale rows are never written to the cache.
