@@ -117,7 +117,7 @@ KCM.SimpleKCM {
         QQC2.CheckBox {
             id: showBestPick
             Kirigami.FormData.label: "Best pick:"
-            text: "Provider with the most room left, on top of the card"
+            text: "Provider to use right now (most room that runs out soonest)"
         }
         QQC2.CheckBox {
             id: showPaceMarker

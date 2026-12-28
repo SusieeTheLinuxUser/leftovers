@@ -521,6 +521,10 @@ impl App {
     /// data and on the 30 s tick, so its "resets in …" countdown moves on even while hidden.
     #[cfg(any(windows, target_os = "macos"))]
     fn refresh_tooltip(&self) {
+        // A timer tick or settings change can arrive before the first reply.
+        if !self.loaded {
+            return;
+        }
         if let Some(t) = &self.tray {
             // like the widget: no recommendation from rows a failed refresh left behind
             let line = logic::tooltip_line(
@@ -693,10 +697,14 @@ fn panel(
         ui.separator();
     }
     if providers.is_empty() && !failed {
-        ui.label(if loaded {
-            "No logins found. Sign in to a supported CLI first."
-        } else {
+        ui.label(if !loaded {
             "Loading…"
+        } else if leftovers::provider_names().all(|n| cfg.hidden.iter().any(|h| h == n)) {
+            "All providers are hidden. Open Settings… to show some."
+        } else if !cfg.hidden.is_empty() {
+            "Nothing to show. Some providers are hidden. Open Settings… to show them, or sign in to a shown CLI."
+        } else {
+            "No logins found. Sign in to a supported CLI first."
         });
     }
     for g in logic::groups(providers, &cfg.order) {

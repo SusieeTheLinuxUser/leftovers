@@ -26,7 +26,8 @@ Privacy: these files and replies hold real keys, tokens and emails. The rules at
 
 - Each account gets one answer per 120–125 s and saves up 3–5. A refused request costs nothing. `Retry-After` is 0 or missing (anthropics/claude-code#30930, #31637).
 - Whoever asks first gets the answer. T3 Code alone takes 2 per account every 5 minutes: one itself, one through the Claude CLI.
-- So a read younger than `CLAUDE_RECENT` (4 min) is shown again without asking, and after a 429 that account is left alone for `CLAUDE_PAUSE` (3 min, or a longer `Retry-After`, up to 1 h).
+- So a matching read younger than `CLAUDE_RECENT` (4 min) is shown again without asking, and after a 429 that account is left alone for `CLAUDE_PAUSE` (3 min, or a longer `Retry-After`, up to 1 h).
+- When the login identifies the account and organisation, a saved read from v0.14 without an id cannot verify both. Ask again even if the read is recent, respecting any pause. If the login has expired, those bars stay hidden until a successful refresh.
 - `--live` asks even when the last read is recent. It still waits out the pause. Use it only when `fetched` isn't recent enough for you.
 
 Traps when changing the numbers:
@@ -44,8 +45,8 @@ How the values were picked is in [history.md](history.md).
 - Login: `<dir>/auth.json`, `tokens` {`access_token`, `account_id`, `id_token`}. A file without `tokens` is an API key login and is hidden. The email comes from `id_token` and is only a label.
 - `rate_limit.primary_window` and `secondary_window` hold `used_percent`, `limit_window_seconds` and `reset_at` (epoch seconds). The Go plan has one 30-day window ("Monthly") and a null `secondary_window`.
 - Free resets: `rate_limit_reset_credits.available_count`.
-- When the page fails, the newest session log is used: `sessions/YYYY/MM/DD/rollout-*.jsonl`, `payload.rate_limits.primary` and `secondary` with `window_minutes`, `used_percent`, `resets_at`. Either window can be null. A line where a window's `used_percent` isn't a number is skipped whole, so the scan goes on to an older line.
-- A log line doesn't name its account, and T3 Code links the `sessions` folder of its extra accounts to the main one. For such a shared folder the log's time is ignored. See "Stale rows" in [helper.md](helper.md).
+- When the page fails, the newest session log can be used only with a matching saved entry: `sessions/YYYY/MM/DD/rollout-*.jsonl`, `payload.rate_limits.primary` and `secondary` with `window_minutes`, `used_percent`, `resets_at`. Either window can be null. A line where a window's `used_percent` isn't a number is skipped whole, so the scan goes on to an older line.
+- A log line doesn't name its account, and T3 Code links the `sessions` folder of its extra accounts to the main one. Shared folders skip the log fallback entirely. After a login switch in the same folder, a failed fetch also keeps the live error instead of the previous login's log numbers. See "Stale rows" in [helper.md](helper.md).
 
 ## Grok Build
 
@@ -136,7 +137,7 @@ Tried on made-up logins on 2026-12-23 (Mistral Vibe's was only read in its code)
 | Server refuses the login: Claude Code | Both tokens blank | "signed out, run /login…" |
 | Server refuses the login: Hermes | No tokens, `last_auth_error.relogin_required` | "signed out, run "hermes auth add nous"…" |
 | Server refuses the login: Grok, Kiro | Grok empties its file, Kiro deletes its row | Hidden, unless Cursor's login answers for Grok as after a logout: live numbers for a 6–8 day cycle, or old numbers with `CURSOR_MONTHLY` for a monthly plan |
-| Server refuses the login: Codex, opencode, fx | Nothing changes | Codex: with session logs, this account's last live numbers if saved, unless its own log is newer (a shared `sessions` folder never counts as newer), else the log's numbers. Without logs, "updates after next codex use" if its token expired or the HTTP error, next to the saved numbers if there are any; opencode: "updates after next opencode use"; fx: "fx credits failed" |
+| Server refuses the login: Codex, opencode, fx | Nothing changes | Codex: with a matching saved entry and an unshared log, show the newer reading. Otherwise show the error with any verified saved numbers. On first use without a saved entry, show only the error. opencode: "updates after next opencode use"; fx: "fx credits failed" |
 
 ## Looked at and skipped
 

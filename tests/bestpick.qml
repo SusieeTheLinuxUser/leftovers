@@ -71,7 +71,11 @@ QtObject {
             p("B", [l("Monthly", 60, now + 900)]),
         ], now), { provider: "B", account: "B@x", index: 1, name: "Monthly", used: 60, resets: now + 900 }, "passed reset scores 0: resetting limit with room wins")
         eq(BestPick.pick([p("A", [l("Weekly", 95, now - 10)])], now),
-           { provider: "A", account: "A@x", index: 0, name: "Weekly", used: 0, resets: now - 10 }, "passed reset alone still wins as 0 used")
+           { provider: "A", account: "A@x", index: 0, name: "Weekly", used: 0, resets: null }, "passed reset alone still wins as 0 used")
+        eq(BestPick.pick([
+            p("Claude", [l("Session", 0, now - 10), l("Weekly", 0, now + 3600)]),
+            p("Codex", [l("Weekly", 40, now + 3600)]),
+        ], now), { provider: "Claude", account: "Claude@x", index: 0, name: "Weekly", used: 0, resets: now + 3600 }, "passed Session does not hide Weekly from best pick")
 
         // "use it or lose it": with at least 10% left, the highest burn rate (% left ÷ hours to
         // reset) wins — even against a provider with more room resetting much later
@@ -194,6 +198,13 @@ QtObject {
         eq(BestPick.offline([p("A", [], down), p("Claude", [], { error: "HTTP Error 429: Too Many Requests", next_ask: 100, reused: true })]), true, "a 429 from before is no sign of a network")
         eq(BestPick.offline([p("A", [], down), p("Claude", [l("Weekly", 4, null)], { reused: true })]), true, "nor is a read from before a quick reboot")
         eq(BestPick.offline([]), false, "no providers is not offline")
+        eq(BestPick.offline([p("A", [], { error: "timed out" }), p("B", [], { error: "timed out" })]), true, "all timeouts are offline")
+        eq(BestPick.offline([p("Grok Build", [], { error: "nothing used yet this week, or no active plan" }), p("A", [], down)]), false, "a live Grok answer is not offline")
+        eq(BestPick.offline([p("Codex", [l("Weekly", 4, null)], { stale: true })]), false, "Codex fallback after a 429 is not offline")
+        eq(BestPick.offline([p("A", [], down), p("Codex", [l("Weekly", 4, null)], { stale: true, answered: true })]), false, "a fallback after an HTTP reply blocks a quick retry")
+        eq(BestPick.offline([p("Codex", [l("Weekly", 4, null)], { stale: true, offline: true })]), true, "Codex fallback after a connect failure is offline")
+        eq(BestPick.offline([p("A", [], down), p("B", [], { error: "unexpected value in the reply" })]), true, "a damaged local login is not a live answer")
+        eq(BestPick.offline([p("A", [], down), p("Codex", [], { error: "missing or invalid access_token in saved login" })]), true, "a missing login field is not a live answer")
 
         // the refill scan (main.qml's notifyRefills calls this): a stale row can never fire "refilled"
         const R = (providers, last) => BestPick.refills(providers, last, now)
@@ -214,6 +225,16 @@ QtObject {
         const dupR = R([p("Codex", [l("Weekly", 98, null)]), p("Codex", [l("Weekly", 20, null)])], { [key]: 97 })
         eq(dupR.notify, [{ provider: "Codex", name: "Weekly" }], "duplicate keys notify once")
         eq(dupR.lastUsed[key], 20, "duplicate rows keep the lowest reading")
+        const dupErr = R([
+            p("Codex", [l("Weekly", 97, now - 10)], { error: "rate limited" }),
+            p("Codex", [l("Weekly", 97, now + 86400)]),
+        ], { [key]: 97 })
+        eq(dupErr.notify, [], "a fresh sibling still at 97 blocks the error row's passed-reset refill")
+        eq(dupErr.lastUsed[key], 97, "the fresh sibling's reading is stored")
+        const orgA = Object.assign(p("Claude", [l("Weekly", 97, now - 10)], { error: "rate limited" }), { who: "org-a" })
+        const orgB = Object.assign(p("Claude", [l("Weekly", 97, now + 86400)]), { who: "org-b" })
+        const orgR = R([orgA, orgB], { "Claude|org-a|Weekly": 97, "Claude|org-b|Weekly": 97 })
+        eq(orgR.notify, [{ provider: "Claude", name: "Weekly" }], "two orgs sharing an email refill separately")
         // a null reading is no measurement: it can't refill (null <= 50 is true in JS) and is not stored
         const nullR = R([p("OpenCode", [l("Weekly", null, null)])], { "OpenCode|OpenCode@x|Weekly": 97 })
         eq(nullR.notify, [], "null used does not notify")

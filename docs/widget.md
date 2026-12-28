@@ -5,14 +5,14 @@
 ## Refreshing
 
 - Every 5 minutes by the wall clock, checked on a 30 s tick (`BestPick.refreshDue`). A QML Timer stands still while the PC sleeps, so don't go back to a plain 5-minute timer.
-- Every minute while `BestPick.offline`. An HTTP error counts as an answer, so a 429 is not retried every minute. A `reused` row says nothing about the network.
+- Every minute while `BestPick.offline`. Timeouts and "couldn't connect" count as no network. An HTTP error counts as an answer, so a 429 is not retried every minute. A live usage-page result stored as an error (Grok's "nothing used yet…", "no active plan") is an answer too. A Codex-only session-log fallback retries every minute only when that live fetch itself failed to connect or timed out. A `reused` row says nothing about the network.
 - As soon as a Claude row's `next_ask` has passed.
 - If the helper can't run, the card says why. With old rows on screen it shows "⚠ last refresh failed · last good one at HH:MM" above them, and the best pick hides.
 
 ## Panel and tooltip
 
 - The panel shows the limit closest to running out. It leaves out `extra` limits, `stale` rows and a `used` that isn't a number.
-- "…" means the first refresh is still running. "–" means there is nothing to count. "?" after the number means it comes from an old read.
+- "…" means the first refresh is still running. "–" means there is nothing to count. "?" after the number means it comes from an old read. The card says "Checking…" during that first refresh, not the login prompt.
 - A passed reset counts as 0 used, but only when `used` is a number.
 
 ## Card
