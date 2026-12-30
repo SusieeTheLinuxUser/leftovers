@@ -1441,7 +1441,7 @@ fn antigravity_limits(models: &Value, now: f64) -> Result<Vec<Value>, Err> {
         let Some((used, shown)) = antigravity_used(q.get("remainingFraction"))? else { continue };
         let resets = ts(q.get("resetTime"))?;
         // A model whose reset passed prints as refilled (refill_passed): compare what will be shown.
-        let used = if resets.is_some_and(|r| r <= now) { 0.0 } else { used };
+        let used = if resets.is_some_and(|r| r > 0.0 && r <= now) { 0.0 } else { used };
         let slot = groups.iter().position(|g| g.0 == name);
         if slot.is_none_or(|i| used > groups[i].1) {
             let group = (name, used, json!({"name": name, "used": shown, "resets": resets}));
@@ -1725,7 +1725,7 @@ fn mistral_limits(budget: &Value, now: f64) -> Result<Vec<Value>, Err> {
         }
         let pct = num(key(d, "usage_percentage")?)?;
         let total = num(key(d, "initial_budget")?)?;
-        let resets = reset_secs(d.get("reset_at")).or_else(|| next_reset(Some("month"), now));
+        let resets = reset_secs(d.get("reset_at")).filter(|r| *r > 0.0).or_else(|| next_reset(Some("month"), now));
         // the monthly budget is a calendar month: from the 1st of this month to the reset
         let window = resets.and_then(|r| month_window(r, now));
         match d.get("currency").and_then(Value::as_str).filter(|_| total > 0.0) {
@@ -2023,7 +2023,7 @@ fn kiro_limits(data: &Value, now: f64) -> Result<Vec<Value>, Err> {
         let limit = item.get("usageLimitWithPrecision").and_then(Value::as_f64).or_else(|| item.get("usageLimit").and_then(Value::as_f64));
         let (Some(used), Some(limit)) = (used, limit) else { continue };
         let name = item.get("displayNamePlural").and_then(Value::as_str).unwrap_or("Credits");
-        let resets = reset_secs(item.get("nextDateReset"));
+        let resets = reset_secs(item.get("nextDateReset")).filter(|r| *r > 0.0);
         let mut bar = money_bar(name, limit, used, format!("{}/{}", fmt_g(used.min(limit).max(0.0)), fmt_g(limit)), resets);
         // the plan's credits reset at 00:00 UTC on the 1st (a calendar month, like Mistral's
         // budgets): report the window so the bar gets a pace marker
@@ -2393,11 +2393,11 @@ fn clamp_used(limits: &mut [Value]) {
 /// Printed JSON only: a limit with a numeric `used` whose reset has passed reads as refilled (used 0),
 /// like main.qml does for the panel. The cache keeps the real numbers, so the next fetch can compare
 /// against them. A null `used` (no measurement, e.g. OpenCode's percent null) stays null: writing 0
-/// would fabricate a reading.
+/// would fabricate a reading. A `0` (or negative) reset means "no reset", matching the widget and tray.
 fn refill_passed(limits: &mut Value, now: f64) {
     for l in limits.as_array_mut().into_iter().flatten() {
         let numeric = l.get("used").is_some_and(Value::is_number);
-        if numeric && l.get("resets").and_then(Value::as_f64).is_some_and(|r| r <= now) {
+        if numeric && l.get("resets").and_then(Value::as_f64).is_some_and(|r| r > 0.0 && r <= now) {
             if let Some(o) = l.as_object_mut() {
                 o.insert("used".into(), json!(0));
                 o.remove("value"); // a cached "$20.00/$20" value would contradict used 0
@@ -3574,6 +3574,47 @@ mod tests {
             {"name": "Weekly", "used": 0, "resets": past},
             {"name": "Monthly", "used": null, "resets": null}
         ]));
+    }
+
+    #[test]
+    fn refill_passed_ignores_zero_reset() {
+        // An unset/epoch-0 reset (`0` / `0.0`) means "no reset" in the widget and tray;
+        // refill_passed must not treat it as a 1970 reset that wipes real usage to 0.
+        let now = utc(2026, 12, 10, 0, 0);
+        let mut limits = json!([
+            {"name": "d", "used": 25.0, "resets": 0.0},
+            {"name": "Credits", "used": 40, "resets": 0, "value": "$6.00 left"}
+        ]);
+        let expected = limits.clone();
+        refill_passed(&mut limits, now);
+        assert_eq!(limits, expected);
+
+        let d = tmp("zero-reset");
+        let cache = d.join("leftovers.json");
+        let fetch: fn(&str) -> Fetch = |_| Ok((String::new(), nous_limits(&json!({"usage_window": {"gauges": [{"id": "d", "used_bp": 2500, "resets_at_ms": 0}]}, "subscription": {}}))?, None));
+        let rows = run(&[("Nous", d.to_str().unwrap().to_string(), fetch)], cache.to_str().unwrap(), false);
+        assert_eq!(rows[0]["limits"][0]["used"], json!(25.0));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mistral_and_kiro_ignore_zero_reset() {
+        let now = utc(2026, 12, 10, 0, 0);
+        let mistral = mistral_limits(
+            &json!({"vibe_budget": {"usage_percentage": 20.0, "initial_budget": 100.0, "currency": "EUR", "reset_at": 0}, "api_budget": null}),
+            now,
+        )
+        .unwrap();
+        assert_eq!(mistral[0]["resets"], json!(utc(2027, 1, 1, 0, 0)));
+        assert_eq!(mistral[0]["window"], json!(31 * 86400));
+
+        let kiro = kiro_limits(
+            &json!({"usageBreakdownList": [{"displayNamePlural": "Credits", "currentUsage": 10, "usageLimit": 50, "nextDateReset": 0}]}),
+            now,
+        )
+        .unwrap();
+        assert_eq!(kiro[0]["resets"], Value::Null);
+        assert!(kiro[0].get("window").is_none());
     }
 
     #[test]
