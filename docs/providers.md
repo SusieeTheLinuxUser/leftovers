@@ -122,7 +122,7 @@ The API fallback (checked 2026-11-26):
 
 `GET <portal_base_url>/api/oauth/account` (checked 2026-12-02)
 
-- Login: `providers.nous` in Hermes' `auth.json`: `$HERMES_HOME`, else `~/.hermes` (`%LOCALAPPDATA%\hermes` on Windows). The token lives about 30 minutes, so the card usually shows old numbers until Hermes runs again.
+- Login: `providers.nous` in Hermes' `auth.json`: `$HERMES_HOME`, else `~/.hermes` (`%LOCALAPPDATA%\hermes` on Windows). The token lives about 30 minutes. If `expires_at` is absent, the helper tries the saved access token once per refresh. An expired or malformed timestamp still stops the request. Failed reads keep the last numbers and their age.
 - Free plan: `subscription {plan, monthly_credits: 0, credits_remaining: 0, current_period_end}` and `purchased_credits_remaining`, no `usage_window`. This Credits bar is `extra`, so a $0 account can't pin the panel at 0%.
 - Paid plans (never seen live; the shape is from Hermes' `agent/usage_gauges.py`): `usage_window.gauges: [{id, scope, label, used_bp (0..10000), resets_at_ms}]`. `scope: "top_tier"` ones are `extra`.
 - Guests are hidden: with nobody signed in, Hermes can store `auth_method: "anonymous"` there, for its connectors or its free trial (that one has a token).

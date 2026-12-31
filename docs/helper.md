@@ -22,7 +22,7 @@ All of this is in `src/lib.rs`. Provider details are in [providers.md](providers
 
 Arguments: `--skip Name,Name` leaves providers out completely (not even their login is read), `--live` asks Claude although its last read is recent.
 
-`refill_passed()` runs on the printed JSON only: a limit with a number in `used` whose `resets` has passed gets `used: 0` and loses its `value`. Agents read this JSON directly, so it must not say "empty" past a reset. The cache keeps the real numbers.
+`refill_passed()` runs on the printed JSON only: a limit with a number in `used` whose `resets` has passed gets `used: 0` and loses its `value`. Agents read this JSON directly, so it must not say "empty" past a reset. Negative reset times become null so neither display treats them as a refill. The cache keeps the real numbers.
 
 ## Cache
 
