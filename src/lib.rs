@@ -2401,7 +2401,10 @@ fn clamp_used(limits: &mut [Value]) {
 fn refill_passed(limits: &mut Value, now: f64) {
     for l in limits.as_array_mut().into_iter().flatten() {
         // Both displays interpret any nonzero timestamp in the past as a refill.
-        if l.get("resets").and_then(Value::as_f64).is_some_and(|r| r < 0.0) {
+        if l.get("resets")
+            .and_then(Value::as_f64)
+            .is_some_and(|r| r < 0.0)
+        {
             l["resets"] = Value::Null;
         }
         let numeric = l.get("used").is_some_and(Value::is_number);
@@ -3588,7 +3591,10 @@ mod tests {
     fn negative_reset_cannot_refill_the_widget_or_tray() {
         let mut limits = json!([{"name": "Session", "used": 95, "resets": -1}]);
         refill_passed(&mut limits, 100.0);
-        assert_eq!(limits, json!([{"name": "Session", "used": 95, "resets": null}]));
+        assert_eq!(
+            limits,
+            json!([{"name": "Session", "used": 95, "resets": null}])
+        );
     }
 
     #[test]
@@ -5725,9 +5731,16 @@ mod tests {
             let lines = BufReader::new(&stream).lines().map(Result::unwrap);
             let head: Vec<_> = lines.take_while(|l| !l.is_empty()).collect();
             assert_eq!(head[0], "GET /api/oauth/account HTTP/1.1");
-            assert!(head.iter().any(|l| l.eq_ignore_ascii_case("Authorization: Bearer made-up")));
+            assert!(head
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case("Authorization: Bearer made-up")));
             let body = r#"{"subscription":{"monthly_credits":20,"credits_remaining":5}}"#;
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
         });
         let (_, limits, _) = nous_login("nous-no-expiry", login).unwrap();
         server.join().unwrap();
@@ -5737,9 +5750,15 @@ mod tests {
     #[test]
     fn a_changed_nous_login_file_still_says_so() {
         let incomplete = json!({"client_id": "hermes-cli", "token_type": "Bearer"});
-        assert_eq!(nous_login("nous-no-token", incomplete), Err(Err::LoginField("access_token")));
+        assert_eq!(
+            nous_login("nous-no-token", incomplete),
+            Err(Err::LoginField("access_token"))
+        );
         let e = nous_login("nous-changed", json!({"expires_at": "private"})).unwrap_err();
-        assert_eq!(why("Nous", &e), "missing or invalid expires_at in saved login");
+        assert_eq!(
+            why("Nous", &e),
+            "missing or invalid expires_at in saved login"
+        );
         let incomplete = json!({"expires_at": "9999-12-31T23:59:59Z", "access_token": ""});
         assert_eq!(nous_login("nous-empty-token", incomplete), Err(Err::LoginField("access_token")));
         let expired = json!({"expires_at": "2000-01-01T00:00:00Z", "refresh_token": "made-up"});
