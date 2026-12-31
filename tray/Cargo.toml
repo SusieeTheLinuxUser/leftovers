@@ -22,7 +22,7 @@ egui = { version = "0.38.0", default-features = false, features = ["monochrome_e
 
 # The tray icon; on Linux the Plasma widget is the real thing, so there the binary just opens the popup.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-tray-icon = { version = "0.28.0", default-features = false }
+tray-icon = { version = "0.29.0", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.38.0", default-features = false, features = ["x11"] }
